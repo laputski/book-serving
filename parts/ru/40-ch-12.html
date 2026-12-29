@@ -1,0 +1,936 @@
+<!-- ────────────────────────── ГЛАВА 12 ────────────────────────── -->
+<section class="chapter" id="ch-12">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава двенадцатая</p>
+    <span class="strata" role="img" aria-label="Слои E и F: ускорители и сеть, платформа и эксплуатация">
+      <i></i><i></i><i></i><i></i><i data-s="E"></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-12"><span class="num">12</span>Kubernetes: размещение моделей на ускорителях</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>объяснить, как под получает карту через плагин устройств и через динамическое выделение ресурсов;</li>
+<li>написать манифест одной реплики, который выдерживает долгий запуск, обновление и остановку;</li>
+<li>запросить карты нужной модели с помощью DeviceClass и ResourceClaimTemplate;</li>
+<li>запустить модель на двух узлах как одно целое с помощью LeaderWorkerSet;</li>
+<li>определить, когда кластеру нужно групповое планирование и чего оно стоит.</li>
+</ul>
+</div>
+
+<h3 id="s-12-1"><span class="num">12.1</span>Задача: кластер Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">карты L4 и H200 NVL</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Orion переносит две модели в один кластер Kubernetes. Общий помощник использует Qwen3 8B в FP8 (восьмибитный формат с плавающей точкой). Он работает в восьми репликах, и каждая реплика занимает свою карту NVIDIA L4, с настройками из <a href="#s-6-6" data-secref="6.6">раздела 6.6</a>. Модель для службы эксплуатации сети называется DeepSeek V3.2. Она занимает восемь карт H200 NVL на двух узлах, и в <a href="#s-10-6" data-secref="10.6">разделе 10.6</a> для неё выбрана схема из четырёх карт на две ступени конвейера.</p>
+
+<p>Досье не описывает узлы, поэтому мы принимаем предположение. В кластере два узла по четыре карты L4 и два узла по четыре карты H200 NVL. Две модели занимают все шестнадцать карт, и запаса не остаётся.</p>
+
+<p>Kubernetes создавали для программ, которые быстро запускаются и могут работать на любом узле. Эти две модели отличаются от таких программ в четырёх отношениях.</p>
+
+<ul>
+<li><b>Важна модель карты.</b> Реплика Qwen3 8B не должна попасть на H200 NVL, потому что все эти карты нужны DeepSeek V3.2.</li>
+<li><b>Запуск долгий.</b> Сервер сначала загружает веса и компилирует графы, а до этого не отвечает.</li>
+<li><b>Свободной карты нет.</b> При обновлении нельзя запустить новую реплику рядом со старой.</li>
+<li><b>Одна реплика занимает два узла.</b> Поды DeepSeek V3.2 полезны только вместе и отказывают вместе.</li>
+</ul>
+
+<p>Первые три пункта относятся к манифесту одной реплики и к запросу карты. Для четвёртого нужен отдельный объект, который управляет группой подов. Изменение числа реплик под нагрузкой описано в <a href="#ch-13" data-secref="13">главе 13</a>, а выбор реплики для каждого запроса — в <a href="#ch-11" data-secref="11">главе 11</a>.</p>
+
+<h3 id="s-12-2"><span class="num">12.2</span>Как под получает ускоритель</h3>
+
+<dl class="def">
+<dt>Под <span class="en">(pod)</span></dt>
+<dd>Наименьшая единица, которую размещает Kubernetes. Под содержит один или несколько контейнеров с общим сетевым адресом и всегда работает на одном узле.</dd>
+<dt>Kubelet</dt>
+<dd>Агент Kubernetes на каждом узле. Он запускает контейнеры, проверяет их состояние и останавливает их.</dd>
+<dt>Плагин устройств <span class="en">(device plugin)</span></dt>
+<dd>Программа производителя на узле, которая сообщает kubelet число устройств и подготавливает их для контейнеров.</dd>
+<dt>Расширенный ресурс <span class="en">(extended resource)</span></dt>
+<dd>Исчисляемый ресурс, о котором Kubernetes сам не знает, например <code>nvidia.com/gpu</code>. Контейнер запрашивает его числом.</dd>
+<dt>Ограничение узла и допуск <span class="en">(taint, toleration)</span></dt>
+<dd>Ограничение не пускает поды на узел. Под с соответствующим допуском всё же можно там разместить.</dd>
+</dl>
+
+<p>Сам Kubernetes ничего не знает о картах. Их число сообщает плагин устройств, и у узла появляется ресурс вида <code>nvidia.com/gpu: 4</code>. Планировщик размещает под на узле, где свободно достаточно единиц. Затем kubelet выбирает конкретные карты и передаёт их контейнеру.</p>
+
+<p>У этого пути жёсткие правила. Число всегда целое, превысить его нельзя, и контейнеры не делят устройство между собой.<a class="src" data-source="k8s-device-plugins" href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/" target="_blank" rel="noreferrer">Kubernetes, плагины устройств</a> Запрос записывают в разделе <code>limits</code>, а если указан и раздел <code>requests</code>, оба значения должны совпадать.<a class="src" data-source="k8s-gpu" href="https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/" target="_blank" rel="noreferrer">Kubernetes, размещение на GPU</a> Поэтому контейнер получает карту целиком, даже если использует малую её часть. Исключение возможно, только если администратор настроил совместное использование.</p>
+
+<p>Имя ресурса не говорит о модели карты. В кластере Orion и L4, и H200 NVL считаются одной единицей <code>nvidia.com/gpu</code>. Недостающие сведения дают метки узлов (labels). Программа GPU Feature Discovery от NVIDIA читает свойства карт и ставит метки, например <code>nvidia.com/gpu.product</code> и <code>nvidia.com/gpu.memory</code>.<a class="src" data-source="gfd-labels" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/docs/gpu-feature-discovery/README.md" target="_blank" rel="noreferrer">GPU Feature Discovery</a> Поле <code>nodeSelector</code> в описании пода оставляет только узлы с нужной меткой.</p>
+
+<p>Метка направляет наши поды на нужные узлы, но не удерживает чужие. Для этого служит ограничение узла. Если задать его на каждом узле с картами, веб-сервер не займёт процессор и память, которые нужны модели.<a class="src" data-source="k8s-taints" href="https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/" target="_blank" rel="noreferrer">Kubernetes, ограничения и допуски</a></p>
+
+<div class="warn"><b>Типичная ошибка</b>Запрашивать <code>nvidia.com/gpu: 1</code> в кластере с разными картами и не указывать модель. Планировщик может отдать малой модели одну карту H200 NVL. Модель будет там работать, а DeepSeek V3.2 не запустится, потому что ей нужны все четыре карты узла.</div>
+
+<h3 id="s-12-3"><span class="num">12.3</span>Манифест одной реплики</h3>
+
+<dl class="def">
+<dt>Deployment</dt>
+<dd>Объект Kubernetes, который поддерживает заданное число одинаковых подов и постепенно заменяет их при обновлении.</dd>
+<dt>Проверка состояния <span class="en">(probe)</span></dt>
+<dd>Регулярный опрос контейнера со стороны kubelet. Проверка запуска (startup) ждёт окончания загрузки, проверка живости (liveness) решает, нужен ли перезапуск, проверка готовности (readiness) решает, получает ли под запросы.</dd>
+<dt>Срок завершения <span class="en">(grace period)</span></dt>
+<dd>Время между просьбой остановить под и его принудительным завершением.</dd>
+</dl>
+
+<p>Обычный веб-сервис может полагаться на значения по умолчанию, а для сервера модели многое нужно указать явно. Оба варианта ниже описывают одни и те же восемь реплик.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Манифесты общего помощника">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">naive_deployment.yaml</span></figcaption>
+  <pre><code># Манифест проходит проверку схемы и подводит на кластере Orion.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: orion-assistant
+  template:
+    metadata:
+      labels:
+        app: orion-assistant
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          command: ["vllm", "serve"]
+          args: ["Qwen/Qwen3-8B-FP8", "--max-model-len", "8192"]
+          env:
+            - name: VLLM_API_KEY
+              value: "orion-key"
+          ports:
+            - containerPort: 8000
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+          resources:
+            limits:
+              nvidia.com/gpu: 1</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="vllm/vllm-openai:latest">строка 19</span><p>Метку переносят на новые образы. После отказа узла новый под может запуститься с другой версией сервера.</p></div>
+    <div><span class="at" data-anchor='value: "orion-key"'>строка 24</span><p>Ключ виден каждому, кто может прочитать манифест.</p></div>
+    <div><span class="at" data-anchor="initialDelaySeconds: 30">строка 31</span><p>После этой задержки kubelet ждёт трёх неудач с промежутком в десять секунд. Если примерно через минуту после запуска сервер не отвечает, контейнер перезапускают, и загрузка начинается заново.</p></div>
+    <div><span class="at" data-anchor="nvidia.com/gpu: 1">строка 34</span><p>Одна карта любой модели, в том числе H200 NVL.</p></div>
+  </div>
+</figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">deployment.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38, vLLM 0.36.0. Восемь реплик, по одной карте L4, свободных карт нет.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  replicas: 8
+  progressDeadlineSeconds: 1800
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: orion-assistant
+  template:
+    metadata:
+      labels:
+        app: orion-assistant
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-L4
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000                 # пользователь vllm из образа
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+          command: ["vllm", "serve"]
+          args:
+            - Qwen/Qwen3-8B-FP8
+            - --revision=220b46e3b2180893580a4454f21f22d3ebb187d3
+            - --served-model-name=orion-assistant
+            - --load-format=safetensors
+            - --max-model-len=8192
+            - --max-num-seqs=24         # настройки из раздела 6.6
+            - --max-num-batched-tokens=2048
+            - --long-prefill-token-threshold=1024
+            - --default-chat-template-kwargs={"enable_thinking":false}
+            - --disable-fastapi-docs
+            - --shutdown-timeout=60
+            - --host=0.0.0.0
+            - --port=8000
+          env:
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: orion-assistant
+                  key: api-key
+            - name: HF_HUB_CACHE
+              value: /weights/hub
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: DO_NOT_TRACK
+              value: "1"
+          ports:
+            - name: api
+              containerPort: 8000
+          startupProbe:                 # до 10 минут на запуск
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health_generate?timeout_s=20
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 25
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:                    # процессор и память приняты нами
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: weights
+              mountPath: /weights
+              readOnly: true
+            - name: cache
+              mountPath: /home/vllm/.cache
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: weights
+            readOnly: true
+        - name: cache
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: orion-assistant
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  selector:
+    app: orion-assistant
+  ports:
+    - port: 8000
+      targetPort: api</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="maxSurge: 0">строка 13</span><p>Поды сверх нужного числа не создаются, потому что карты для них нет.</p></div>
+    <div><span class="at" data-anchor="terminationGracePeriodSeconds: 90">строка 24</span><p>Десять секунд паузы перед остановкой, шестьдесят на начатые ответы и двадцать запаса.</p></div>
+    <div><span class="at" data-anchor="nvidia.com/gpu.product: NVIDIA-L4">строка 26</span><p>Сверьте значение с меткой на своём узле, так как оно получено из названия, которое сообщает драйвер.</p></div>
+    <div><span class="at" data-anchor="runAsUser: 2000">строка 33</span><p>В образе подготовлен пользователь без прав администратора.</p></div>
+    <div><span class="at" data-anchor="vllm/vllm-openai@sha256">строка 39</span><p>Хеш содержимого указывает на единственный образ.</p></div>
+    <div><span class="at" data-anchor="--shutdown-timeout=60">строка 52</span><p>Без этого параметра сервер прерывает начатые ответы сразу, как только его просят остановиться.</p></div>
+    <div><span class="at" data-anchor="failureThreshold: 60">строка 75</span><p>Шестьдесят попыток с промежутком в десять секунд.</p></div>
+    <div><span class="at" data-anchor="path: /health_generate?timeout_s=20">строка 85</span><p>Сервер ждёт свободного шага до двадцати секунд, поэтому kubelet должен ждать дольше.</p></div>
+    <div><span class="at" data-anchor="unhealthyPodEvictionPolicy: AlwaysAllow">строка 132</span><p>Неисправный под не мешает освободить узел.</p></div>
+  </div>
+</figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>В таблице показано, что происходит с двумя манифестами в одинаковых ситуациях.</p>
+    <div class="tw"><table>
+    <thead><tr><th>Ситуация</th><th>Наивно</th><th>Продуманно</th></tr></thead>
+    <tbody>
+    <tr><th scope="row">Размещение</th><td>любая карта</td><td>только L4</td></tr>
+    <tr><th scope="row">Долгий запуск</th><td>перезапуски по кругу</td><td>десять минут на загрузку</td></tr>
+    <tr><th scope="row">Движок завис</th><td>запросы продолжают приходить</td><td>под исключён из Service</td></tr>
+    <tr><th scope="row">Обновление</th><td>сразу остановлены две реплики из восьми</td><td>одна реплика из восьми</td></tr>
+    <tr><th scope="row">Остановка</th><td>ответы обрываются</td><td>ответы завершаются</td></tr>
+    <tr><th scope="row">Новый под</th><td>любая версия образа</td><td>проверенная версия</td></tr>
+    </tbody></table></div>
+  </div>
+</div>
+
+<h4>Проверки состояния</h4>
+
+<p>У vLLM есть два пути для проверок. Путь <code>/health</code> сообщает, работают ли процессы сервера. Путь <code>/health_generate</code> дополнительно показывает, может ли каждая карта выполнить шаг модели.<a class="src" data-source="vllm-health" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/online_serving/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, проверки состояния</a> В <a href="#s-5-7" data-secref="5.7">разделе 5.7</a> они сопоставлены с путями других серверов. Три проверки манифеста используют их для разных решений.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Проверка</th><th>Путь</th><th>При неудаче</th></tr></thead>
+<tbody>
+<tr><th scope="row">запуска</th><td><code>/health</code></td><td>контейнер перезапускают, когда попытки исчерпаны</td></tr>
+<tr><th scope="row">живости</th><td><code>/health</code></td><td>контейнер перезапускают</td></tr>
+<tr><th scope="row">готовности</th><td><code>/health_generate</code></td><td>под не получает запросов и продолжает работать</td></tr>
+</tbody></table></div>
+
+<p>Две другие проверки не начинаются, пока не пройдена проверка запуска.<a class="src" data-source="k8s-probes" href="https://kubernetes.io/docs/concepts/workloads/pods/probes/" target="_blank" rel="noreferrer">Kubernetes, проверки состояния</a> Поэтому долгая загрузка больше не похожа на зависание. Число попыток выбирают по времени запуска из собственного журнала и добавляют запас. В <a href="#s-13-4" data-secref="13.4">разделе 13.4</a> это время разложено на этапы.</p>
+
+<p>Проверка готовности почти не нагружает сервер. Занятый сервер отвечает без дополнительной работы, а простаивающий выполняет один пробный шаг. Но срок ожидания для неё нужно увеличить. Kubernetes по умолчанию ждёт <data data-kind="cited" data-ref="vllm-k8s">1 с</data>, а vLLM может отвечать до <data data-kind="cited" data-ref="vllm-k8s">20 с</data>.<a class="src" data-source="vllm-k8s" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/deployment/k8s.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Kubernetes</a> Та же документация не советует проверять живость через <code>/health_generate</code>. Сервер в режиме сна сообщает, что не готов, и при такой проверке живости kubelet перезапустил бы исправный контейнер.</p>
+
+<h4>Остановка сервера модели</h4>
+
+<p>При удалении пода одновременно происходят два события. Kubelet начинает останавливать контейнер, а управляющий слой отмечает адрес пода как неготовый.<a class="src" data-source="k8s-termination" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/" target="_blank" rel="noreferrer">Kubernetes, завершение подов</a> Балансировщики узнают об этом с опозданием, поэтому некоторое время новые запросы ещё приходят. Пауза в <code>preStop</code> перекрывает это опоздание, потому что сервер в течение неё работает.</p>
+
+<p>После паузы сервер получает сигнал <code>TERM</code>. По умолчанию vLLM прерывает начатые запросы, а <code>--shutdown-timeout</code> даёт им время завершиться.<a class="src" data-source="vllm-shutdown" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, shutdown_timeout</a> Срок завершения включает и паузу, и это время. По умолчанию Kubernetes отводит на всё <data data-kind="cited" data-ref="k8s-termination">30 секунд</data>. Значение 60 принято нами. Замените его длительностью самых длинных ответов в вашей нагрузке.</p>
+
+<h4>Обновление без свободной карты</h4>
+
+<p>По умолчанию Deployment при обновлении может остановить четверть подов и создать ещё четверть сверх нужного числа.<a class="src" data-source="k8s-deployment" href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/" target="_blank" rel="noreferrer">Kubernetes, Deployment</a> Для восьми реплик это две остановленные и две дополнительные реплики. Свободной карты L4 у Orion нет, поэтому два дополнительных пода ждут, а две старые реплики останавливаются сразу. Пока новые серверы не загрузятся, сервис теряет 25 % пропускной способности.</p>
+
+<p>При значениях <code>maxSurge: 0</code> и <code>maxUnavailable: 1</code> реплики заменяются по одной, и потеря составляет 12,5 %. Обновление занимает больше времени, потому что запуск повторяется восемь раз. Неудачная версия выводит из строя только одну реплику, так как следующую не трогают, пока новый под не готов. Обновление начинают в часы низкой нагрузки, а если таких часов нет, держат одну карту свободной. Постепенный перевод настоящих запросов на новую версию описан в <a href="#s-14-4" data-secref="14.4">разделе 14.4</a>.</p>
+
+<p>При одной, двух или трёх репликах значения по умолчанию действуют иначе. Четверть, округлённая вниз, не позволяет остановить ни одного пода, а четверть, округлённая вверх, разрешает создать один дополнительный под. Если свободной карты нет, этот под ждёт бесконечно, и обновление не начинается.</p>
+
+<h4>Обслуживание узлов и приём запросов</h4>
+
+<p>Объект PodDisruptionBudget ограничивает число подов, которые можно одновременно выселить при выводе узлов из обслуживания. На обновление Deployment он не действует и от отказа узла не защищает.<a class="src" data-source="k8s-pdb" href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/" target="_blank" rel="noreferrer">Kubernetes, прерывания</a> В заполненном кластере он может совсем остановить вывод узла. Первая выселенная реплика узла L4 не находит свободной карты, и объект не отпускает остальные три. Перед такими работами число реплик уменьшают. Порядок вывода описан в <a href="#s-14-6" data-secref="14.6">разделе 14.6</a>.</p>
+
+<p>Объект Service даёт восьми репликам общий адрес. В обычном режиме <code>iptables</code> он выбирает реплику случайно и не знает ни очереди, ни кэша серверов.<a class="src" data-source="k8s-service-proxy" href="https://kubernetes.io/docs/reference/networking/virtual-ips/" target="_blank" rel="noreferrer">Kubernetes, виртуальные адреса</a> В <a href="#s-11-2" data-secref="11.2">разделе 11.2</a> этот выбор заменён маршрутизацией с учётом кэша.</p>
+
+<h4>Права доступа</h4>
+
+<p>Контейнер работает от имени пользователя 2000, которого образ vLLM предусматривает для запуска без прав администратора.<a class="src" data-source="vllm-nonroot" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/deployment/docker.md" target="_blank" rel="noreferrer">vLLM 0.36.0, запуск без прав администратора</a> Каталог весов подключён только для чтения, и на него указывает переменная <code>HF_HUB_CACHE</code>.<a class="src" data-source="hf-env" href="https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables" target="_blank" rel="noreferrer">Hugging Face Hub, переменные</a> Кэш компиляции попадает на отдельный том с правом записи. Ключ берётся из объекта Secret. Сетевые правила из <a href="#s-16-6" data-secref="16.6">раздела 16.6</a> подходят этим подам без изменений, кроме метки.</p>
+
+<h3 id="s-12-4"><span class="num">12.4</span>Динамическое выделение ресурсов</h3>
+
+<dl class="def">
+<dt>Динамическое выделение ресурсов <span class="en">(dynamic resource allocation, DRA)</span></dt>
+<dd>Механизм Kubernetes, при котором под описывает нужные устройства, а планировщик выбирает конкретные устройства по их свойствам.</dd>
+<dt>ResourceSlice</dt>
+<dd>Список устройств узла с их свойствами. Его публикует драйвер.</dd>
+<dt>DeviceClass</dt>
+<dd>Именованная категория устройств с условием, которому они отвечают. Её создаёт администратор кластера.</dd>
+<dt>ResourceClaim</dt>
+<dd>Заявка на устройства вместе с результатом выделения. Kubernetes создаёт её для каждого пода по шаблону ResourceClaimTemplate.</dd>
+</dl>
+
+<p>При плагине устройств планировщик видит число. При DRA он видит каждую карту с названием модели и объёмом памяти. Условие на карту записано в самом запросе, поэтому метки узлов для этого больше не нужны. Диаграмма прослеживает заявку от драйвера до контейнера, а внизу показывает прежний путь.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 420" role="img" aria-label="Путь заявки на карты: драйвер DRA публикует ResourceSlice, заявка ResourceClaim ссылается на класс DeviceClass, планировщик записывает выбранные карты в заявку, kubelet просит драйвер подготовить их и запускает контейнер. Внизу путь плагина устройств с целочисленным счётчиком" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar12a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="24" y="20" width="832" height="140" rx="8" fill="none" stroke="var(--line)" stroke-width="1.5"/><text x="44" y="44" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Kubernetes API</text><rect x="24" y="200" width="832" height="124" rx="8" fill="none" stroke="var(--line)" stroke-width="1.5"/><text x="836" y="224" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Узел с картами</text>
+  <g data-step="1" data-caption="Драйвер находит карты своего узла и публикует их в объекте ResourceSlice с названием модели, объёмом памяти и другими свойствами."><rect x="44" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="129" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Драйвер DRA</text><text x="129" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">на каждом узле</text><rect x="44" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="129" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">ResourceSlice</text><text x="129" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">карты и их свойства</text><path d="M129,240 V144" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="2" data-caption="Kubernetes создаёт для пода заявку ResourceClaim по шаблону. Заявка называет класс DeviceClass, а класс содержит условие, которому должна отвечать карта."><rect x="244" y="84" width="150" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="319" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">DeviceClass</text><text x="319" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">условие CEL</text><rect x="424" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="509" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">ResourceClaim</text><text x="509" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запрос и результат</text><path d="M424,113 H396" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="3" data-caption="Планировщик сравнивает условие с опубликованными картами, выбирает узел и записывает выбранные карты в заявку."><rect x="664" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="749" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Планировщик</text><text x="749" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">выбирает карты</text><path d="M129,84 V64 H749 V82" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M664,113 H596" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="4" data-caption="Kubelet выбранного узла получает под и просит драйвер подготовить именно те карты, которые названы в заявке."><rect x="424" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="509" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">kubelet</text><text x="509" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запускает под</text><path d="M749,142 V180 H509 V238" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M424,269 H216" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><text x="319" y="260" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">подготовить карты</text></g>
+  <g data-step="5" data-caption="Контейнер запускается и видит только карты своей заявки."><rect x="664" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="749" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Контейнер</text><text x="749" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">видит свои карты</text><path d="M594,269 H662" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="6" data-caption="Плагин устройств сообщает только число. Планировщик вычитает целые числа, а конкретные карты на узле выбирает kubelet."><text x="44" y="354" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Прежний путь: плагин устройств</text><rect x="44" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="129" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">плагин устройств</text><rect x="244" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="329" y="391" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">nvidia.com/gpu: 4</text><rect x="454" y="368" width="180" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="544" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">планировщик вычитает</text><rect x="664" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="749" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">kubelet берёт карты</text><path d="M214,387 H242" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M414,387 H452" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M634,387 H662" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> При DRA планировщик знает свойства каждой карты и записывает свой выбор в заявку. При плагине устройств он видит только счётчик, поэтому модель карты приходится описывать метками узлов.</figcaption>
+</figure>
+
+<p>Драйвер NVIDIA публикует название модели, архитектуру, уникальный номер карты, объём памяти и адрес на шине PCIe.<a class="src" data-source="dra-nvidia-attributes" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/resourceslice-attributes.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1, свойства</a> Условие записывают на языке выражений CEL (Common Expression Language). Для Orion достаточно одного класса на каждую модель карты.</p>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">resource_claim.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38, драйвер DRA от NVIDIA 0.5.1. Классы создаёт администратор.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: l4
+spec:
+  extendedResourceName: orion.example/l4
+  selectors:
+    - cel:
+        expression: &gt;-
+          device.driver == 'gpu.nvidia.com' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA L4'
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: h200-nvl
+spec:
+  selectors:
+    - cel:
+        expression: &gt;-
+          device.driver == 'gpu.nvidia.com' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA H200 NVL'
+---
+# Шаблон создаёт команда модели рядом со своими подами.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: four-h200-nvl
+  namespace: model
+spec:
+  spec:
+    devices:
+      requests:
+        - name: cards
+          exactly:
+            deviceClassName: h200-nvl
+            allocationMode: ExactCount
+            count: 4</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="extendedResourceName: orion.example/l4">строка 7</span><p>Поды могут запрашивать этот класс числом, как при плагине устройств.</p></div>
+    <div><span class="at" data-anchor="productName == 'NVIDIA L4'">строка 13</span><p>Название в том виде, в каком его сообщает драйвер. Перед записью условия посмотрите объекты ResourceSlice в своём кластере.</p></div>
+    <div><span class="at" data-anchor="kind: ResourceClaimTemplate">строка 29</span><p>Для каждого пода Kubernetes создаёт отдельную заявку и удаляет её вместе с подом.</p></div>
+    <div><span class="at" data-anchor="count: 4">строка 41</span><p>Все четыре карты принадлежат одному узлу, потому что под работает на одном узле.</p></div>
+  </div>
+</figure>
+
+<p>У класса <code>l4</code> заполнено поле <code>extendedResourceName</code>. Запросы с этим именем планировщик выполняет устройствами класса.<a class="src" data-source="k8s-dra-extended" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/" target="_blank" rel="noreferrer">Kubernetes, расширенные ресурсы и DRA</a> Поэтому манифест из предыдущего раздела меняется в двух местах. Строка <code>nvidia.com/gpu: 1</code> превращается в <code>orion.example/l4: 1</code>, а <code>nodeSelector</code> удаляют. DeepSeek V3.2 ссылается на шаблон <code>four-h200-nvl</code> в <a href="#s-12-5" data-secref="12.5">разделе 12.5</a>.</p>
+
+<h4>Что уже стабильно</h4>
+
+<p>Основа DRA стабильна с Kubernetes 1.34.<a class="src" data-source="k8s-dra-ga" href="https://kubernetes.io/blog/2025/08/27/kubernetes-v1-34-release/" target="_blank" rel="noreferrer">Kubernetes 1.34, выпуск</a> Дополнительные возможности стали стабильными позже, а одна важная возможность ещё находится на ранней стадии.<a class="src" data-source="k8s-feature-gates" href="https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/features/kube_features.go" target="_blank" rel="noreferrer">Kubernetes 1.38, переключатели возможностей</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Возможность</th><th>Состояние</th><th>Назначение</th></tr></thead>
+<tbody>
+<tr><th scope="row">заявки и классы</th><td>стабильно с 1.34</td><td>запрос карт по свойствам</td></tr>
+<tr><th scope="row">расширенные ресурсы</th><td>стабильно с 1.37</td><td>прежний запрос числом</td></tr>
+<tr><th scope="row">ограничения устройств</th><td>стабильно с 1.37</td><td>исключить одну неисправную карту</td></tr>
+<tr><th scope="row">делимые устройства</th><td>стабильно с 1.38</td><td>описать части карты</td></tr>
+<tr><th scope="row">расходуемая ёмкость</th><td>стабильно с 1.38</td><td>делить карту долями</td></tr>
+<tr><th scope="row">вытеснение подов</th><td>альфа, выключено</td><td>забрать карты у менее важных подов</td></tr>
+</tbody></table></div>
+
+<p>Зрелость Kubernetes и зрелость драйвера нужно оценивать отдельно. На странице драйвера NVIDIA 0.5.1 сказано, что выделение карт официально ещё не поддерживается, и установочный пакет по умолчанию его выключает.<a class="src" data-source="dra-nvidia-readme" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/README.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1</a> Документация GPU Operator 26.7.3, который устанавливает тот же драйвер, относит выделение целых карт к общедоступным возможностям.<a class="src" data-source="gpu-operator-dra" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/dra-intro-install.html" target="_blank" rel="noreferrer">GPU Operator, DRA</a> Уточните у поставщика, какое из двух утверждений действует для вашего договора поддержки.</p>
+
+<p>У перехода на DRA сегодня есть недостатки. Плагин устройств сообщает о неисправной карте, и узел предлагает на одну карту меньше. В драйвере DRA такая проверка экспериментальная и по умолчанию выключена.<a class="src" data-source="dra-nvidia-gates" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/feature-gates.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1, переключатели</a> Поэтому отказавшую карту может получить следующий под, и находить её приходится по метрикам из <a href="#s-14-5" data-secref="14.5">раздела 14.5</a>. Кроме того, более важный под не вытесняет менее важный, если тот получил карты через DRA.<a class="src" data-source="k8s-dra" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/" target="_blank" rel="noreferrer">Kubernetes, DRA</a></p>
+
+<h4>Выбор для Orion</h4>
+
+<p>GPU Operator управляет в кластере либо DRA, либо плагином устройств, но не обоими сразу, и готовый кластер он не преобразует.<a class="src" data-source="gpu-operator-dra" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/dra-intro-install.html" target="_blank" rel="noreferrer">GPU Operator, DRA</a> Поэтому выбор делают для всего кластера. Orion создаёт новый кластер с двумя моделями карт и выбирает DRA. Работающему кластеру с одной моделью карт переход приносит мало пользы, и там можно оставить плагин устройств.</p>
+
+<h3 id="s-12-5"><span class="num">12.5</span>Группа узлов как одно целое</h3>
+
+<dl class="def">
+<dt>LeaderWorkerSet <span class="en">(LWS)</span></dt>
+<dd>Дополнительный объект Kubernetes, который управляет группами подов. Одной репликой считается целая группа заданного размера.</dd>
+<dt>Ведущий и ведомый под <span class="en">(leader, worker)</span></dt>
+<dd>Первый под группы и остальные её поды. Для vLLM ведущий под соответствует головному узлу.</dd>
+</dl>
+
+<p>Deployment не подходит для DeepSeek V3.2. Он считает поды независимыми, перезапускает их по одному и не сообщает им номера. А двум серверам vLLM нужны разные номера узлов и адрес головного узла. Если один из них остановился, другой не может продолжать работу.</p>
+
+<p>LeaderWorkerSet создаёт для каждой реплики ведущий под и ведомые поды. Каждому контейнеру он передаёт переменные <code>LWS_LEADER_ADDRESS</code>, <code>LWS_GROUP_SIZE</code> и <code>LWS_WORKER_INDEX</code>.<a class="src" data-source="lws-api" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/api/leaderworkerset/v1/leaderworkerset_types.go" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, программный интерфейс</a> Они заменяют значения, которые сценарий из <a href="#s-10-7" data-secref="10.7">раздела 10.7</a> получал вручную.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 400" role="img" aria-label="Группа из двух подов: шлюз обращается к Service, Service указывает только на ведущий под на узле 1, ведомый под работает на узле 2, узлы соединены выделенной сетью, а контроллер создаёт заново оба пода при отказе любого из них" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar12b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="324" y="20" width="532" height="284" rx="8" fill="none" stroke="var(--sF)" stroke-width="1.8" stroke-dasharray="6 4"/><text x="344" y="46" text-anchor="start" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Группа events, одна реплика</text>
+  <rect x="344" y="66" width="236" height="166" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="360" y="88" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Узел 1</text><rect x="360" y="100" width="204" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="462" y="124" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" font-weight="600" fill="currentColor">events-0</text><text x="462" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ведущий: API и шаги</text><rect x="360" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="412" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="464" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="516" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><text x="462" y="216" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">4 карты H200 NVL</text>
+  <rect x="600" y="66" width="236" height="166" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="616" y="88" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Узел 2</text><rect x="616" y="100" width="204" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="718" y="124" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" font-weight="600" fill="currentColor">events-0-1</text><text x="718" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ведомый: только карты</text><rect x="616" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="668" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="720" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="772" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><text x="718" y="216" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">4 карты H200 NVL</text>
+  <path d="M564,129 H616" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <rect x="24" y="100" width="104" height="58" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="76" y="124" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Шлюз</text><text x="76" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">HTTPS</text>
+  <rect x="170" y="100" width="118" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="229" y="124" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Service</text><text x="229" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">только ведущий</text>
+  <path d="M128,129 H168" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <path d="M288,129 H358" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <rect x="344" y="256" width="492" height="30" rx="4" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="590" y="275" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">выделенная сеть, интерфейс eth1</text>
+  <path d="M462,232 V254" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <path d="M718,232 V254" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <rect x="24" y="326" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="109" y="350" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">LeaderWorkerSet</text><text x="109" y="369" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">контроллер</text>
+  <rect x="344" y="334" width="492" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="590" y="359" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">отказал один под: создаются оба</text>
+  <path d="M194,355 H342" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <path d="M590,334 V306" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Запросы приходят только к ведущему поду, а ведомый вычисляет свою часть каждого шага через выделенную сеть. Поды группы могут работать только вместе, поэтому при отказе любого из них контроллер заменяет оба.</figcaption>
+</figure>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">leader_worker_set.yaml</span></figcaption>
+  <pre><code># LeaderWorkerSet 1.1.0, vLLM 0.36.0. DeepSeek V3.2 на двух узлах по четыре карты H200 NVL.
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: events
+  namespace: model
+spec:
+  replicas: 1
+  rolloutStrategy:
+    type: RollingUpdate
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+  leaderWorkerTemplate:
+    size: 2
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: &amp;tolerations
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+        resourceClaims: &amp;claims
+          - name: cards
+            resourceClaimTemplateName: four-h200-nvl
+        containers:
+          - name: vllm
+            # Тот же образ, что и у малой модели.
+            image: &amp;image vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --served-model-name=orion-events
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --disable-fastapi-docs
+              - --shutdown-timeout=120
+              - --host=0.0.0.0
+              - --port=8000
+            env:
+              - name: VLLM_API_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: orion-events
+                    key: api-key
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            ports:
+              - name: api
+                containerPort: 8000
+            startupProbe:               # до часа на загрузку 689,5 ГБ весов
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              failureThreshold: 360
+            livenessProbe:
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              timeoutSeconds: 5
+            readinessProbe:
+              httpGet: {path: "/health_generate?timeout_s=20", port: api}
+              periodSeconds: 10
+              timeoutSeconds: 25
+              failureThreshold: 2
+            lifecycle:
+              preStop:
+                sleep: {seconds: 10}
+            securityContext: &amp;security
+              runAsUser: 0
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+                add: ["IPC_LOCK"]
+            resources: &amp;resources
+              claims:
+                - name: cards
+              requests:                 # принято нами
+                cpu: "32"
+                memory: 256Gi
+              limits:
+                memory: 512Gi
+                rdma/hca_shared_devices_a: 1
+            volumeMounts: &amp;mounts
+              - {name: weights, mountPath: /weights, readOnly: true}
+              - {name: shm, mountPath: /dev/shm}
+        volumes: &amp;volumes
+          - name: weights
+            persistentVolumeClaim: {claimName: weights, readOnly: true}
+          - name: shm
+            emptyDir: {medium: Memory, sizeLimit: 16Gi}
+    workerTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: *tolerations
+        resourceClaims: *claims
+        containers:
+          - name: vllm
+            image: *image
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --headless
+            env:
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            securityContext: *security
+            resources: *resources
+            volumeMounts: *mounts
+        volumes: *volumes
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-events
+  namespace: model
+spec:
+  selector:
+    leaderworkerset.sigs.k8s.io/name: events
+    leaderworkerset.sigs.k8s.io/worker-index: "0"
+  ports:
+    - port: 8000
+      targetPort: api
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: events-group
+  namespace: model
+spec:
+  podSelector: &amp;group
+    matchLabels:
+      leaderworkerset.sigs.k8s.io/name: events
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: *group
+  egress:
+    - to:
+        - podSelector: *group
+    - to:                               # DNS для адреса ведущего пода
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="size: 2">строка 15</span><p>Число подов в группе вместе с ведущим.</p></div>
+    <div><span class="at" data-anchor="restartPolicy: RecreateGroupOnPodRestart">строка 16</span><p>Это значение по умолчанию. Оно записано явно, потому что от него зависит поведение всей группы.</p></div>
+    <div><span class="at" data-anchor="image: &amp;image">строка 34</span><p>Знак <code>&amp;image</code> даёт значению имя, а <code>*image</code> ниже повторяет его. Ведущий и ведомый под не могут разойтись.</p></div>
+    <div><span class="at" data-anchor="--shutdown-timeout=120">строка 53</span><p>Ответы этой модели длятся дольше, чем у малой. Значение принято нами.</p></div>
+    <div><span class="at" data-anchor="failureThreshold: 360">строка 73</span><p>Триста шестьдесят попыток с промежутком в десять секунд.</p></div>
+    <div><span class="at" data-anchor='add: ["IPC_LOCK"]'>строка 91</span><p>Право закреплять память для прямого доступа сетевого адаптера.</p></div>
+    <div><span class="at" data-anchor="rdma/hca_shared_devices_a: 1">строка 100</span><p>Доступ к адаптеру. Этот ресурс публикует отдельный плагин устройств для сетевых адаптеров.</p></div>
+    <div><span class="at" data-anchor="--headless">строка 137</span><p>Ведомый под не принимает запросов, и проверок по HTTP у него нет.</p></div>
+    <div><span class="at" data-anchor='leaderworkerset.sigs.k8s.io/worker-index: "0"'>строка 157</span><p>Номер 0 принадлежит ведущему, поэтому запросы не попадают к ведомому.</p></div>
+    <div><span class="at" data-anchor="name: events-group">строка 165</span><p>Одна политика разрешает обмен внутри группы и поиск адресов по именам.</p></div>
+  </div>
+</figure>
+
+<p>Параметры vLLM те же, что в <a href="#s-10-7" data-secref="10.7">разделе 10.7</a>. Ревизия модели, схема четыре на два, предел длины 8 192 токена и предел в 128 последовательностей повторены в обоих шаблонах.</p>
+
+<h4>Отказ и обновление группы</h4>
+
+<p>При политике <code>RecreateGroupOnPodRestart</code> перезапуск любого контейнера приводит к удалению и созданию всей группы. По умолчанию группа создаётся заново сразу после каждого сбоя. Если задано поле <code>restartBackoff</code>, контроллер увеличивает промежуток между попытками, по умолчанию от <data data-kind="cited" data-ref="lws-api">10 с</data> до <data data-kind="cited" data-ref="lws-api">300 с</data>.<a class="src" data-source="lws-api" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/api/leaderworkerset/v1/leaderworkerset_types.go" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, программный интерфейс</a> Число попыток не ограничено, пока не задано поле <code>maxGroupRestarts</code>.</p>
+
+<p>Проверка готовности ведущего пода охватывает оба узла, потому что пробный шаг выполняют все восемь карт. Если второй узел завис без перезапуска, пробный шаг не завершается, и ведущий под исключается из Service.</p>
+
+<p>Обновление тоже заменяет группу целиком. У Orion одна реплика и нет свободных узлов, поэтому сервис прерывается, пока новая группа не загрузит <data data-kind="cited" data-ref="deepseek-v32-card">689,5 ГБ</data> весов. Обновления заранее согласуют со службой эксплуатации сети. Для работы без перерывов нужна вторая реплика, то есть ещё два узла.</p>
+
+<h4>Сеть между узлами группы</h4>
+
+<p>Поды используют две сети. По обычной сети кластера идут запросы, служебные сообщения и первое подключение к ведущему поду. Обмен между картами проходит через выделенную сеть, которую плагин Multus подключает к поду как интерфейс <code>eth1</code>.<a class="src" data-source="multus-interface" href="https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/docs/how-to-use.md" target="_blank" rel="noreferrer">Multus, имя интерфейса</a> Саму сеть <code>exchange</code> описывает администратор.</p>
+
+<p>Политика из листинга добавляет разрешение для групп, о котором говорилось в <a href="#s-16-6" data-secref="16.6">разделе 16.6</a>. Она открывает и доступ к службе DNS, потому что при полном запрете исходящих соединений адрес ведущего пода не найти. На дополнительные сети обычные объекты NetworkPolicy не действуют.<a class="src" data-source="multi-networkpolicy" href="https://github.com/k8snetworkplumbingwg/multi-networkpolicy/blob/master/README.md" target="_blank" rel="noreferrer">Multi-networkpolicy</a> Поэтому выделенную сеть изолируют на коммутаторе и не подключают к ней другие серверы.</p>
+
+<p>Контейнеры группы работают с правами администратора, в отличие от восьми малых реплик. Причина в праве <code>IPC_LOCK</code>, без которого нет прямого доступа к памяти карт.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм</a> Процессу обычного пользователя Kubernetes добавленное право не передаёт.<a class="src" data-source="kep-ambient" href="https://github.com/kubernetes/enhancements/blob/master/keps/sig-security/2763-ambient-capabilities/README.md" target="_blank" rel="noreferrer">Kubernetes, передача прав процессу</a> Все остальные права сняты, а веса по-прежнему доступны только для чтения.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Направлять Service на все поды группы по общей метке, например <code>app</code>. У ведомого пода нет проверки готовности, и он сразу считается готовым. Часть запросов попадает к нему и получает отказ, потому что порт он не слушает.</div>
+
+<h4>Совместимость версий</h4>
+
+<p>Версию кластера определяет самый медленный его компонент. LeaderWorkerSet 1.1.0 проверен на Kubernetes от 1.34 до 1.37.<a class="src" data-source="lws-readme" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/installation/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, установка</a> В таблицах платформ GPU Operator 26.7.3 указаны версии от 1.33 до 1.37.<a class="src" data-source="gpu-operator-platforms" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/platform-support.html" target="_blank" rel="noreferrer">GPU Operator, платформы</a> Версии 1.38 нет в обоих списках. Всё, что используют манифесты Orion, стабильно уже в 1.37, поэтому для эксплуатации мы рекомендуем её, пока оба проекта не подтвердят поддержку 1.38.</p>
+
+<h3 id="s-12-6"><span class="num">12.6</span>Групповое планирование</h3>
+
+<dl class="def">
+<dt>Групповое планирование <span class="en">(gang scheduling)</span></dt>
+<dd>Размещение группы, при котором узлы получают либо все её поды одновременно, либо ни один.</dd>
+</dl>
+
+<p>LeaderWorkerSet удерживает поды группы вместе при перезапуске, но не размещает их вместе. Обычный планировщик рассматривает поды по одному. Если двум группам нужны одни и те же два узла, ведущий под каждой может занять по узлу. Тогда оба ведомых пода ждут узла, который никогда не освободится.</p>
+
+<p>Программа ниже моделирует два узла Orion с картами H200 NVL в течение восьми часов. В первом случае группа <code>events</code> встречается с пробной группой, которой тоже нужны два узла. Во втором она встречается с потоком малых заданий, каждое из которых занимает один узел на час.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">gang_scheduling.py</span></figcaption>
+  <pre><code>"""Два узла и группы, которым нужны оба: размещение по одному поду и целыми группами."""
+from dataclasses import dataclass
+
+NODES = 2                 # узлы Orion с картами H200 NVL
+CARDS = 4                 # карт в узле, под занимает все
+HORIZON = 8 * 60          # минут наблюдения
+
+
+@dataclass
+class Group:
+    name: str
+    pods: int             # по одному поду на узел
+    arrives: int          # минута создания подов
+    works: int            # минут от запуска до конца
+    placed: int = 0
+    start: int | None = None
+
+
+def place(waiting: list[Group], free: int, gang: bool) -&gt; int:
+    """Разместить ожидающие поды и вернуть число узлов, оставшихся свободными."""
+    if gang:
+        for g in waiting:                             # все поды группы или ни одного
+            if g.pods &lt;= free:
+                g.placed, free = g.pods, free - g.pods
+        return free
+    queue = [(g.arrives, index, g) for g in waiting for index in range(g.placed, g.pods)]
+    for _, _, g in sorted(queue, key=lambda pod: pod[:2]):
+        if free:                                      # ведущие поды создаются раньше ведомых
+            g.placed, free = g.placed + 1, free - 1
+    return free
+
+
+def simulate(groups: list[Group], gang: bool) -&gt; tuple[float, float]:
+    """Вернуть карто-часы у групп, которые ещё не работают, и свободные карто-часы."""
+    free, held, idle = NODES, 0, 0
+    for minute in range(HORIZON):
+        free += sum(g.pods for g in groups if g.start is not None and minute == g.start + g.works)
+        waiting = [g for g in groups if g.arrives &lt;= minute and g.start is None]
+        free = place(waiting, free, gang)
+        for g in waiting:
+            if g.placed == g.pods:
+                g.start = minute
+        held += CARDS * sum(g.placed for g in waiting if g.start is None)
+        idle += CARDS * free
+    return held / 60, idle / 60
+
+
+def two_groups() -&gt; list[Group]:
+    return [Group("events", 2, 0, 120), Group("trial", 2, 0, 60)]
+
+
+def small_stream() -&gt; list[Group]:
+    """Каждые полчаса приходит часовое задание на один узел, а группа приходит на 10-й минуте."""
+    return [Group("events", 2, 10, 120)] + [Group("small", 1, 30 * i, 60) for i in range(8)]
+
+
+def show(title: str, groups: list[Group], gang: bool) -&gt; list[Group]:
+    held, idle = simulate(groups, gang)
+    print(f"{title}, {'целыми группами' if gang else 'по одному поду'}")
+    for g in groups:
+        if g.pods == NODES:
+            print(f"  {g.name}: " + ("не запускается" if g.start is None else f"ожидание {g.start - g.arrives} мин"))
+    print(f"  карто-часы: занято без работы {held:.1f}, свободно {idle:.1f}")
+    return groups
+
+
+if __name__ == "__main__":
+    stuck = show("Две группы", two_groups(), False)
+    turns = show("Две группы", two_groups(), True)
+    early = show("Группа и малые задания", small_stream(), False)
+    late = show("Группа и малые задания", small_stream(), True)
+    assert all(g.start is None for g in stuck) and all(g.start is not None for g in turns)
+    assert early[0].start is not None and late[0].start is not None and early[0].start &lt; late[0].start</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="if g.pods &lt;= free:">строка 23</span><p>Групповое размещение сравнивает с числом свободных узлов всю группу.</p></div>
+    <div><span class="at" data-anchor="for _, _, g in sorted(queue">строка 27</span><p>Обычный планировщик берёт поды в порядке создания.</p></div>
+    <div><span class="at" data-anchor="held += CARDS *">строка 43</span><p>Карты, которые группа уже получила, но использовать пока не может.</p></div>
+    <div><span class="at" data-anchor='[Group("small", 1, 30 * i, 60)'>строка 54</span><p>Восемь малых заданий поочерёдно занимают узлы до 270-й минуты.</p></div>
+  </div>
+</figure>
+
+<p>В таблице указано, сколько ждёт группа <code>events</code> и сколько карто-часов группы занимают без работы.</p>
+
+<div class="tw" data-kind="computed" data-ref="gang_scheduling"><table>
+<thead><tr><th>Случай</th><th>Размещение</th><th>Ожидание</th><th>Занято</th></tr></thead>
+<tbody>
+<tr><th scope="row">две группы</th><td>по одному поду</td><td>не запускается</td><td>64,0</td></tr>
+<tr><th scope="row">две группы</th><td>целой группой</td><td>0 мин</td><td>0,0</td></tr>
+<tr><th scope="row">малые задания</th><td>по одному поду</td><td>50 мин</td><td>3,3</td></tr>
+<tr><th scope="row">малые задания</th><td>целой группой</td><td>260 мин</td><td>0,0</td></tr>
+</tbody></table></div>
+
+<p>При двух группах размещение по одному поду занимает все восемь карт на все восемь часов, и ни одна модель не работает. Групповое размещение устраняет взаимную блокировку. Пробная группа ждёт своей очереди <data data-kind="computed" data-ref="gang_scheduling">120</data> минут.</p>
+
+<p>Второй случай показывает недостаток группового размещения. Группа, которой нельзя занимать узлы по одному, не может собрать их, пока приходят малые задания. Она ждёт <data data-kind="computed" data-ref="gang_scheduling">260</data> минут вместо <data data-kind="computed" data-ref="gang_scheduling">50</data>. Поэтому вместе с групповым планированием нужно правило, которое защищает большие группы: отдельные узлы, квота или приоритет.</p>
+
+<h4>Три способа включить</h4>
+
+<div class="tw"><table>
+<thead><tr><th>Средство</th><th>Вместе с LWS</th><th>Состояние</th></tr></thead>
+<tbody>
+<tr><th scope="row">сам Kubernetes</th><td>поле <code>scheduling</code> в описании</td><td>бета в Kubernetes, альфа в LWS, выключено в обоих</td></tr>
+<tr><th scope="row">Volcano</th><td>настройка контроллера LWS</td><td>отдельный планировщик</td></tr>
+<tr><th scope="row">Kueue</th><td>метка очереди на объекте</td><td>квота; группа ждёт до размещения</td></tr>
+</tbody></table></div>
+
+<p>В Kubernetes 1.38 группу описывает объект PodGroup. Планировщик ждёт, пока созданы все её поды, и затем ищет места для всех за одну попытку.<a class="src" data-source="k8s-gang" href="https://kubernetes.io/docs/concepts/scheduling-eviction/gang-scheduling/" target="_blank" rel="noreferrer">Kubernetes, групповое планирование</a> Возможность находится в стадии бета и по умолчанию выключена, стабильная версия намечена на 1.39.<a class="src" data-source="k8s-was-blog" href="https://kubernetes.io/blog/2026/12/17/kubernetes-v1-38-workload-aware-scheduling/" target="_blank" rel="noreferrer">Kubernetes 1.38, планирование групп</a> LeaderWorkerSet создаёт такую группу для каждой реплики, если в описании есть строка <code>scheduling: {}</code>. Это поле задают только при создании объекта.<a class="src" data-source="lws-gang" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/gang-scheduling/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, групповое планирование</a></p>
+
+<p>Volcano заменяет планировщик для выбранных подов, и LeaderWorkerSet создаёт группу для него.<a class="src" data-source="lws-volcano" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/volcano-scheduling/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, Volcano</a> Kueue действует раньше планировщика. Он задерживает все поды группы, пока в квоте не найдётся места для группы целиком.<a class="src" data-source="kueue-lws" href="https://kueue.sigs.k8s.io/docs/tasks/run/leaderworkerset/" target="_blank" rel="noreferrer">Kueue, LeaderWorkerSet</a> Карты, запрошенные через DRA, он тоже умеет считать, и эта возможность находится в стадии бета.<a class="src" data-source="kueue-dra" href="https://kueue.sigs.k8s.io/docs/concepts/dynamic_resource_allocation/" target="_blank" rel="noreferrer">Kueue, DRA</a> Если квота равна числу карт, две группы никогда не будут допущены к одним и тем же узлам.</p>
+
+<p>Приоритет подов компании Orion пока не поможет. Поды из PodGroup не вытесняют другие, если карты выделены через DRA.<a class="src" data-source="k8s-dra-features" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-features/" target="_blank" rel="noreferrer">Kubernetes, возможности DRA</a></p>
+
+<h4>Решение для Orion</h4>
+
+<p>Orion не включает групповое планирование. Узлы с H200 NVL закрыты ограничением для других подов, и на них работает одна группа. При обновлении старую группу удаляют до создания новой, поэтому две группы не соперничают. Правило изменится, когда для тех же узлов появится вторая группа, например для испытания новой модели. Тогда мы рекомендуем Kueue с квотой в восемь карт, потому что ему не нужны бета-возможности самого Kubernetes.</p>
+
+<h3 id="s-12-7" data-level="3"><span class="num">12.7</span>Вглубь: топология и разделение ускорителя</h3>
+
+<p data-level="3">Две карты одного узла не всегда равноценны. Они могут быть подключены к разным процессорам, а одну карту можно разделить между несколькими подами. Для этих двух вопросов в Kubernetes есть разные средства.</p>
+
+<h4 data-level="3">Расположение карт и адаптеров</h4>
+
+<p data-level="3">В сервере с двумя процессорами две области памяти, и доступ к удалённой области медленнее. Такое устройство называют неоднородным доступом к памяти (non-uniform memory access, NUMA). Если процесс работает на одном процессоре, а его карта подключена к другому, все данные проходят через соединение между процессорами. То же относится к карте и сетевому адаптеру. В <a href="#s-10-5" data-secref="10.5">разделе 10.5</a> показано, что прямой доступ работает, только когда оба подключены к одному корневому комплексу PCIe.</p>
+
+<p data-level="3">При плагине устройств этим занимается Topology Manager, часть kubelet. Он подбирает ядра процессора, память и устройства из одной области NUMA. Он действует после выбора узла, и планировщик о нём не знает. При строгой политике под может попасть на узел и получить там отказ.<a class="src" data-source="k8s-topology-manager" href="https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/" target="_blank" rel="noreferrer">Kubernetes, Topology Manager</a></p>
+
+<p data-level="3">При DRA расположение известно до размещения. Драйвер NVIDIA публикует корневой комплекс каждой карты в свойстве <code>resource.kubernetes.io/pcieRoot</code>.<a class="src" data-source="dra-nvidia-attributes" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/resourceslice-attributes.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1, свойства</a> Заявка может потребовать, чтобы у карты и адаптера оно совпадало, если драйвер адаптера тоже публикует это свойство.</p>
+
+<p data-level="3">Группе DeepSeek V3.2 такое условие не поможет. Каждый её под берёт все четыре карты узла и единственный адаптер, и выбирать не из чего. Расположение определяется при заказе сервера. Условие становится полезным на узлах с восемью картами и несколькими адаптерами, где под занимает только часть из них.</p>
+
+<h4 data-level="3">Разделение карты</h4>
+
+<dl class="def" data-level="3">
+<dt>MIG <span class="en">(multi-instance GPU)</span></dt>
+<dd>Аппаратное разделение карты на экземпляры с собственными вычислительными блоками, памятью и долей кэша.</dd>
+<dt>Разделение времени <span class="en">(time-slicing)</span></dt>
+<dd>Несколько процессов по очереди занимают всю карту.</dd>
+<dt>MPS <span class="en">(multi-process service)</span></dt>
+<dd>Служба NVIDIA, которая позволяет нескольким процессам вычислять на одной карте одновременно.</dd>
+</dl>
+
+<p data-level="3">Три способа различаются тем, как один процесс на карте может повлиять на другой.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Способ</th><th>Память</th><th>Отказ</th><th>Карты</th></tr></thead>
+<tbody>
+<tr><th scope="row">MIG</th><td>разделена аппаратно</td><td>остаётся в экземпляре</td><td>H200 NVL да, L4 нет</td></tr>
+<tr><th scope="row">Время</th><td>общая, без пределов</td><td>затрагивает все процессы</td><td>обе</td></tr>
+<tr><th scope="row">MPS</th><td>адреса раздельные, предел можно задать</td><td>затрагивает все процессы</td><td>обе</td></tr>
+</tbody></table></div>
+
+<p data-level="3">В списке карт с поддержкой MIG есть H200 NVL и нет L4.<a class="src" data-source="nvidia-mig-gpus" href="https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-gpus.html" target="_blank" rel="noreferrer">NVIDIA MIG, поддерживаемые карты</a> H200 делится не больше чем на семь экземпляров наименьшего профиля <code>1g.18gb</code> или на два экземпляра профиля <code>3g.71gb</code>.<a class="src" data-source="nvidia-mig-profiles" href="https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html" target="_blank" rel="noreferrer">NVIDIA MIG, профили</a> При разделении времени процессы не изолированы ни по памяти, ни по отказам.<a class="src" data-source="nvidia-time-slicing" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html" target="_blank" rel="noreferrer">GPU Operator, разделение времени</a> При MPS о неустранимой ошибке одного процесса узнают все процессы на карте, и они должны завершиться.<a class="src" data-source="nvidia-mps" href="https://docs.nvidia.com/deploy/mps/when-to-use-mps.html" target="_blank" rel="noreferrer">NVIDIA MPS</a> Доля памяти и вычислений для каждого процесса задаётся в настройках.<a class="src" data-source="dra-nvidia-mps" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/guides/mps.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1, MPS</a></p>
+
+<p data-level="3">При разделении времени сервер модели мешает другим процессам на той же карте. vLLM занимает под кэш почти всю память карты, и второму серверу места не остаётся. Даже если ограничить память, время шага начинает зависеть от другого сервера, и расчёты из <a href="#ch-6" data-secref="6">главы 6</a> перестают действовать.</p>
+
+<p data-level="3">Драйвер DRA 0.5.1 выделяет заранее созданные экземпляры MIG без дополнительных настроек, через класс <code>mig.nvidia.com</code>. Создание экземпляров по запросу, настройка длины отрезков времени и MPS остаются экспериментальными и выключены.<a class="src" data-source="dra-nvidia-allocation" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/concepts/gpu-allocation.md" target="_blank" rel="noreferrer">Драйвер DRA от NVIDIA 0.5.1, выделение карт</a></p>
+
+<p data-level="3">Orion не делит свои карты. Реплика Qwen3 8B использует L4 целиком, а группе DeepSeek V3.2 нужны целые карты H200 NVL. MIG пригодился бы, если бы компания купила ещё один узел H200 NVL для нескольких малых моделей разных подразделений. Тогда каждое подразделение получило бы экземпляр, память и скорость которого не зависят от соседей.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Восемь реплик занимают восемь карт, свободных карт нет. Чтобы обновление не снижало пропускную способность, задали <code>maxSurge: 1</code> и <code>maxUnavailable: 0</code>. Что произойдёт?</summary>
+<div class="ans"><p>Обновление не начнётся. Kubernetes создаст девятый под, который не найдёт карты и будет ждать. Остановить старый под нельзя, потому что недоступных реплик быть не должно. Нужно либо держать одну карту свободной, либо разрешить остановку одной реплики.</p></div>
+</details>
+<details>
+<summary>Ведомый под группы DeepSeek V3.2 перезапустился, а ведущий продолжал работать. Почему ведущий тоже создают заново?</summary>
+<div class="ans"><p>Два сервера образуют одну модель. Процессы ведущего пода потеряли связь с четырьмя картами и не могут продолжить шаг. Политика <code>RecreateGroupOnPodRestart</code> удаляет оба пода, и оба начинают работу с нового соединения.</p></div>
+</details>
+<details>
+<summary>После включения группового планирования большая группа ждёт часами, хотя узлы регулярно освобождаются. В чём причина?</summary>
+<div class="ans"><p>Узлы освобождаются по одному, и их сразу занимают малые задания. Группа, которой нужны два узла, не удерживает первый узел, пока ждёт второго узла. Ей выделяют отдельные узлы или ограничивают малые задания квотой.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Плагин устройств сообщает планировщику только число карт. Модель карты задают метками узлов, а при DRA классом DeviceClass.</li>
+<li>Серверу модели нужны проверка запуска с запасом, путь <code>/health</code> для живости и путь <code>/health_generate</code> для готовности с увеличенным сроком ожидания.</li>
+<li>Ответы завершаются при остановке, если задан <code>--shutdown-timeout</code>, а срок завершения больше паузы и этого времени вместе.</li>
+<li>Без свободной карты реплики обновляют по одной. При восьми репликах на время обновления теряется 12,5 % пропускной способности.</li>
+<li>В Kubernetes DRA стабильно, но драйвер NVIDIA по умолчанию ещё не сообщает о неисправных картах, а его источники по-разному описывают поддержку выделения карт.</li>
+<li>Модель на двух узлах запускают как LeaderWorkerSet. Service указывает на ведущий под, а отказ одного пода приводит к созданию всей группы заново.</li>
+<li>Групповое планирование устраняет взаимную блокировку групп и удлиняет ожидание больших групп. Одной группе на закрытых узлах оно не нужно.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-10-7" data-secref="10.7">Раздел 10.7: запуск модели на нескольких узлах</a>
+<a href="#s-11-2" data-secref="11.2">Раздел 11.2: маршрутизация с учётом кэша</a>
+<a href="#s-13-4" data-secref="13.4">Раздел 13.4: состав холодного старта</a>
+<a href="#s-14-6" data-secref="14.6">Раздел 14.6: вывод узла из обслуживания</a>
+<a href="#s-16-6" data-secref="16.6">Раздел 16.6: сетевые ограничения</a>
+</p>
+</div>
+</section>

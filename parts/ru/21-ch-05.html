@@ -1,0 +1,695 @@
+<!-- ────────────────────────── ГЛАВА 5 ────────────────────────── -->
+<section class="chapter" id="ch-5">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава пятая</p>
+    <span class="strata" role="img" aria-label="Слои C и F: сервер модели и планировщик, платформа и эксплуатация">
+      <i></i><i></i><i data-s="C"></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-5"><span class="num">5</span>Серверы языковых моделей: критерии выбора и первый запуск</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>назвать части сервера модели и проследить путь запроса через них;</li>
+<li>сравнить vLLM, SGLang, TensorRT LLM и llama.cpp по документации закреплённых версий;</li>
+<li>отделить обязательные требования от взвешенных критериев и обосновать выбор;</li>
+<li>записать команду запуска, которую можно повторить через год с тем же результатом;</li>
+<li>проверить запущенный сервер до того, как на него направят запросы пользователей.</li>
+</ul>
+</div>
+
+<h3 id="s-5-1"><span class="num">5.1</span>Задача: первый сервер Meridian</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Досье CF2 · Meridian Health Network</a></span>
+  <span class="tag">12 клиник</span>
+  <span class="tag">модель внутри периметра</span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 мс</data> до первого звука</span>
+  <span>сеть клиник</span>
+</div>
+
+<p>Meridian готовит первый собственный сервер модели для горячей линии медсестёр. В <a href="#s-3-1" data-secref="3.1">разделе 3.1</a> для него получены целевые уровни. Первый токен приходит не позднее <data data-kind="computed" data-ref="ch-3/goodput">200 мс</data>, каждый следующий токен — в среднем не позднее чем через <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data>, и оба предела соблюдаются для 99 % запросов. Ожидается около <data data-kind="computed" data-ref="ch-3/goodput">3 запросов/с</data>, в среднем по 1 200 входных и 40 выходных токенов.</p>
+
+<p>Остальные условия мы принимаем как допущения. Для испытаний выделен узел с одной картой NVIDIA L40S из таблицы <a href="#s-4-3" data-secref="4.3">раздела 4.3</a>. Модель Qwen3 8B в формате FP8 (восьмибитный формат с плавающей точкой) прошла проверку качества на расшифровках разговоров, поэтому другой вариант весов потребует новой проверки. После разговора модель составляет запись об обращении по заданной схеме. Служба безопасности требует, чтобы каждый сервер сам проверял ключ вызывающей программы и не отправлял данные за пределы периметра.</p>
+
+<p>Карта NVIDIA L4, выбранная для завода Helix, для этой линии не подходит. На каждом шаге decode карта читает из памяти веса и KV-кэш (кэш ключей и значений). По расчёту из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a> у L4 это занимает не меньше <data data-kind="computed" data-ref="smoke_test">27,9 мс</data> даже для одного запроса средней длины, поэтому предел в <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data> на ней с этими весами не выполнит ни один сервер. У L40S память почти втрое быстрее, и нижняя граница того же шага равна <data data-kind="computed" data-ref="smoke_test">9,7 мс</data>.</p>
+
+<p>Команде нужно выбрать программу, записать команду её запуска и убедиться, что сервер работает так, как задумано. Выбор начинается с устройства сервера, потому что все четыре кандидата решают одни и те же задачи и различаются тем, какое оборудование, форматы и проверки они поддерживают.</p>
+
+<h3 id="s-5-2"><span class="num">5.2</span>Устройство сервера модели</h3>
+
+<p>Сервер модели принимает запросы по сети, распределяет их по шагам модели и возвращает токены по мере появления. Во всех рассматриваемых программах можно выделить одни и те же части.</p>
+
+<dl class="def">
+<dt>Приём HTTP <span class="en">(HTTP front end)</span></dt>
+<dd>Часть сервера, которая проверяет ключ, разбирает запрос и отправляет ответ потоком. Все четыре сервера повторяют интерфейс OpenAI, поэтому клиентскую программу можно перенести с одного сервера на другой почти без изменений.</dd>
+<dt>Токенизация <span class="en">(tokenisation)</span></dt>
+<dd>Преобразование, при котором сервер применяет к сообщениям шаблон диалога модели и превращает текст в номера токенов, а порождённые номера — обратно в текст.</dd>
+<dt>Планировщик <span class="en">(scheduler)</span></dt>
+<dd>Часть сервера, которая перед каждым шагом выбирает, какие запросы в него войдут. Его работе посвящена <a href="#ch-6" data-secref="6">глава 6</a>.</dd>
+<dt>Управление KV-кэшем <span class="en">(KV cache manager)</span></dt>
+<dd>Часть сервера, которая выделяет последовательностям блоки кэша и освобождает их. Память под эти блоки рассчитана в <a href="#ch-2" data-secref="2">главе 2</a>.</dd>
+<dt>Исполнитель <span class="en">(worker)</span></dt>
+<dd>Процесс, который хранит веса в памяти ускорителя, проводит шаг через слои модели и выбирает следующие токены.</dd>
+</dl>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 364" role="img" aria-label="Сервер модели состоит из процесса интерфейса с приёмом HTTP и токенизацией, процесса движка с планировщиком и управлением KV-кэшем и процесса исполнителя, который выполняет шаги модели на ускорителе; новые токены возвращаются клиенту потоком" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar5a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="150" y="34" width="240" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="270" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">процесс интерфейса</text>
+<rect x="420" y="34" width="220" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="530" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">процесс движка</text>
+<rect x="670" y="34" width="190" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="765" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">процесс исполнителя</text>
+<g data-step="1" data-caption="Клиент отправляет запрос. Приём HTTP проверяет ключ и разбирает тело запроса."><rect x="16" y="70" width="104" height="50" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/><text x="68" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Клиент</text><text x="68" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">запрос</text><path d="M120,86 H164" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="166" y="70" width="208" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="270" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Приём HTTP</text><text x="270" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ключ, разбор, поток</text><text x="143" y="78" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">1</text></g>
+<g data-step="2" data-caption="Текст запроса получает шаблон диалога и превращается в номера токенов."><path d="M270,120 V168" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="166" y="170" width="208" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="270" y="192" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Токенизация</text><text x="270" y="209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">текст и номера токенов</text><text x="282" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="start">2</text></g>
+<g data-step="3" data-caption="Планировщик включает запрос в ближайший шаг и получает для него блоки KV-кэша. Если блоков нет, запрос ждёт."><path d="M374,195 H405 V95 H434" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="436" y="70" width="188" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="530" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Планировщик</text><text x="530" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">состав каждого шага</text><path d="M530,122 V168" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar5a)" marker-end="url(#ar5a)"/><rect x="436" y="170" width="188" height="50" rx="6" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="530" y="192" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Управление KV-кэшем</text><text x="530" y="209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">выделение блоков</text><text x="411" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="start">3</text></g>
+<g data-step="4" data-caption="Исполнитель проводит шаг через слои модели на ускорителе и выбирает следующий токен каждой последовательности."><path d="M624,95 H684" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="686" y="70" width="158" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="765" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Исполнитель</text><text x="765" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">слои и выборка</text><path d="M765,122 V158" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar5a)" marker-end="url(#ar5a)"/><rect x="686" y="160" width="158" height="70" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="765" y="185" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Ускоритель</text><text x="765" y="202" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">веса модели</text><text x="765" y="217" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">блоки KV-кэша</text><text x="655" y="87" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">4</text></g>
+<g data-step="5" data-caption="Новые токены возвращаются в процесс интерфейса, превращаются в текст и уходят клиенту потоком."><path d="M765,70 V14 H270 V68" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><path d="M166,106 H122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><text x="520" y="28" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">новые токены каждого шага</text><text x="143" y="121" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">5</text></g>
+<g data-step="6" data-caption="Живой процесс ещё не означает готовности. Пробный запрос проверяет весь путь, включая ускоритель."><path d="M150,284 V290 H640 V284" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="395" y="307" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">проверка живости: процессы отвечают</text><path d="M150,328 V334 H860 V328" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="505" y="351" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">проверка готовности: пробный запрос проходит через все части</text></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Запрос проходит через три процесса, и отказ любого из них останавливает ответы. Проверка живости видит только процессы, а проверка готовности посылает пробный запрос через все части до ускорителя.</figcaption>
+</figure>
+
+<p>Границы процессов на диаграмме соответствуют vLLM. Там приём HTTP вместе с токенизацией, движок с планировщиком и исполнитель каждой карты работают в отдельных процессах.<a class="src" data-source="vllm-architecture" href="https://docs.vllm.ai/en/v0.36.0/design/arch_overview/" target="_blank" rel="noreferrer">vLLM 0.36.0, Architecture</a> В других серверах границы проходят иначе. Программа llama-server объединяет все части в одном процессе на C++, а названия частей в её документации другие. Место для одной последовательности называется в ней слотом (slot).</p>
+
+<p>Из этого устройства следуют два практических вывода. Сервер может отвечать по HTTP, пока веса ещё загружаются или исполнитель завис, поэтому открытый порт ничего не говорит о готовности. Кроме того, скорость зависит от совместной работы всех частей, и сравнивать серверы нужно целиком, вместе с их параметрами.</p>
+
+<h3 id="s-5-3"><span class="num">5.3</span>vLLM</h3>
+
+<p>Проект vLLM начался в лаборатории Sky Computing Калифорнийского университета в Беркли и ввёл страничное хранение KV-кэша. Программа работает на картах NVIDIA, AMD и Intel и на центральных процессорах, а для других ускорителей существуют отдельные расширения.<a class="src" data-source="vllm-readme" href="https://github.com/vllm-project/vllm/blob/v0.36.0/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, README</a> Для карт NVIDIA требуется версия архитектуры (compute capability) 7.5 или новее. В примерах документации названа L4, а L40S относится к тому же поколению Ada.<a class="src" data-source="vllm-install" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/getting_started/installation/gpu.cuda.inc.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Installation</a></p>
+
+<p>Основной формат весов vLLM составляют файлы safetensors из репозиториев Hugging Face, в том числе квантизованные. Файлы GGUF поддерживает отдельное расширение, которое документация называет экспериментальным.<a class="src" data-source="vllm-gguf" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/gguf/" target="_blank" rel="noreferrer">vLLM 0.36.0, GGUF</a> Ответ по схеме JSON обеспечивают библиотеки xgrammar и guidance, и эта возможность включена по умолчанию.<a class="src" data-source="vllm-structured" href="https://docs.vllm.ai/en/v0.36.0/features/structured_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Structured Outputs</a> Поддерживаются непрерывный батчинг, prefill по частям, кэш префиксов и адаптеры LoRA (низкоранговая адаптация). Программа понимает запросы в форматах OpenAI и Anthropic.<a class="src" data-source="vllm-readme" href="https://github.com/vllm-project/vllm/blob/v0.36.0/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, README</a></p>
+
+<p>Обычный выпуск vLLM выходит раз в две недели, и обратная совместимость сохраняется лишь на несколько младших версий.<a class="src" data-source="vllm-release-process" href="https://docs.vllm.ai/en/v0.36.0/contributing/release_process/" target="_blank" rel="noreferrer">vLLM 0.36.0, Releasing vLLM</a> Поэтому версию закрепляют, а обновление проводят как изменение с испытаниями. Проектом управляет технический комитет по правилам Linux Foundation, а код распространяется под лицензией Apache 2.0.<a class="src" data-source="vllm-governance" href="https://docs.vllm.ai/en/v0.36.0/governance/process/" target="_blank" rel="noreferrer">vLLM 0.36.0, Governance</a></p>
+
+<p>Команда для Meridian должна давать один и тот же сервер при каждом запуске. Для этого в ней закреплены образ, веса, длина запроса и число последовательностей.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Два запуска vLLM">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">naive_launch.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Команда из быстрого старта, перенесённая на рабочий узел без изменений.
+docker run --gpus all --ipc=host -p 8000:8000 \
+  vllm/vllm-openai:latest Qwen/Qwen3-8B-FP8</code></pre>
+</figure>
+    <p>Сервер запустится и ответит на первый запрос, поэтому недостатки обнаружатся позже. Метка latest через две недели укажет на другую версию, а репозиторий весов может измениться. Порт открыт на всех сетевых интерфейсах узла, ключ не требуется. Длина запроса ограничена только конфигурацией модели, и клиенты обращаются к модели по имени репозитория.</p>
+  </div>
+  <div role="tabpanel" data-title="Продуманно">
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">vllm_serve.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Линия Meridian, vLLM 0.36.0: одна карта NVIDIA L40S, Qwen3 8B в формате FP8.
+# Веса заранее скопированы в /srv/models/hf, при запуске сеть не нужна.
+set -e
+: "${VLLM_API_KEY:?}"
+IMAGE=vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+
+# --revision                       закрепляет веса, прошедшие проверку качества
+# --max-model-len                  предел длины запроса вместе с ответом
+# --max-num-seqs                   предел числа последовательностей в одном шаге
+# --default-chat-template-kwargs   отключает рассуждения модели
+docker run --rm --name meridian-voice --gpus all --ipc=host \
+  --publish 127.0.0.1:8000:8000 \
+  --volume /srv/models/hf:/root/.cache/huggingface \
+  --volume vllm-cache:/root/.cache/vllm \
+  --env VLLM_API_KEY --env HF_HUB_OFFLINE=1 --env DO_NOT_TRACK=1 \
+  --entrypoint "" "$IMAGE" \
+  vllm serve Qwen/Qwen3-8B-FP8 \
+  --revision 220b46e3b2180893580a4454f21f22d3ebb187d3 \
+  --served-model-name meridian-voice \
+  --max-model-len 4096 \
+  --max-num-seqs 16 \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --disable-fastapi-docs \
+  --host 0.0.0.0 \
+  --port 8000</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="IMAGE=vllm/vllm-openai@sha256">строка 6</span><p>Хеш содержимого указывает на единственный образ. Метку можно перенести на другой образ, хеш перенести нельзя.</p></div>
+    <div><span class="at" data-anchor="--publish 127.0.0.1:8000">строка 13</span><p>Порт доступен только на самом узле. Снаружи запросы принимает обратный прокси с шифрованием, а границы доверия разобраны в <a href="#s-16-2" data-secref="16.2">разделе 16.2</a>.</p></div>
+    <div><span class="at" data-anchor="--env VLLM_API_KEY --env">строка 16</span><p>Ключ берётся из окружения и не виден в списке процессов. Переменная <code>HF_HUB_OFFLINE</code> запрещает обращения к репозиторию весов, <code>DO_NOT_TRACK</code> отключает отправку статистики.</p></div>
+    <div><span class="at" data-anchor="--entrypoint &quot;&quot;">строка 17</span><p>Команда vllm serve записана явно, хотя образ умеет запускать её сам. Так полная команда видна в одном месте.</p></div>
+    <div><span class="at" data-anchor="--max-num-seqs 16">строка 22</span><p>Этот предел следует из времени на токен. При 16 запросах средней длины шаг занимает не меньше <data data-kind="computed" data-ref="smoke_test">12,9 мс</data>, а при 60, которые поместились бы в память, не меньше <data data-kind="computed" data-ref="smoke_test">22,2 мс</data>.</p></div>
+    <div><span class="at" data-anchor="--host 0.0.0.0">строка 25</span><p>Адрес внутри контейнера. Доступ снаружи ограничивает параметр публикации порта в команде docker run.</p></div>
+  </div>
+</figure>
+    <p>Эта команда и команды следующих разделов не исполнялись при сборке книги. Их параметры сверены со списками параметров закреплённых версий.</p>
+  </div>
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+<div class="tw"><table>
+<thead><tr><th>Решение</th><th>Наивно</th><th>Продуманно</th></tr></thead>
+<tbody>
+<tr><th scope="row">Версия</th><td>метка latest</td><td>хеш образа</td></tr>
+<tr><th scope="row">Веса</th><td>текущее состояние репозитория</td><td>ревизия, доступ к сети закрыт</td></tr>
+<tr><th scope="row">Длина</th><td>предел из конфигурации модели</td><td>4 096 токенов</td></tr>
+<tr><th scope="row">Доступ</th><td>все интерфейсы, ключа нет</td><td>локальный адрес и ключ</td></tr>
+<tr><th scope="row">Имя модели</th><td>имя репозитория</td><td>meridian-voice</td></tr>
+</tbody></table></div>
+    <p>Собственное имя модели позволяет заменить веса без изменения клиентов. Предел длины связывает команду с расчётом памяти, и журнал запуска можно сверить с этим расчётом.</p>
+  </div>
+</div>
+
+<p>Предел 4 096 токенов более чем втрое превышает среднюю длину запроса с ответом. При <data data-kind="computed" data-ref="ch-3/goodput">3 запросах/с</data> ответ в границах целевых уровней готов быстрее чем за секунду, поэтому одновременно исполняются в среднем около трёх запросов. Шаг для трёх запросов занимает не меньше <data data-kind="computed" data-ref="smoke_test">10,1 мс</data>, и предел в 16 последовательностей оставляет запас на всплески.</p>
+
+<p>Если все 16 последовательностей достигнут 4 096 токенов, шаг займёт не меньше <data data-kind="computed" data-ref="smoke_test">20,7 мс</data> и немного превысит допустимое время. При средней длине 1 240 токенов такое совпадение маловероятно. Все эти числа представляют собой нижние границы. Настоящий сервер добавляет к ним собственные затраты и prefill новых запросов, поэтому предел проверяют испытанием по <a href="#s-3-7" data-secref="3.7">разделу 3.7</a>.</p>
+
+<p>Статистику об использовании vLLM отправляет разработчикам по умолчанию, и отключить её можно переменной окружения.<a class="src" data-source="vllm-usage-stats" href="https://docs.vllm.ai/en/v0.36.0/usage/usage_stats/" target="_blank" rel="noreferrer">vLLM 0.36.0, Usage Stats</a> Для сервера внутри периметра такой параметр обязателен, даже если сеть закрыта, потому что сетевые правила со временем меняются.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Считать, что параметр <code>--api-key</code> закрывает весь сервер vLLM. В версии 0.36.0 ключ проверяется только для путей с определёнными префиксами, среди которых <code>/v1</code>. Пути <code>/metrics</code>, <code>/tokenize</code>, <code>/invocations</code> и ряд других открыты без ключа, и документация предупреждает, что полагаться только на этот параметр нельзя.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Ненужные пути закрывают на обратном прокси.</div>
+
+<h3 id="s-5-4"><span class="num">5.4</span>SGLang</h3>
+
+<p>SGLang решает ту же задачу, что и vLLM, на том же классе оборудования. Его кэш префиксов хранит начала запросов в виде дерева и включён по умолчанию.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Такой кэш полезен там, где запросы имеют общее начало, например длинную инструкцию или историю диалога. Устройство дерева объясняет <a href="#s-7-3" data-secref="7.3">раздел 7.3</a>.</p>
+
+<p>Проект указывает среди платформ карты NVIDIA и AMD, ускорители Google TPU (тензорный процессор), карты и процессоры Intel, компьютеры Apple и ускорители Huawei Ascend и Moore Threads. Проект ведёт некоммерческая организация LMSYS, а код распространяется под лицензией Apache 2.0.<a class="src" data-source="sglang-readme" href="https://github.com/sgl-project/sglang/blob/v1.0.1/README.md" target="_blank" rel="noreferrer">SGLang 1.0.1, README</a> Карта L40S в список примеров не входит, но в нём есть другие карты того же поколения Ada. Поэтому запуск на своей карте нужно проверить до выбора сервера.</p>
+
+<p>Веса в формате FP8 поддерживаются на картах NVIDIA и AMD.<a class="src" data-source="sglang-quantization" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/quantization.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Quantization</a> Ответ по схеме JSON строит библиотека XGrammar, а вместо неё можно выбрать Outlines или Llguidance.<a class="src" data-source="sglang-structured" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/structured_outputs.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Structured Outputs</a> Сервер загружает несколько адаптеров LoRA и применяет разные адаптеры внутри одного батча.<a class="src" data-source="sglang-lora" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/lora.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, LoRA Serving</a> Кроме интерфейса OpenAI он поддерживает интерфейсы Anthropic и Ollama.<a class="src" data-source="sglang-api" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/basic_usage/overview.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Basic Usage</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">sglang_launch.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Та же задача на SGLang 1.0.1: те же веса, пределы и имя модели.
+set -e
+: "${MERIDIAN_API_KEY:?}"
+IMAGE=lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850
+
+# --context-length         предел длины запроса вместе с ответом
+# --max-running-requests   предел числа одновременно исполняемых запросов
+# --enable-metrics         без этого параметра метрики не публикуются
+docker run --rm --name meridian-voice --gpus all --ipc=host \
+  --publish 127.0.0.1:30000:30000 \
+  --volume /srv/models/hf:/root/.cache/huggingface \
+  --env HF_HUB_OFFLINE=1 "$IMAGE" \
+  python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3-8B-FP8 \
+  --revision 220b46e3b2180893580a4454f21f22d3ebb187d3 \
+  --served-model-name meridian-voice \
+  --context-length 4096 \
+  --max-running-requests 16 \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --api-key "$MERIDIAN_API_KEY" \
+  --enable-metrics \
+  --host 0.0.0.0 \
+  --port 30000</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="python3 -m sglang.launch_server">строка 14</span><p>В образе SGLang нет заданной команды запуска сервера, поэтому её указывают полностью.</p></div>
+    <div><span class="at" data-anchor="--context-length 4096">строка 18</span><p>Соответствует <code>--max-model-len</code> в vLLM. Без параметра берётся значение из конфигурации модели.</p></div>
+    <div><span class="at" data-anchor="--api-key &quot;$MERIDIAN">строка 21</span><p>Ключ в командной строке виден в списке процессов узла. Если на узле работают другие пользователи, параметры переносят в файл с ограниченным доступом и передают его через <code>--config</code>.</p></div>
+    <div><span class="at" data-anchor="--host 0.0.0.0">строка 23</span><p>Без этого параметра сервер слушает 127.0.0.1 и внутри контейнера был бы недоступен.</p></div>
+  </div>
+</figure>
+
+<p>Команда решает ту же задачу, но параметры в ней называются иначе. Значения по умолчанию тоже отличаются. SGLang слушает только локальный адрес, порт у него 30000, а метрики нужно включать явно.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Ключ проверяется для всех путей, кроме проверок состояния и метрик. Для управляющих операций, таких как замена весов, нужен отдельный ключ администратора, и без него они запрещены.<a class="src" data-source="sglang-auth" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/utils/auth.py" target="_blank" rel="noreferrer">SGLang 1.0.1, auth.py</a></p>
+
+<div class="warn"><b>Типичная ошибка</b>Переносить значения параметров памяти из одного сервера в другой. В SGLang доля <code>--mem-fraction-static</code> охватывает веса и KV-кэш, а рабочие буферы и графы CUDA размещаются в остатке.<a class="src" data-source="sglang-memory-tuning" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hyperparameter_tuning.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Hyperparameter Tuning</a> Параметр vLLM с похожим смыслом ограничивает всю память процесса. Одинаковое число даёт разный размер кэша.</div>
+
+<h3 id="s-5-5"><span class="num">5.5</span>TensorRT LLM и llama.cpp</h3>
+
+<p>Два других кандидата рассчитаны на более узкие условия. TensorRT LLM разрабатывает NVIDIA для собственных ускорителей, а llama.cpp стремится работать на любом компьютере с минимальной подготовкой.</p>
+
+<p>TensorRT LLM 1.3.0 исполняет модели на PyTorch с собственными вычислительными ядрами NVIDIA. Прежний способ с предварительной сборкой движка TensorRT удалён, и веса загружаются напрямую из репозитория Hugging Face. Инструкции с командой trtllm-build относятся к старым версиям.<a class="src" data-source="trtllm-backend-removal" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/legacy/tensorrt-backend-removal.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Migration Guide</a> Список оборудования содержит только ускорители NVIDIA. Карта L40S в нём названа.<a class="src" data-source="trtllm-hardware" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/supported-hardware.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Supported Hardware</a> Сервер trtllm-serve предоставляет интерфейс OpenAI.<a class="src" data-source="trtllm-serve" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/commands/trtllm-serve/trtllm-serve.rst" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, trtllm-serve</a> Поддерживаются ответ по схеме через XGrammar или LLGuidance и адаптеры LoRA.<a class="src" data-source="trtllm-guided" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/guided-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Guided Decoding</a><a class="src" data-source="trtllm-lora" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/lora.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, LoRA</a></p>
+
+<p>Для Meridian важны два ограничения этой версии. Среди параметров trtllm-serve нет ключа доступа, поэтому проверять ключи должен шлюз перед сервером. Анонимная статистика отправляется по умолчанию и отключается параметром <code>--no-telemetry</code>. Часть вычислительных ядер распространяется под соглашением NVIDIA, а остальной код под Apache 2.0.<a class="src" data-source="trtllm-readme" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/README.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, README</a> Юристы должны прочитать оба документа до внедрения.</p>
+
+<p>Программа llama.cpp написана на C и C++ и распространяется под лицензией MIT. Она исполняется на центральных процессорах, компьютерах Apple и картах разных производителей.<a class="src" data-source="llama-cpp-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, README</a> Её сервер llama-server запускается как обычная программа, и ему не нужны ни Python, ни контейнер. Веса хранятся в файлах GGUF, поэтому проверенные веса FP8 использовать нельзя, и качество другого варианта пришлось бы оценивать заново. Сервер поддерживает схему JSON, адаптеры LoRA и интерфейсы OpenAI и Anthropic.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">llama_server.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Та же задача на llama.cpp b13793, но с весами Q8_0 в файле GGUF.
+# Программа взята из архива выпуска, контейнера нет.
+set -e
+MODEL=/srv/models/Qwen3-8B-Q8_0.gguf
+echo "408b955510e196121c1c375201744783b5c9a43c7956d73fc78df54c66e883d6  $MODEL" | sha256sum -c -
+
+# --ctx-size       общий контекст: 16 мест по 4 096 токенов
+# --parallel       число мест, то есть одновременных запросов
+# --n-gpu-layers   все слои размещаются в памяти ускорителя
+# --reasoning      отключает рассуждения модели
+exec /opt/llama-b13793/llama-server \
+  --model "$MODEL" \
+  --alias meridian-voice \
+  --ctx-size 65536 \
+  --parallel 16 \
+  --n-gpu-layers all \
+  --reasoning off \
+  --api-key-file /etc/meridian/llama-keys \
+  --metrics \
+  --no-slots \
+  --no-ui \
+  --offline \
+  --host 127.0.0.1 \
+  --port 8080</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="| sha256sum -c -">строка 6</span><p>У локального файла нет ревизии репозитория, поэтому веса закреплены контрольной суммой. При несовпадении запуск прекращается. Архив с программой проверяют так же при установке.</p></div>
+    <div><span class="at" data-anchor="--ctx-size 65536">строка 15</span><p>Здесь задан общий контекст, который делится между слотами поровну. В vLLM и SGLang предел относится к одному запросу.</p></div>
+    <div><span class="at" data-anchor="--api-key-file">строка 19</span><p>Файл содержит ключи по одному в строке. Без ключа доступны только проверка состояния и файлы встроенной страницы, которую отключает <code>--no-ui</code>.</p></div>
+    <div><span class="at" data-anchor="--no-slots">строка 21</span><p>Закрывает путь, который показывает состояние слотов. По умолчанию он включён.</p></div>
+  </div>
+</figure>
+
+<p>Таблица собирает свойства, которые чаще всего решают выбор. Они относятся к закреплённым версиям и при обновлении проверяются заново.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Свойство</th><th>vLLM 0.36.0</th><th>SGLang 1.0.1</th><th>TensorRT LLM 1.3.0</th><th>llama.cpp b13793</th></tr></thead>
+<tbody>
+<tr><th scope="row">Платформы</th><td>NVIDIA, AMD, Intel, процессоры, расширения</td><td>NVIDIA, AMD, Intel, TPU, Apple, Ascend</td><td>только NVIDIA</td><td>процессоры, Apple, карты разных марок</td></tr>
+<tr><th scope="row">Веса</th><td>safetensors; GGUF через расширение</td><td>safetensors, GGUF</td><td>safetensors</td><td>GGUF</td></tr>
+<tr><th scope="row">Ключ</th><td>часть путей, включая <code>/v1</code></td><td>все пути, кроме состояния и метрик</td><td>нет</td><td>все пути, кроме состояния и страницы</td></tr>
+<tr><th scope="row">Метрики</th><td>включены</td><td>по параметру</td><td>JSON, бета-версия</td><td>по параметру</td></tr>
+<tr><th scope="row">Выпуски</th><td>раз в две недели</td><td>раз в несколько недель</td><td>редкие стабильные, частые предварительные</td><td>несколько сборок в день</td></tr>
+<tr><th scope="row">Лицензия</th><td>Apache 2.0</td><td>Apache 2.0</td><td>Apache 2.0 и соглашение NVIDIA</td><td>MIT</td></tr>
+</tbody></table></div>
+
+<p>Частота выпусков определяет трудоёмкость сопровождения. Для SGLang и TensorRT LLM мы определили её по датам на страницах выпусков за последние месяцы 2026 года.<a class="src" data-source="sglang-releases" href="https://github.com/sgl-project/sglang/releases" target="_blank" rel="noreferrer">SGLang, Releases</a><a class="src" data-source="trtllm-releases" href="https://github.com/NVIDIA/TensorRT-LLM/releases" target="_blank" rel="noreferrer">TensorRT LLM, Releases</a> Для llama.cpp образы контейнеров собираются раз в сутки, поэтому образа для конкретной сборки может не быть. Для b13793 его нет, и в команде использована программа из архива выпуска.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp b13793, Releases</a></p>
+
+<h3 id="s-5-6"><span class="num">5.6</span>Матрица выбора сервера модели</h3>
+
+<p>Выбор сервера состоит из двух этапов. Сначала отбрасывают программы, которые не выполняют обязательное требование. Затем оставшихся кандидатов сравнивают по критериям с весами.</p>
+
+<dl class="def">
+<dt>Обязательное требование <span class="en">(hard requirement)</span></dt>
+<dd>Условие, нарушение которого нельзя возместить другими достоинствами. Ответ на него может быть только «да» или «нет», и он подтверждается документацией или пробным запуском.</dd>
+<dt>Взвешенный критерий <span class="en">(weighted criterion)</span></dt>
+<dd>Желательное свойство с оценкой и весом. Недостаток по одному критерию можно возместить преимуществом по другому.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 358" role="img" aria-label="Дерево выбора сервера: запуск без Python и контейнера ведёт к llama.cpp, ускорители других производителей ведут к vLLM и SGLang, проверка ключей на шлюзе добавляет TensorRT LLM, а путь линии Meridian оставляет vLLM и SGLang, после чего кандидатов сравнивают испытанием" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar5b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="20" y="16" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="41" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Нужен запуск без Python и контейнера?</text><text x="220" y="58" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">одна программа и файл GGUF</text>
+<rect x="560" y="16" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="41" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">llama.cpp</text><text x="700" y="58" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">один кандидат</text>
+<path d="M420,44 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="37" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">да</text>
+<path d="M220,72 V104" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="92" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">нет</text>
+<rect x="20" y="106" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="131" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Все ускорители выпущены NVIDIA?</text><text x="220" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">модель карты сверяют со списком поддержки</text>
+<rect x="560" y="106" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="131" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang</text><text x="700" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">сверить списки платформ</text>
+<path d="M420,134 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="127" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">нет</text>
+<path d="M220,162 V194" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="182" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">да</text>
+<rect x="20" y="196" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="221" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Ключи клиентов проверяет шлюз?</text><text x="220" y="238" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">trtllm-serve 1.3.0 не проверяет их сам</text>
+<rect x="560" y="196" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="221" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang, TensorRT LLM</text><text x="700" y="238" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">три кандидата</text>
+<path d="M420,224 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="217" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">да</text>
+<path d="M220,252 V284" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="272" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">нет</text>
+<rect x="20" y="286" width="400" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="220" y="311" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang</text><text x="220" y="328" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">линия Meridian</text>
+<rect x="560" y="286" width="280" height="56" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="700" y="311" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Критерии с весами и испытание</text><text x="700" y="328" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">протокол раздела 3.7</text>
+<path d="M420,314 H558" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<path d="M840,44 H862 V314 H842" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<path d="M840,134 H862" fill="none" stroke="currentColor" stroke-width="1.3"/>
+<path d="M700,252 V284" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Обязательные требования сокращают список кандидатов до того, как начинается сравнение оценок. Толстая линия показывает путь линии Meridian: остаются vLLM и SGLang, и выбор между ними завершает испытание на своей нагрузке.</figcaption>
+</figure>
+
+<p>Программа применяет эти этапы к трём площадкам. Оценки от 0 до 3 и веса мы назначили условно, как это сделала бы команда Meridian. Они не описывают скорость серверов.</p>
+
+<figure class="code" data-fold="20">
+  <figcaption><span class="file">server_matrix.py</span></figcaption>
+  <pre><code>"""Выбор сервера: сначала обязательные требования, затем взвешенные критерии."""
+
+# Свойства подтверждены документацией закреплённых версий.
+FEATURES: dict[str, set[str]] = {
+    "vLLM": {"веса FP8", "проверка ключа", "схема JSON"},
+    "SGLang": {"веса FP8", "веса GGUF", "проверка ключа", "схема JSON"},
+    "TensorRT LLM": {"веса FP8", "схема JSON"},
+    "llama.cpp": {"веса GGUF", "проверка ключа", "схема JSON", "запуск без Python"},
+}
+# Оценки от 0 до 3 условные: их ставит команда, которая будет работать с сервером.
+SCORES: dict[str, dict[str, int]] = {
+    "vLLM": {"опыт": 3, "диагностика": 3, "обновления": 2, "простота": 1},
+    "SGLang": {"опыт": 1, "диагностика": 3, "обновления": 1, "простота": 1},
+    "TensorRT LLM": {"опыт": 0, "диагностика": 1, "обновления": 3, "простота": 0},
+    "llama.cpp": {"опыт": 2, "диагностика": 2, "обновления": 1, "простота": 3},
+}
+WEIGHTS: dict[str, int] = {"опыт": 3, "диагностика": 3, "обновления": 2, "простота": 1}
+SITES: dict[str, set[str]] = {
+    "голосовая линия": {"веса FP8", "проверка ключа", "схема JSON"},
+    "ключи проверяет шлюз": {"веса FP8", "схема JSON"},
+    "рабочая станция клиники": {"веса GGUF", "схема JSON", "запуск без Python"},
+}
+
+
+def total(server: str, weights: dict[str, int]) -&gt; int:
+    return sum(weight * SCORES[server][name] for name, weight in weights.items())
+
+
+def ranking(servers: list[str], weights: dict[str, int]) -&gt; list[str]:
+    return sorted(servers, key=lambda server: -total(server, weights))
+
+
+def choose(required: set[str], weights: dict[str, int]) -&gt; list[str]:
+    """Серверы, выполняющие все требования, в порядке убывания оценки."""
+    admitted = [server for server in FEATURES if required &lt;= FEATURES[server]]
+    return ranking(admitted, weights)
+
+
+def show(servers: list[str], weights: dict[str, int]) -&gt; str:
+    return ", ".join(f"{server} {total(server, weights)}" for server in servers)
+
+
+if __name__ == "__main__":
+    everyone = ranking(list(FEATURES), WEIGHTS)
+    print("только оценка:", show(everyone, WEIGHTS))
+    for site, required in SITES.items():
+        print(f"{site}: {show(choose(required, WEIGHTS), WEIGHTS)}")
+        for server in everyone:
+            if missing := required - FEATURES[server]:
+                print(f"  {server} исключён, нет: {', '.join(sorted(missing))}")
+
+    line, station = SITES["голосовая линия"], SITES["рабочая станция клиники"]
+    no_experience = WEIGHTS | {"опыт": 0}
+    print("линия без учёта опыта:", show(choose(line, no_experience), no_experience))
+    assert everyone[:2] == ["vLLM", "llama.cpp"]          # одна оценка ставит llama.cpp вторым
+    assert choose(line, WEIGHTS) == ["vLLM", "SGLang"]
+    assert choose(station, WEIGHTS) == ["llama.cpp"]      # лидер по оценке здесь не подходит
+    assert len(choose(SITES["ключи проверяет шлюз"], WEIGHTS)) == 3</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="admitted = [server">строка 35</span><p>Знак <code>&lt;=</code> проверяет, что множество требований входит в множество свойств. Сервер без одного свойства исключается при любой оценке.</p></div>
+    <div><span class="at" data-anchor="no_experience = WEIGHTS">строка 53</span><p>Повторный расчёт с нулевым весом показывает, какой критерий решил исход.</p></div>
+    <div><span class="at" data-anchor="assert choose(station">строка 57</span><p>На рабочей станции лидер общей оценки исключён, потому что для него нужен Python и веса в другом формате.</p></div>
+  </div>
+</figure>
+
+<div class="tw" data-kind="computed" data-ref="server_matrix"><table>
+<thead><tr><th>Площадка</th><th>Обязательные требования</th><th>Кандидаты и оценки</th></tr></thead>
+<tbody>
+<tr><th scope="row">Без требований</th><td>нет</td><td>vLLM 23, llama.cpp 17, SGLang 15, TensorRT LLM 9</td></tr>
+<tr><th scope="row">Голосовая линия</th><td>веса FP8, проверка ключа, схема JSON</td><td>vLLM 23, SGLang 15</td></tr>
+<tr><th scope="row">Ключи проверяет шлюз</th><td>веса FP8, схема JSON</td><td>vLLM 23, SGLang 15, TensorRT LLM 9</td></tr>
+<tr><th scope="row">Рабочая станция клиники</th><td>веса GGUF, схема JSON, запуск без Python</td><td>llama.cpp 17</td></tr>
+</tbody></table></div>
+
+<p>Состав кандидатов определяют требования, а оценки влияют только на порядок. Без требований llama.cpp занимает второе место, хотя для голосовой линии не подходит. На рабочей станции клиники, где нет Python и контейнеров, остаётся один llama.cpp, а лидер общей оценки исключён. Если ключи проверяет шлюз, к кандидатам возвращается TensorRT LLM.</p>
+
+<p>Для голосовой линии разница между vLLM и SGLang на три четверти объясняется опытом команды. Без этого критерия оценки равны 14 и 12, и такой перевес не решает выбор. Поэтому оба сервера запускают на своей карте и измеряют по протоколу из <a href="#s-3-7" data-secref="3.7">раздела 3.7</a>. Если оба соблюдают целевой уровень, выбирают тот, который команда умеет обслуживать. Далее в главе мы считаем, что Meridian начинает с vLLM и хранит команду SGLang для сравнения.</p>
+
+<p>Чужие сравнения скорости не заменяют собственного испытания. Результат зависит от модели, карты, длины запросов, доли повторяющихся префиксов и параметров каждого сервера, а новые версии выходят каждые несколько недель. Мы не приводим рейтинга скорости по этой причине.</p>
+
+<p>Состояние проекта тоже относится к обязательным требованиям. Репозиторий Text Generation Inference переведён в архив, а его описание сообщает о режиме поддержки и рекомендует vLLM, SGLang и llama.cpp.<a class="src" data-source="tgi-readme" href="https://github.com/huggingface/text-generation-inference" target="_blank" rel="noreferrer">Text Generation Inference, README</a> Для новой площадки он не подходит, а работающую установку следует перенести на другой сервер.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Складывать обязательные требования и пожелания в одну оценку. Высокий балл за опыт или удобство тогда перекрывает отсутствие нужного формата весов, и ошибка обнаруживается только при запуске.</div>
+
+<h3 id="s-5-7"><span class="num">5.7</span>Проверка запуска</h3>
+
+<p>Запуск проверяют в три этапа. Сначала убеждаются, что сервер готов, затем сверяют журнал с расчётом памяти, а в конце отправляют несколько запросов с известными свойствами ответа.</p>
+
+<dl class="def">
+<dt>Проверка живости <span class="en">(liveness check)</span></dt>
+<dd>Проверка, которая отвечает на вопрос, работает ли процесс. После нескольких неудач процесс перезапускают.</dd>
+<dt>Проверка готовности <span class="en">(readiness check)</span></dt>
+<dd>Проверка, которая отвечает на вопрос, может ли сервер сейчас обслужить запрос. При неудаче на него перестают направлять запросы, но не перезапускают.</dd>
+</dl>
+
+<p>Эти проверки разделяют, потому что загрузка весов и компиляция длятся долго. Если перезапускать сервер, который ещё не готов, он никогда не закончит запуск. Таблица показывает, что именно проверяет каждый сервер.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Сервер</th><th>Живость</th><th>Готовность</th><th>Что проверяется</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>первый путь проверяет процессы, второй способность выполнить шаг модели</td></tr>
+<tr><th scope="row">SGLang</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>по умолчанию оба порождают один токен; до конца прогрева код 503</td></tr>
+<tr><th scope="row">TensorRT LLM</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>второй путь выполняет короткий запрос</td></tr>
+<tr><th scope="row">llama.cpp</th><td><code>/health</code></td><td><code>/health</code></td><td>загружена ли модель; во время загрузки код 503</td></tr>
+</tbody></table></div>
+
+<p>Документация vLLM прямо рекомендует такое распределение путей. Занятый сервер считается готовым без дополнительной работы, а простаивающий выполняет пробный шаг.<a class="src" data-source="vllm-health" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/online_serving/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Online Serving</a> В SGLang путь <code>/health</code> по умолчанию тоже порождает токен, и это отключает переменная окружения <code>SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION</code> со значением false.<a class="src" data-source="sglang-health" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/entrypoints/http_server.py" target="_blank" rel="noreferrer">SGLang 1.0.1, http_server.py</a> Без этой настройки ответ приходит не раньше чем через секунду, даже если сервер свободен. Проверка живости с меньшим сроком ожидания будет неудачной всегда, и исправный сервер перезапустят. В TensorRT LLM путь <code>/health</code> при неустранимой ошибке движка сам завершает сервер.<a class="src" data-source="trtllm-health" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/serve/openai_server.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, openai_server.py</a> Для llama.cpp готовность означает только загруженную модель, поэтому пробный запрос отправляют отдельно.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a> Настройка этих проверок в кластере описана в <a href="#s-12-3" data-secref="12.3">разделе 12.3</a>.</p>
+
+<p>Журнал запуска показывает, сколько места досталось KV-кэшу. По этому числу проверяют расчёт из главы 2.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Сервер</th><th>Что искать в журнале</th><th>Что это означает</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM</th><td><code>GPU KV cache size</code>, <code>Maximum concurrency</code></td><td>ёмкость в токенах и число запросов наибольшей длины</td></tr>
+<tr><th scope="row">SGLang</th><td><code>max_total_num_tokens</code>, <code>context_len</code></td><td>ёмкость в токенах и предел одного запроса</td></tr>
+<tr><th scope="row">TensorRT LLM</th><td><code>blocks_per_window</code></td><td>число блоков; его умножают на размер блока</td></tr>
+<tr><th scope="row">llama.cpp</th><td><code>KV buffer size</code>, <code>n_ctx_slot</code></td><td>память кэша и предел одного слота</td></tr>
+</tbody></table></div>
+
+<p>По методу <a href="#s-2-5" data-secref="2.5">раздела 2.5</a> при весах FP8 и памяти карты 48 ГиБ кэшу остаётся <data data-kind="computed" data-ref="smoke_test">33,9 ГиБ</data>. При пределе 4 096 токенов это соответствует <data data-kind="computed" data-ref="smoke_test">60</data> запросам наибольшей длины, и vLLM должен сообщить близкое значение.<a class="src" data-source="vllm-kv-log" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_utils.py</a> Если драйвер показывает меньший объём памяти, расчёт повторяют с ним. Заметно меньшее число означает, что память занята другим процессом или рабочие буферы больше ожидаемых. Как читать этот журнал, подробно объяснено в <a href="#s-2-7" data-secref="2.7">разделе 2.7</a>.</p>
+
+<p>Последний этап выполняет программа, которая обращается к серверу как обычный клиент. Сначала она печатает ожидаемую ёмкость кэша и нижние границы шага. Затем она проверяет готовность, имя модели, отказ без ключа, повторяемость ответа, отсутствие рассуждений, поток, счётчики токенов и отказ на слишком длинный запрос.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">smoke_test.py</span></figcaption>
+  <pre><code>"""Проверка запущенного сервера через интерфейс, совместимый с OpenAI."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+# Метод, путь, тело и ключ запроса дают код состояния и тело ответа.
+Transport = Callable[[str, str, dict[str, Any] | None, str], tuple[int, str]]
+
+
+@dataclass(frozen=True)
+class Expected:
+    model: str = "meridian-voice"
+    context: int = 4096
+    readiness: str = "/health_generate"
+    key: str = "test-key"
+
+
+# Qwen3 8B в FP8: байты весов, которые читает шаг decode (раздел 1.4), и байты файла (раздел 2.5).
+STEP_BYTES, FILE_BYTES = 8_190_427_136, 9_435_703_296
+CACHE_BYTES, GIB = 147_456, 2**30                         # кэш одного токена
+
+
+def step_ms(gb_per_s: int, sequences: int, tokens: int) -&gt; float:
+    """Нижняя граница шага decode: веса и кэш всех запросов читаются из памяти."""
+    return (STEP_BYTES + CACHE_BYTES * tokens * sequences) / gb_per_s / 1e6
+
+
+def cache_bytes(memory_gib: float) -&gt; float:
+    """Что остаётся кэшу рядом с весами и буферами."""
+    return (memory_gib * 0.92 - 1.5) * GIB - FILE_BYTES
+
+
+def expectations(context: int) -&gt; int:
+    """Печатает числа, с которыми сверяют журнал и испытание."""
+    for card, speed, sequences, tokens in (("L4", 300, 1, 1_240), ("L40S", 864, 1, 1_240), ("L40S", 864, 3, 1_240),
+                                           ("L40S", 864, 16, 1_240), ("L40S", 864, 60, 1_240), ("L40S", 864, 16, context)):
+        print(f"{card}, запросов: {sequences}, токенов в каждом: {tokens}, шаг не короче {step_ms(speed, sequences, tokens):.1f} мс")
+    free = cache_bytes(48)
+    fit = int(free // (CACHE_BYTES * context))
+    print(f"L40S, ожидается в журнале: {free / GIB:.1f} ГиБ, {free / CACHE_BYTES:.0f} токенов, {fit} запросов по {context}")
+    return fit
+
+
+def http_transport(host: str, port: int) -&gt; Transport:
+    def call(method: str, path: str, body: dict[str, Any] | None, key: str) -&gt; tuple[int, str]:
+        connection = http.client.HTTPConnection(host, port, timeout=60)
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        connection.request(method, path, json.dumps(body) if body else None, headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode()
+    return call
+
+
+def read_stream(text: str) -&gt; tuple[list[str], dict[str, int], bool]:
+    """Фрагменты ответа, счётчики токенов и признак завершения потока."""
+    events = [line.removeprefix("data: ") for line in text.splitlines() if line.startswith("data: ")]
+    chunks = [json.loads(event) for event in events if event != "[DONE]"]
+    parts = [c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"]]
+    usage: dict[str, int] = next((c["usage"] for c in chunks if c.get("usage")), {})
+    return [part for part in parts if part], usage, events[-1:] == ["[DONE]"]
+
+
+def smoke_test(call: Transport, want: Expected) -&gt; dict[str, bool]:
+    if call("GET", want.readiness, None, want.key)[0] != 200:
+        return {"готовность": False}                      # остальное проверять рано
+    models = json.loads(call("GET", "/v1/models", None, want.key)[1])
+    served = models["data"][0]["id"]
+    chat = {"model": served, "temperature": 0, "seed": 7, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Назовите столицу Франции одним словом."}]}
+    path = "/v1/chat/completions"
+    first, second = (json.loads(call("POST", path, chat, want.key)[1]) for _ in range(2))
+    answer = first["choices"][0]["message"]["content"] or ""
+    streaming = chat | {"stream": True, "stream_options": {"include_usage": True}}
+    parts, usage, finished = read_stream(call("POST", path, streaming, want.key)[1])
+    long_text = "слово " * want.context
+    too_long = chat | {"messages": [{"role": "user", "content": long_text}]}
+    return {
+        "готовность": True,
+        "имя модели": served == want.model,
+        "отказ без ключа": call("POST", path, chat, "wrong")[0] == 401,
+        "повторяемый ответ": answer != "" and answer == second["choices"][0]["message"]["content"],
+        "ответ без рассуждений": "&lt;think&gt;" not in answer,
+        "поток": finished and len(parts) &gt; 1 and "".join(parts) == answer,
+        "счётчики токенов": usage == first["usage"] and 0 &lt; usage["completion_tokens"] &lt;= 16
+        and usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"],
+        "отказ по длине": call("POST", path, too_long, want.key)[0] == 400,
+    }
+
+
+@dataclass(frozen=True)
+class Imitation:
+    """Сервер внутри процесса: отвечает заготовленным текстом, модели в нём нет."""
+    model: str
+    context: int
+    key: str | None = None
+    thinking: bool = False
+    loaded: bool = True
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None, key: str) -&gt; tuple[int, str]:
+        if path.startswith("/health"):
+            return (200 if self.loaded else 503), ""
+        if self.key is not None and key != self.key:
+            return 401, "{}"
+        if body is None:
+            return 200, json.dumps({"data": [{"id": self.model}]})
+        words = ["&lt;think&gt;", " Вопрос", " о", " столице"] if self.thinking else ["Пари", "ж", "."]
+        prompt = len(body["messages"][0]["content"].split())
+        if prompt + body["max_tokens"] &gt; self.context:
+            return 400, json.dumps({"error": {"message": "maximum context length"}})
+        usage = {"prompt_tokens": prompt, "completion_tokens": len(words),
+                 "total_tokens": prompt + len(words)}
+        if not body.get("stream"):
+            message = {"role": "assistant", "content": "".join(words)}
+            return 200, json.dumps({"choices": [{"message": message}], "usage": usage})
+        chunks: list[dict[str, Any]] = [{"choices": [{"delta": {"content": word}}]} for word in words]
+        chunks.append({"choices": [], "usage": usage})
+        return 200, "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+
+def report(title: str, results: dict[str, bool]) -&gt; list[str]:
+    failed = [name for name, passed in results.items() if not passed]
+    passed = f"{len(results) - len(failed)} из {len(results)}"
+    print(f"{title}: пройдено {passed}, ошибки: {', '.join(failed) or 'нет'}")
+    return failed
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4:                                # адрес, порт, путь проверки готовности
+        real = Expected(readiness=sys.argv[3], key=os.environ["MERIDIAN_API_KEY"])
+        transport = http_transport(sys.argv[1], int(sys.argv[2]))
+        sys.exit(1 if report(sys.argv[1], smoke_test(transport, real)) else 0)
+
+    want = Expected()
+    assert expectations(want.context) == 60
+    assert step_ms(300, 1, 1_240) &gt; 20 &gt; step_ms(864, 16, 1_240)
+    considered = Imitation(want.model, want.context, want.key)
+    defaults = Imitation("Qwen/Qwen3-8B-FP8", 40960, thinking=True)
+    loading = Imitation(want.model, want.context, want.key, loaded=False)
+    assert report("продуманный запуск", smoke_test(considered, want)) == []
+    assert len(report("запуск с умолчаниями", smoke_test(defaults, want))) == 4
+    assert report("веса загружаются", smoke_test(loading, want)) == ["готовность"]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def step_ms">строка 29</span><p>Нижняя граница шага из раздела 1.4. Карта один раз читает веса и отдельно кэш каждого запроса.</p></div>
+    <div><span class="at" data-anchor="def cache_bytes">строка 34</span><p>Расчёт раздела 2.5 с долей памяти 0,92 и буферами 1,5 ГиБ. С его результатом сверяют журнал.</p></div>
+    <div><span class="at" data-anchor="def http_transport">строка 50</span><p>Соединение с настоящим сервером. При сборке книги его заменяет имитация внутри процесса, поэтому сеть не нужна.</p></div>
+    <div><span class="at" data-anchor="served = models">строка 73</span><p>Запросы идут к имени, которое назвал сервер. Одна ошибка в имени не скрывает результатов остальных проверок.</p></div>
+    <div><span class="at" data-anchor="&quot;temperature&quot;: 0, &quot;seed&quot;: 7">строка 74</span><p>При нулевой температуре выбирается самый вероятный токен. Проверку проводят на свободном сервере, потому что состав батча может изменить округление и сам ответ.</p></div>
+    <div><span class="at" data-anchor="* want.context">строка 81</span><p>Каждое слово занимает не меньше одного токена, поэтому такой запрос заведомо длиннее предела.</p></div>
+    <div><span class="at" data-anchor="class Imitation">строка 97</span><p>Имитация воспроизводит форму ответов. Она проверяет саму программу и ничего не говорит о настоящем сервере.</p></div>
+  </div>
+</figure>
+
+<p>Программа испытана на трёх имитациях сервера. Продуманный запуск проходит все 8 проверок. Запуск со значениями по умолчанию проходит 4 из 8 и ошибается в имени модели, проверке ключа, отключении рассуждений и пределе длины. Сервер, который ещё загружает веса, останавливает проверку на первом шаге. Все эти ошибки незаметны, если отправить один запрос и прочитать ответ.</p>
+
+<p>Отказ на длинный запрос проверяют отдельно, потому что серверы могут вести себя по-разному. vLLM и SGLang возвращают ошибку с указанием предела.<a class="src" data-source="vllm-length" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/renderers/params.py" target="_blank" rel="noreferrer">vLLM 0.36.0, renderers/params.py</a><a class="src" data-source="sglang-length" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/tokenizer_manager.py" target="_blank" rel="noreferrer">SGLang 1.0.1, tokenizer_manager.py</a> Но SGLang с параметром <code>--allow-auto-truncate</code> оставляет начало запроса и отбрасывает конец без ошибки, поэтому последние реплики пациента могут пропасть незаметно.</p>
+
+<p>Вместе с успешным результатом сохраняют хеш образа, ревизию весов, полную команду, журнал запуска и вывод проверки. По этим записям сервер восстанавливают после сбоя, и с ними сравнивают следующую версию. Ту же программу запускают после каждого обновления, до <a href="#s-14-4" data-secref="14.4">пробного выпуска</a>.</p>
+
+<h3 id="s-5-8" data-level="3"><span class="num">5.8</span>Вглубь: компиляция, графы CUDA и время старта</h3>
+
+<p data-level="3">Время старта складывается из этапов, которые зависят от разных ресурсов. Чтобы его сократить, сначала измеряют каждый этап по журналу.</p>
+
+<h4 data-level="3">Из чего складывается старт</h4>
+
+<p data-level="3">Таблица перечисляет этапы старта vLLM 0.36.0 и строки журнала, по которым их измеряют.<a class="src" data-source="vllm-startup-log" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/core.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/core.py</a></p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Этап</th><th>От чего зависит</th><th>Строка журнала</th></tr></thead>
+<tbody>
+<tr><th scope="row">Чтение весов</th><td>размер файлов, диск, сеть</td><td><code>Loading weights took</code></td></tr>
+<tr><th scope="row">Компиляция</th><td>модель, конфигурация, наличие кэша</td><td><code>torch.compile took</code></td></tr>
+<tr><th scope="row">Измерение памяти и прогрев</th><td>размеры батчей</td><td><code>Initial profiling/warmup run took</code></td></tr>
+<tr><th scope="row">Запись графов CUDA</th><td>число размеров батча</td><td><code>Graph capturing finished in</code></td></tr>
+<tr><th scope="row">Весь запуск движка</th><td>сумма этапов без чтения весов</td><td><code>init engine</code></td></tr>
+</tbody></table></div>
+
+<p data-level="3">Загрузка образа и доставка весов на узел происходят раньше и в эти строки не входят. В кластере они могут занимать больше времени, чем сам сервер, и их разбирает <a href="#s-13-4" data-secref="13.4">раздел 13.4</a>.</p>
+
+<h4 data-level="3">Компиляция</h4>
+
+<p data-level="3">Компилятор PyTorch превращает код слоёв в граф операций и объединяет соседние операции. vLLM завершает всю компиляцию до приёма запросов, и ни один запрос не вызывает новой.<a class="src" data-source="vllm-torch-compile" href="https://docs.vllm.ai/en/v0.36.0/design/torch_compile/" target="_blank" rel="noreferrer">vLLM 0.36.0, torch.compile</a> Это удлиняет старт, зато первый пользователь не ждёт компилятора. Результат сохраняется в каталоге кэша и при следующем старте читается с диска. В нашей команде для этого подключён том vllm-cache.</p>
+
+<p data-level="3">Кэш действителен только для той же модели, конфигурации, сборки PyTorch и модели карты. После обновления первый старт снова будет долгим. Каталог можно скопировать на другие машины или включить в образ. Он содержит исполняемый код, поэтому доступ к записи в него ограничивают так же, как к самому образу.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a></p>
+
+<h4 data-level="3">Графы CUDA</h4>
+
+<p data-level="3">Граф CUDA представляет собой записанную последовательность команд для ускорителя. Без него центральный процессор отправляет каждую операцию отдельно, а на коротком шаге decode такие затраты заметнее всего. Записанный граф запускается одной командой. Граф рассчитан на определённый размер батча, поэтому сервер записывает набор графов для разных размеров.<a class="src" data-source="vllm-cuda-graphs" href="https://docs.vllm.ai/en/v0.36.0/design/cuda_graphs/" target="_blank" rel="noreferrer">vLLM 0.36.0, CUDA Graphs</a></p>
+
+<p data-level="3">vLLM различает частичные и полные графы. В частичных внимание исполняется обычным способом, а записаны остальные операции. Полный граф включает и внимание. По умолчанию записываются оба вида, что требует больше всего памяти и времени.<a class="src" data-source="vllm-cuda-graphs" href="https://docs.vllm.ai/en/v0.36.0/design/cuda_graphs/" target="_blank" rel="noreferrer">vLLM 0.36.0, CUDA Graphs</a> Поэтому графы уменьшают KV-кэш, и слишком длинный список размеров сокращает число одновременных запросов.</p>
+
+<p data-level="3">Другие серверы устроены похоже, но имеют другие значения по умолчанию. TensorRT LLM записывает графы для decode, а для prefill они по умолчанию отключены.<a class="src" data-source="trtllm-args" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/llmapi/llm_args.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, llm_args.py</a> В SGLang компиляция включается отдельным параметром. Документация помечает её как экспериментальную и предупреждает, что она больше не поддерживается и может вызывать ошибки.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Записанные графы SGLang умеет сохранять на диск и восстанавливать при следующем старте с помощью дополнительной библиотеки Foundry. Модель, параметры и карта при этом должны совпадать, а адаптеры LoRA не поддерживаются.<a class="src" data-source="sglang-graphs" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/cuda_graph_persistence.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, CUDA Graph Persistence</a> В llama-server прогрев включён по умолчанию и состоит из одного пустого прохода.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a></p>
+
+<h4 data-level="3">Параметры, сокращающие старт</h4>
+
+<p data-level="3">Уровни оптимизации vLLM задают, сколько работы выполняется до приёма запросов.<a class="src" data-source="vllm-opt-levels" href="https://docs.vllm.ai/en/v0.36.0/design/optimization_levels/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization Levels</a></p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Параметр</th><th>Что меняется</th><th>Когда применять</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>-O0</code></th><td>нет компиляции и графов, самый быстрый старт и самая низкая скорость</td><td>отладка</td></tr>
+<tr><th scope="row"><code>-O1</code></th><td>простая компиляция, частичные графы</td><td>разработка</td></tr>
+<tr><th scope="row"><code>-O2</code></th><td>полная компиляция, оба вида графов</td><td>по умолчанию, рабочие серверы</td></tr>
+<tr><th scope="row"><code>-O3</code></th><td>в версии 0.36.0 совпадает с -O2</td><td>нет отдельного назначения</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Для рабочего сервера начинают с сохранения кэша компиляции, потому что оно не меняет скорость ответов. Затем можно задать размер KV-кэша параметром <code>--kv-cache-memory-bytes</code>, и сервер пропустит измерение памяти. Значение берут из журнала предыдущего старта. Оно верно только для той же карты с тем же объёмом свободной памяти, иначе запуск завершится нехваткой памяти.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> Параметр <code>--enforce-eager</code> отключает и компиляцию, и графы. Он ускоряет старт, но замедляет decode, поэтому на рабочем сервере его не оставляют.</p>
+
+<p data-level="3">Для одного постоянно работающего сервера Meridian долгий старт допустим, если второй экземпляр принимает звонки во время обновления. Тратить усилия на сокращение старта следует тогда, когда число реплик меняется вслед за нагрузкой.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Сервер получил наибольшую взвешенную оценку, но не загружает веса, прошедшие проверку качества. Можно ли его выбрать?</summary>
+<div class="ans"><p>Нет, пока требование остаётся обязательным. Команда может пересмотреть само требование и проверить качество другого варианта весов. Тогда сравнение проводят заново с новым списком кандидатов.</p></div>
+</details>
+<details>
+<summary>Оркестратор использует <code>/health</code> сервера SGLang с настройками по умолчанию как проверку живости со сроком ожидания меньше секунды. Что произойдёт?</summary>
+<div class="ans"><p>Этот путь запускает порождение и отвечает не раньше чем через секунду. Проверка не уложится в срок, оркестратор перезапустит исправный сервер, и начатые ответы пропадут. Срок ожидания нужно увеличить, а порождение можно отключить для <code>/health</code> и оставить для проверки готовности.</p></div>
+</details>
+<details>
+<summary>После обновления образа сервер ответил на пробный запрос. Почему этого недостаточно?</summary>
+<div class="ans"><p>Один ответ не показывает, проверяется ли ключ, действует ли предел длины, отключены ли рассуждения и верны ли счётчики токенов. Кроме того, могла измениться ёмкость KV-кэша, а это видно только в журнале. Нужны полная проверка запуска и испытание под нагрузкой.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Сервер модели состоит из приёма HTTP, токенизации, планировщика, управления KV-кэшем и исполнителей. Открытый порт не означает готовности.</li>
+<li>Обязательные требования применяют до взвешенных критериев. Для линии Meridian они оставляют vLLM и SGLang, а для рабочей станции без Python только llama.cpp.</li>
+<li>Порядок по скорости устанавливают собственным испытанием по протоколу главы 3.</li>
+<li>Повторяемый запуск закрепляет хеш образа, ревизию или контрольную сумму весов и все пределы. Ключ, сетевой адрес и отправку статистики задают явно.</li>
+<li>После старта проверяют готовность, ёмкость KV-кэша в журнале и ответы на запросы с известными свойствами.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-2-7" data-secref="2.7">Раздел 2.7: параметры памяти vLLM</a>
+<a href="#ch-6" data-secref="6">Глава 6: как планировщик распределяет шаги</a>
+<a href="#s-13-4" data-secref="13.4">Раздел 13.4: состав холодного старта</a>
+<a href="#s-16-2" data-secref="16.2">Раздел 16.2: границы доверия сервера модели</a>
+</p>
+</div>
+</section>

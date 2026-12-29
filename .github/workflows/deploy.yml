@@ -1,0 +1,60 @@
+# Deploy the book to GitHub Pages (serving.ragworld.org).
+# The custom domain is a repository setting (Settings → Pages → Custom domain):
+# the workflow token is not allowed to change Pages settings.
+# Runs after ci succeeds on a push to main and when called from the weekly sync.
+name: deploy
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    # The branch filter also matches a pull request from the main branch of a fork, hence the check of the event.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    # On the job, so that a skipped run does not cancel a deployment in progress.
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
+
+      - name: Build the site
+        run: |
+          ./build.sh
+          mkdir -p dist
+          cp serving-advanced.html dist/index.html
+          mkdir dist/assets
+          cp assets/apple-touch-icon.png dist/assets/
+
+      - name: Enable Pages if not enabled yet
+        uses: actions/configure-pages@v6
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+      - id: deployment
+        uses: actions/deploy-pages@v5

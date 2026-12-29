@@ -1,0 +1,812 @@
+<!-- ────────────────────────── CHAPTER 3 ────────────────────────── -->
+<section class="chapter" id="ch-3">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter three</p>
+    <span class="strata" role="img" aria-label="Layers A and F: workload and service levels, platform and operations">
+      <i data-s="A"></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-3"><span class="num">3</span>Metrics and load testing</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>compute the latency metrics of one request and reconcile the reports of different tools;</li>
+<li>explain why a closed-loop test hides the queue;</li>
+<li>specify a stream of requests with a given rate and burstiness;</li>
+<li>plot a saturation curve and find the rate at which the service levels still hold;</li>
+<li>run a test that another engineer can repeat.</li>
+</ul>
+</div>
+
+<h3 id="s-3-1"><span class="num">3.1</span>The task: the Meridian nurse helpline</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Case CF2 · Meridian Health Network</a></span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 ms</data> to the first sound</span>
+  <span class="tag">12 clinics</span>
+  <span class="tag">model inside the perimeter</span>
+  <span>network of clinics</span>
+</div>
+
+<p>Patients of twelve clinics call the Meridian nurse helpline. A voice assistant finds out why they are calling and passes the record to the nurse on duty. No more than <data data-kind="required" data-ref="CF2">800 ms</data> may pass from the end of the caller's phrase to the first sound of the answer. The model runs on Meridian's own servers, because medical data must stay inside the perimeter.</p>
+
+<p>The limit covers the whole voice chain, and the model server gets only part of it. We assume the split given in <a href="https://fde.ragworld.org/#s-11-6" target="_blank" rel="noreferrer">Section 11.6 of the Forward Deployed Engineering textbook</a>. It allows <data data-kind="cited" data-ref="book-fde-voice">250 ms</data> for detecting the end of the phrase, <data data-kind="cited" data-ref="book-fde-voice">100 ms</data> for the final transcript, <data data-kind="cited" data-ref="book-fde-voice">300 ms</data> for the first phrase of the model and <data data-kind="cited" data-ref="book-fde-voice">150 ms</data> for the first sound of the synthesised speech. A different recogniser or synthesiser would change these shares, and the limits for the server would have to be worked out again.</p>
+
+<p>Speech synthesis starts once it has a complete phrase. We assume that the first phrase of the answer is six tokens long, so it is ready after the first token and five more intervals. If the first token arrives within <data data-kind="computed" data-ref="goodput">200 ms</data> and each of the others takes <data data-kind="computed" data-ref="goodput">20 ms</data> on average, the phrase is ready in <data data-kind="computed" data-ref="goodput">300 ms</data>.</p>
+
+<p>A service level objective (SLO) consists of a limit and the share of requests that must stay within it. For the Meridian line we require at least 99% of requests to meet both limits at once. The load is an assumption too: 60 simultaneous calls at the busiest time and one phrase from each caller every <data data-kind="computed" data-ref="goodput">20 s</data>. That gives <data data-kind="computed" data-ref="goodput">3 requests/s</data> on average. Figures from the telephony logs should replace both numbers before any hardware is bought.</p>
+
+<p>The test has to show whether the server meets its service level at that rate and how much further the rate can rise. This takes exact definitions of the metrics, the right stream of requests and enough observations.</p>
+
+<h3 id="s-3-2"><span class="num">3.2</span>Latency metrics: TTFT, ITL, TPOT</h3>
+
+<dl class="def">
+<dt>Time to first token <span class="en">(TTFT)</span></dt>
+<dd>The time from sending a request to receiving the first token of the answer. It includes the network, the wait in the server's queue and the <a href="#s-1-2" data-secref="1.2">prefill phase</a>.</dd>
+<dt>Inter-token latency <span class="en">(ITL)</span></dt>
+<dd>The gap between two neighbouring tokens of one answer. An answer of N tokens yields N − 1 such values.</dd>
+<dt>Time per output token <span class="en">(TPOT)</span></dt>
+<dd>The time from the first token to the last, divided by N − 1. Each answer yields one value.</dd>
+<dt>End-to-end latency</dt>
+<dd>The time from sending a request to its last token. It equals TTFT + TPOT × (N − 1).</dd>
+</dl>
+
+<p>Each metric is computed for many requests, and percentiles then describe the distribution. The median, or 50th percentile (p50), splits the observations in half. The 99th percentile (p99) is the value that 99% of the observations do not exceed. The figures in the table come from a model of a server, described in full in <a href="#s-3-5" data-secref="3.5">Section 3.5</a>. A decode step takes <data data-kind="computed" data-ref="open_loop">8 ms</data> in that model, plus <data data-kind="computed" data-ref="open_loop">0.25 ms</data> for every sequence, and the prefill of one request takes <data data-kind="computed" data-ref="open_loop">48 ms</data>.</p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop"><table>
+<thead><tr><th>Metric</th><th>Rate</th><th>Mean</th><th>p50</th><th>p99</th></tr></thead>
+<tbody>
+<tr><th scope="row">TTFT</th><td>4 requests/s</td><td>69.9 ms</td><td>61.1 ms</td><td>165.8 ms</td></tr>
+<tr><th scope="row">TPOT</th><td>4 requests/s</td><td>11.3 ms</td><td>10.9 ms</td><td>20.1 ms</td></tr>
+<tr><th scope="row">ITL</th><td>4 requests/s</td><td>11.3 ms</td><td>8.8 ms</td><td>57.5 ms</td></tr>
+<tr><th scope="row">TTFT</th><td>8 requests/s</td><td>96.1 ms</td><td>66.2 ms</td><td>357.5 ms</td></tr>
+<tr><th scope="row">TPOT</th><td>8 requests/s</td><td>16.8 ms</td><td>15.6 ms</td><td>29.8 ms</td></tr>
+<tr><th scope="row">ITL</th><td>8 requests/s</td><td>16.8 ms</td><td>9.8 ms</td><td>106.8 ms</td></tr>
+</tbody></table></div>
+
+<p>The mean does not tell us whether the service level holds. At <data data-kind="computed" data-ref="open_loop">8 requests/s</data> the mean TTFT is less than half the <data data-kind="computed" data-ref="goodput">200 ms</data> limit, while p99 is more than one and a half times the limit. The median hardly moves either, although the request rate has doubled. Overload shows first in the high percentiles, which is why limits are set on them.</p>
+
+<p>ITL and TPOT describe the same pauses in different ways. Their means agree here because all answers have the same length, but at <data data-kind="computed" data-ref="open_loop">4 requests/s</data> their p99 values differ almost threefold. While the modelled server runs the prefill of a new request, every answer in progress waits, and each acquires one long gap. That gap enters the ITL statistics whole, whereas TPOT spreads it over the 39 intervals of the answer. What matters on the Meridian line is when the whole phrase is ready, so we set the limit on TPOT. Text on a screen, where the reader sees every pause, needs a limit on ITL as well. <a href="#ch-6" data-secref="6">Chapter 6</a> explains how the scheduler shortens such pauses.</p>
+
+<p>Tools attach different meanings to these names. The table compares the definitions in the two tools that we use in Section 3.7.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>vllm bench serve 0.36.0</th><th>guidellm 0.9.0</th></tr></thead>
+<tbody>
+<tr><th scope="row">TTFT</th><td>from sending the request to the first chunk of the stream</td><td>from sending the request to the first token</td></tr>
+<tr><th scope="row">ITL</th><td>gaps between neighbouring chunks, with the gaps of all requests pooled</td><td>time from the first token to the last, divided by N − 1</td></tr>
+<tr><th scope="row">TPOT</th><td>time from the first token to the last, divided by N − 1</td><td>time from sending the request to the last token, divided by N</td></tr>
+</tbody></table></div>
+
+<p>ITL in a guidellm report follows the same formula as TPOT in a vLLM report.<a class="src" data-source="vllm-bench-serve" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/serve.py" target="_blank" rel="noreferrer">vLLM 0.36.0, benchmarks/serve.py</a><a class="src" data-source="guidellm-stats" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/src/guidellm/schemas/base/request_stats.py" target="_blank" rel="noreferrer">GuideLLM 0.9.0, request_stats.py</a> Stream chunks cause a further difference. A server may put several tokens into one chunk, for example with <a href="#ch-8" data-secref="8">speculative decoding</a>. ITL in a vLLM report then measures the gap between chunks and exceeds the time per token.<a class="src" data-source="vllm-bench-client" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/lib/endpoint_request_func.py" target="_blank" rel="noreferrer">vLLM 0.36.0, endpoint_request_func.py</a></p>
+
+<div class="warn"><b>Common mistake</b>Comparing the TPOT of two servers from the reports of different tools. In guidellm the metric includes the time to the first token. An answer of 40 tokens with a TTFT of <data data-kind="computed" data-ref="goodput">200 ms</data> and a TPOT of <data data-kind="computed" data-ref="goodput">20 ms</data> by vLLM's formula has a TPOT of <data data-kind="computed" data-ref="goodput">24.5 ms</data> in guidellm. Recompute both reports with one formula before comparing them.</div>
+
+<p>The limits of the MLPerf Inference tests offer an outside reference. For DeepSeek-R1 the Server scenario allows a TTFT of up to <data data-kind="cited" data-ref="mlperf-inference-rules">2,000 ms</data> and a TPOT of up to <data data-kind="cited" data-ref="mlperf-inference-rules">80 ms</data>, and the Interactive scenario allows <data data-kind="cited" data-ref="mlperf-inference-rules">1,500 ms</data> and <data data-kind="cited" data-ref="mlperf-inference-rules">15 ms</data>. Both limits apply to the 99th percentile.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> Our TPOT limit lies between these values, while our TTFT limit is 7.5 times tighter than the Interactive one. The MLPerf limits cannot be carried over to the Meridian line, because they were chosen for another model and leave out speech recognition and synthesis.</p>
+
+<h3 id="s-3-3"><span class="num">3.3</span>Open-loop and closed-loop load</h3>
+
+<dl class="def">
+<dt>Closed loop</dt>
+<dd>The client sends the next request only after the previous one has been answered. The number of simultaneous requests is constant, and the rate depends on the speed of the server.</dd>
+<dt>Open loop</dt>
+<dd>Requests arrive on a schedule that does not depend on the answers. The rate is constant, and the number of simultaneous requests grows when the server slows down.</dd>
+<dt>Coordinated omission</dt>
+<dd>A measurement error in which the client stops sending requests exactly when the server is slow.<a class="src" data-source="wrk2" href="https://github.com/giltene/wrk2" target="_blank" rel="noreferrer">Tene, wrk2</a> The slow observations never enter the sample, and the report understates latency.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="naive_benchmark">
+<svg viewBox="0 0 880 350" role="img" aria-label="A timeline with the server standing still from second ten to second fifteen: in the closed loop one request falls into the stall, in the open loop requests keep arriving and the queue they form clears only at second twenty" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="250" y="40" width="250" height="266" rx="4" fill="none" stroke="var(--sC)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="375" y="28" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">server stands still</text>
+  <text x="136" y="72" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">closed loop</text>
+  <text x="136" y="90" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">sent after an answer</text>
+  <rect x="150.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="155.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="160.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="165.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="170.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="175.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="180.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="185.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="190.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="195.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="200.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="205.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="210.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="215.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="220.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="225.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="230.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="235.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="240.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="245.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="250.5" y="62" width="254" height="16" rx="3" fill="none" stroke="var(--sA)" stroke-width="1.6"/>
+  <rect x="505.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="510.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="515.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="520.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="525.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="530.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="535.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="540.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="545.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="550.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="555.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="560.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="565.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="570.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="575.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="580.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="585.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="590.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="595.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="600.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="605.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="610.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="615.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="620.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="625.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="630.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="635.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="640.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="645.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="650.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="655.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="660.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="665.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="670.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="675.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="680.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="685.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="690.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="695.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="700.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="705.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="710.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="715.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="720.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="725.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="730.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="735.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="740.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="745.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="750.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="755.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="760.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="765.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="770.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="775.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="780.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="785.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="790.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="795.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="800.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="805.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="810.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="815.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="820.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="825.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="830.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="835.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="840.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="845.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <text x="375" y="98" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">one request waits</text>
+  <text x="136" y="142" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">open loop</text>
+  <text x="136" y="160" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">on schedule</text>
+  <line x1="150" y1="128" x2="155" y2="128" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="160" y1="130.4" x2="165" y2="130.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="170" y1="132.8" x2="175" y2="132.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="180" y1="135.2" x2="185" y2="135.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="190" y1="137.6" x2="195" y2="137.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="200" y1="140" x2="205" y2="140" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="210" y1="142.4" x2="215" y2="142.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="220" y1="144.8" x2="225" y2="144.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="230" y1="147.2" x2="235" y2="147.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="240" y1="149.6" x2="245" y2="149.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="250" y1="152" x2="505" y2="152" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="260" y1="154.4" x2="510" y2="154.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="270" y1="156.8" x2="515" y2="156.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="280" y1="159.2" x2="520" y2="159.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="290" y1="161.6" x2="525" y2="161.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="300" y1="164" x2="530" y2="164" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="310" y1="166.4" x2="535" y2="166.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="320" y1="168.8" x2="540" y2="168.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="330" y1="171.2" x2="545" y2="171.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="340" y1="173.6" x2="550" y2="173.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="350" y1="176" x2="555" y2="176" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="360" y1="178.4" x2="560" y2="178.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="370" y1="180.8" x2="565" y2="180.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="380" y1="183.2" x2="570" y2="183.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="390" y1="185.6" x2="575" y2="185.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="400" y1="188" x2="580" y2="188" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="410" y1="190.4" x2="585" y2="190.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="420" y1="192.8" x2="590" y2="192.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="430" y1="195.2" x2="595" y2="195.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="440" y1="197.6" x2="600" y2="197.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="450" y1="200" x2="605" y2="200" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="460" y1="202.4" x2="610" y2="202.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="470" y1="204.8" x2="615" y2="204.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="480" y1="207.2" x2="620" y2="207.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="490" y1="209.6" x2="625" y2="209.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="500" y1="212" x2="630" y2="212" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="510" y1="214.4" x2="635" y2="214.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="520" y1="216.8" x2="640" y2="216.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="530" y1="219.2" x2="645" y2="219.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="540" y1="221.6" x2="650" y2="221.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="550" y1="224" x2="655" y2="224" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="560" y1="226.4" x2="660" y2="226.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="570" y1="228.8" x2="665" y2="228.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="580" y1="231.2" x2="670" y2="231.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="590" y1="233.6" x2="675" y2="233.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="600" y1="236" x2="680" y2="236" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="610" y1="238.4" x2="685" y2="238.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="620" y1="240.8" x2="690" y2="240.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="630" y1="243.2" x2="695" y2="243.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="640" y1="245.6" x2="700" y2="245.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="650" y1="248" x2="705" y2="248" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="660" y1="250.4" x2="710" y2="250.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="670" y1="252.8" x2="715" y2="252.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="680" y1="255.2" x2="720" y2="255.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="690" y1="257.6" x2="725" y2="257.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="700" y1="260" x2="730" y2="260" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="710" y1="262.4" x2="735" y2="262.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="720" y1="264.8" x2="740" y2="264.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="730" y1="267.2" x2="745" y2="267.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="740" y1="269.6" x2="750" y2="269.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="750" y1="272" x2="755" y2="272" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="760" y1="274.4" x2="765" y2="274.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="770" y1="276.8" x2="775" y2="276.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="780" y1="279.2" x2="785" y2="279.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="790" y1="281.6" x2="795" y2="281.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="800" y1="284" x2="805" y2="284" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="810" y1="286.4" x2="815" y2="286.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="820" y1="288.8" x2="825" y2="288.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="830" y1="291.2" x2="835" y2="291.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="840" y1="293.6" x2="845" y2="293.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <text x="555" y="142" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">50 requests are late</text>
+  <line x1="150" y1="318" x2="858" y2="318" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3a)"/>
+  <line x1="250" y1="314" x2="250" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="250" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10 s</text>
+  <line x1="500" y1="314" x2="500" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="500" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">15 s</text>
+  <line x1="750" y1="314" x2="750" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="750" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20 s</text>
+  <text x="858" y="338" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">time</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Each line or bar is one request, from sending to answer. In the closed loop the stall delays a single request, because the others have not been sent yet. In the open loop a queue builds up over the same period and clears only five seconds after the server resumes.</figcaption>
+</figure>
+
+<p>The diagram plots a calculation for a server that answers in <data data-kind="computed" data-ref="naive_benchmark">100 ms</data> and stands still once for five seconds. The client sends 200 requests. In the closed loop one of them is delayed, so the mean is <data data-kind="computed" data-ref="naive_benchmark">125.0 ms</data> and p99 is <data data-kind="computed" data-ref="naive_benchmark">100 ms</data>, the same as for a healthy server. On a schedule with an interval of <data data-kind="computed" data-ref="naive_benchmark">200 ms</data>, 50 of the 200 requests are late, the mean reaches <data data-kind="computed" data-ref="naive_benchmark">737.5 ms</data> and p99 reaches <data data-kind="computed" data-ref="naive_benchmark">4,900 ms</data>. The server is the same in both cases.</p>
+
+<p>The source of the load decides which loop to use. Patients call independently of one another, so an open loop matches the Meridian line. Within one call the next phrase follows the answer, and such a mixed system is called partly open.<a class="src" data-source="open-closed" href="https://www.usenix.org/legacy/event/nsdi06/tech/schroeder.html" target="_blank" rel="noreferrer">Schroeder et al., Open Versus Closed, 2006</a> With dozens of simultaneous calls the phrases of different callers are almost unrelated, and the open loop remains a good approximation. A closed loop suits batch processing, where a fixed number of workers each take the next document after finishing the last.</p>
+
+<p>At equal load a closed system shows a markedly lower mean response time than an open one.<a class="src" data-source="open-closed" href="https://www.usenix.org/legacy/event/nsdi06/tech/schroeder.html" target="_blank" rel="noreferrer">Schroeder et al., Open Versus Closed, 2006</a> A result obtained with a constant number of simultaneous requests therefore cannot be held against a service level meant for independent users.</p>
+
+<h3 id="s-3-4"><span class="num">3.4</span>The arrival process</h3>
+
+<p>The mean rate does not define the load completely, because the same <data data-kind="computed" data-ref="arrival_process">4 requests/s</data> can arrive evenly or in groups. The coefficient of variation (CV) of the intervals between requests describes how uneven the stream is. It is the standard deviation of the interval divided by its mean, and for a perfectly even stream it is zero.</p>
+
+<p>Independent users produce a Poisson process, whose coefficient of variation is one. The vllm bench serve tool draws the intervals from a gamma distribution, and <code>--burstiness</code> sets its shape.<a class="src" data-source="vllm-bench-serve" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/serve.py" target="_blank" rel="noreferrer">vLLM 0.36.0, benchmarks/serve.py</a> The coefficient of variation is one divided by the square root of this parameter. A value of 1 gives a Poisson process, and smaller values gather requests into groups.</p>
+
+<div class="tw" data-kind="computed" data-ref="arrival_process"><table>
+<thead><tr><th>Burstiness</th><th>CV of the intervals</th><th>Seconds with at least 8 arrivals</th><th>Most arrivals in one second</th></tr></thead>
+<tbody>
+<tr><th scope="row">10</th><td>0.32</td><td>0.0%</td><td>7</td></tr>
+<tr><th scope="row">1</th><td>1.00</td><td>4.7%</td><td>13</td></tr>
+<tr><th scope="row">0.5</th><td>1.42</td><td>11.2%</td><td>18</td></tr>
+<tr><th scope="row">0.25</th><td>2.01</td><td>16.6%</td><td>25</td></tr>
+</tbody></table></div>
+
+<p>The mean rate is <data data-kind="computed" data-ref="arrival_process">4 requests/s</data> in every row. Under a Poisson process about one second in twenty brings at least twice the average number of requests, and at a burstiness of 0.25 one second in six does. The server has to cope with those seconds, so a test with even intervals overstates the rate it can sustain.</p>
+
+<p>The burstiness should come from your own logs. The authors of BurstGPT studied requests to the Azure OpenAI service over 213 days and described them with a gamma distribution whose shape changes during the day.<a class="src" data-source="burstgpt" href="https://arxiv.org/abs/2401.17644" target="_blank" rel="noreferrer">Wang et al., BurstGPT, 2024</a> Until the Meridian line has logs, we run the main test with a Poisson process and repeat it at 0.25 to see how the server takes bursts.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to send requests">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="20">
+      <figcaption><span class="file">naive_benchmark.py</span></figcaption>
+<pre><code>"""The naive test sends a request after the previous answer and reports one average."""
+# Milliseconds: an answer takes 100, and the server stands still from second 10 to 15.
+SERVICE, STOP, RESUME = 100, 10_000, 15_000
+
+
+def finish(start: int) -&gt; int:
+    return (RESUME if STOP &lt;= start &lt; RESUME else start) + SERVICE
+
+
+def test(requests: int, interval: int = 0) -&gt; list[int]:
+    """Latencies. With interval = 0 the loop is closed, otherwise requests follow a schedule."""
+    free, latency = 0, []
+    for n in range(requests):
+        sent = n * interval if interval else free
+        free = finish(max(sent, free))
+        latency.append(free - sent)
+    return latency
+
+
+if __name__ == "__main__":
+    closed, scheduled = test(200), test(200, interval=200)
+    for name, sample in (("closed loop", closed), ("schedule", scheduled)):
+        delayed = sum(x &gt; SERVICE for x in sample)
+        print(f"{name}: mean = {sum(sample) / 200:.1f} ms, p99 = {sorted(sample)[197]} ms, "
+              f"delayed {delayed} of 200, share {delayed / 2:g}%")
+    print(f"the longest request: {max(closed)} ms and {max(scheduled)} ms")
+    cleared = max(n * 200 + x for n, x in enumerate(scheduled) if x &gt; SERVICE)
+    print(f"the stall lasts from {STOP / 1000:g} to {RESUME / 1000:g} s, the queue clears at {cleared / 1000:g} s")
+    assert sum(scheduled) &gt; 5 * sum(closed)       # the server is the same, the sending differs</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="sent = n * interval if interval else free">line 14</span><p>In the closed loop a request is sent at the moment the server becomes free. No queue can form in such a test.</p></div>
+        <div><span class="at" data-anchor="latency.append(free - sent)">line 16</span><p>Latency is counted from the planned sending time, so it contains the whole wait in the queue.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="20">
+      <figcaption><span class="file">arrival_process.py</span></figcaption>
+<pre><code>"""The sending schedule: the intervals between requests follow a gamma distribution."""
+import random
+from collections import Counter
+from statistics import fmean, pstdev
+
+
+def schedule(rate: float, requests: int, burstiness: float = 1.0, seed: int = 0) -&gt; list[float]:
+    """Sending times in seconds. With burstiness = 1 the process is Poisson."""
+    rng, now, moments = random.Random(seed), 0.0, []
+    for _ in range(requests):
+        now += rng.gammavariate(burstiness, 1 / (rate * burstiness))
+        moments.append(now)
+    scale = requests / rate / now                 # the schedule lasts exactly requests / rate
+    return [m * scale for m in moments]
+
+
+def variation(moments: list[float]) -&gt; float:
+    """The coefficient of variation of the intervals: standard deviation over mean."""
+    gaps = [b - a for a, b in zip([0.0, *moments], moments)]
+    return pstdev(gaps) / fmean(gaps)
+
+
+if __name__ == "__main__":
+    rate, requests = 4, 24_000                    # 100 minutes at 4 requests per second
+    print(f"mean rate {rate} requests/s")
+    for burstiness in (10, 1, 0.5, 0.25):
+        moments = schedule(rate, requests, burstiness)
+        seconds = Counter(int(m) for m in moments)
+        crowded = sum(n &gt;= 2 * rate for n in seconds.values()) / (requests / rate)
+        cv = variation(moments)
+        print(f"burstiness {burstiness}: CV {cv:.2f} (theory {burstiness ** -0.5:.2f}), "
+              f"at least {2 * rate} requests in {crowded:.1%} of the seconds, maximum {max(seconds.values())}")
+        assert abs(cv * burstiness ** 0.5 - 1) &lt; 0.05
+    assert schedule(rate, 100) == schedule(rate, 100)   # one seed gives one and the same schedule</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="rng.gammavariate(burstiness">line 11</span><p>The first argument sets the shape of the distribution, the second its scale. Their product is the mean interval 1 / rate at any burstiness.</p></div>
+        <div><span class="at" data-anchor="scale = requests / rate / now">line 13</span><p>A random sum of intervals differs slightly from the plan. Rescaling makes the mean rate exact, and vLLM does the same.</p></div>
+        <div><span class="at" data-anchor="assert schedule(rate, 100)">line 34</span><p>With the same seed the test can be repeated on the same schedule.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The naive test lets the server control the stream of requests. While the server stands still the client waits with it, and 200 requests contain one slow observation, or 0.5%. It does not reach p99.</p>
+    <p>The considered test draws up a schedule first and then sends requests by it, whatever the answers do. Rate and burstiness become conditions of the test that can be written down and repeated.</p>
+  </div>
+</div>
+
+<h3 id="s-3-5"><span class="num">3.5</span>The saturation curve and goodput</h3>
+
+<p>A saturation curve shows how the metrics of a server depend on the request rate. To plot one without an accelerator, we model a server with continuous batching. At every step it takes requests from the queue, runs their prefill and generates one token for each sequence. We chose all the constants of the model, and they do not describe a particular accelerator. A request has 1,200 tokens, an answer has 40, and the batch has 16 places.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">open_loop.py</span></figcaption>
+<pre><code>"""A model of a server with continuous batching under open-loop load."""
+import math
+import random
+from itertools import pairwise
+from statistics import NormalDist, fmean
+
+STEP, PER_SEQUENCE, PER_TOKEN = 8.0, 0.25, 0.04   # ms: a step, a sequence in it, a prefill token
+PROMPT, ANSWER, PLACES = 1_200, 40, 16            # request tokens, answer tokens, places in the batch
+
+
+def serve(arrivals: list[float]) -&gt; list[list[float]]:
+    """The time at which every token of every request appears, ms."""
+    tokens: list[list[float]] = [[] for _ in arrivals]
+    now, coming, waiting, running = 0.0, 0, list[int](), list[int]()
+    while coming &lt; len(arrivals) or waiting or running:
+        if not waiting and not running:
+            now = max(now, arrivals[coming])
+        while coming &lt; len(arrivals) and arrivals[coming] &lt;= now:
+            waiting.append(coming)
+            coming += 1
+        admitted = waiting[:PLACES - len(running)]
+        del waiting[:len(admitted)]
+        running += admitted
+        now += STEP + PER_SEQUENCE * len(running) + PER_TOKEN * PROMPT * len(admitted)
+        for r in running:
+            tokens[r].append(now)
+        running = [r for r in running if len(tokens[r]) &lt; ANSWER]
+    return tokens
+
+
+def metrics(rate: float, requests: int, seed: int = 1) -&gt; dict[str, list[float]]:
+    rng, now, arrivals = random.Random(seed), 0.0, []
+    for _ in range(requests):
+        now += rng.expovariate(rate / 1000)
+        arrivals.append(now)
+    tokens = serve(arrivals)
+    return {"TTFT": sorted(t[0] - a for t, a in zip(tokens, arrivals)),
+            "TPOT": sorted((t[-1] - t[0]) / (len(t) - 1) for t in tokens),
+            "ITL": sorted(b - a for t in tokens for a, b in pairwise(t))}
+
+
+def percentile(ordered: list[float], q: float) -&gt; float:
+    return ordered[math.ceil(q * len(ordered)) - 1]
+
+
+def ranks(n: int, q: float, confidence: float = 0.95) -&gt; tuple[int, int]:
+    """The ranks of two observations that enclose the quantile q with the given probability."""
+    tail, below, low, k = (1 - confidence) / 2, 0.0, 0, -1
+    while below &lt; 1 - tail:                       # below: the probability that at most k of n lie under q
+        k += 1
+        below += math.exp(math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+                          + k * math.log(q) + (n - k) * math.log(1 - q))
+        low = k + 1 if below &lt;= tail else low
+    return low, k + 1                             # rank n + 1: there is no upper bound
+
+
+def for_margin(q: float, margin: float, confidence: float) -&gt; int:
+    """How many requests make the share q known to within margin."""
+    return round(NormalDist().inv_cdf((1 + confidence) / 2) ** 2 * q * (1 - q) / margin ** 2)
+
+
+if __name__ == "__main__":
+    for rate in (4, 8):
+        for name, sample in metrics(rate, 6_000).items():
+            print(f"{rate} requests/s, {name}: mean = {fmean(sample):.1f}, p50 = {percentile(sample, 0.5):.1f}, "
+                  f"p99 = {percentile(sample, 0.99):.1f} ms")
+    print(f"a step takes {STEP:g} ms and {PER_SEQUENCE} ms per sequence, the prefill of a request {PER_TOKEN * PROMPT:.0f} ms")
+    alone = STEP + PER_SEQUENCE + PER_TOKEN * PROMPT
+    capacity = 1000 / (PER_TOKEN * PROMPT + ANSWER * (STEP + PER_SEQUENCE * PLACES) / PLACES)
+    print(f"TTFT of a lone request {alone:.2f} ms, limit {capacity:.1f} requests/s")
+    for load in (0.25, 0.5, 0.75, 0.9, 1.1):
+        sample = metrics(load * capacity, 3_000)["TTFT"]
+        p50, p99 = percentile(sample, 0.5) / alone, percentile(sample, 0.99) / alone
+        print(f"load {load:.0%}: p50 TTFT is {p50:.1f} times and p99 is {p99:.1f} times that of a lone request")
+    smallest = next(n for n in range(1, 1000) if ranks(n, 0.99)[1] &lt;= n)
+    print(f"a two-sided interval for p99 exists from {smallest} requests")
+    for n in (400, 1_000, 3_000, 10_000):
+        (low, high), sample = ranks(n, 0.99), metrics(4, n)["TTFT"]
+        print(f"{n} requests: ranks {low} and {high}, p99 TTFT = {percentile(sample, 0.99):.0f} ms, "
+              f"interval from {sample[low - 1]:.0f} to {sample[high - 1]:.0f} ms")
+    low, high = ranks(1_000, 0.99)
+    for rate in (4, 10):                          # short tests against a long one
+        true = percentile(metrics(rate, 30_000, seed=100)["TTFT"], 0.99)
+        short = [metrics(rate, 1_000, seed)["TTFT"] for seed in range(100)]
+        tails, hits = [percentile(s, 0.99) for s in short], sum(s[low - 1] &lt;= true &lt;= s[high - 1] for s in short)
+        print(f"{rate} requests/s, 100 tests: p99 from {min(tails):.0f} to {max(tails):.0f} ms, "
+              f"the interval is right in {hits} of 100")
+    print(f"a share of 99% to within 0.5 points with probability 95%: {for_margin(0.99, 0.005, 0.95)}")
+    print(f"a share of 99% to within 0.05 points with probability 99%: {for_margin(0.99, 0.0005, 0.99)}")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="while coming &lt; len(arrivals) and arrivals[coming] &lt;= now">line 18</span><p>Requests join the queue on schedule even when every place is taken, so the model reproduces an open loop.</p></div>
+    <div><span class="at" data-anchor="now += STEP + PER_SEQUENCE">line 24</span><p>The prefill of new requests lengthens the step for every sequence. This is where the long ITL gaps come from.</p></div>
+    <div><span class="at" data-anchor="return ordered[math.ceil(q * len(ordered)) - 1]">line 43</span><p>A percentile is one of the observations. For 1,000 requests, p99 is the 990th in ascending order.</p></div>
+    <div><span class="at" data-anchor="capacity = 1000 /">line 69</span><p>The limit follows from the work per request, which is its prefill plus its share of 40 steps of a full batch.</p></div>
+  </div>
+</figure>
+
+<p>Throughput alone does not say whether a server answers in time. Goodput does: it is the number of requests per second that stay within all the limits. This is how vllm bench serve and guidellm compute it for each rate they are given.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a> The authors of DistServe define goodput differently, as the highest rate per accelerator at which the required share of requests meets the service levels.<a class="src" data-source="distserve" href="https://arxiv.org/abs/2401.09670" target="_blank" rel="noreferrer">Zhong et al., DistServe, 2024</a> From here on, goodput means the first quantity, and we call the second the sustainable rate.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="goodput open_loop">
+<svg viewBox="0 0 880 382" role="img" aria-label="A chart: the number of requests served per second grows with the arrival rate up to 12.8, while goodput falls behind it after four requests per second, peaks at 5.84 at seven and drops to zero at fourteen" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar3b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <line x1="90" y1="287" x2="790" y2="287" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="291" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2</text>
+  <line x1="90" y1="244" x2="790" y2="244" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="248" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4</text>
+  <line x1="90" y1="201" x2="790" y2="201" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="205" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6</text>
+  <line x1="90" y1="158" x2="790" y2="158" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="162" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <line x1="90" y1="115" x2="790" y2="115" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="119" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="90" y1="72" x2="790" y2="72" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="76" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12</text>
+  <line x1="90" y1="29" x2="790" y2="29" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="33" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">14</text>
+  <text x="140" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1</text>
+  <text x="190" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2</text>
+  <text x="240" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3</text>
+  <text x="290" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4</text>
+  <text x="340" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <text x="390" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6</text>
+  <text x="440" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">7</text>
+  <text x="490" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <text x="540" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">9</text>
+  <text x="590" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <text x="640" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">11</text>
+  <text x="690" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12</text>
+  <text x="740" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">13</text>
+  <text x="790" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">14</text>
+  <line x1="90" y1="330" x2="806" y2="330" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3b)"/>
+  <line x1="90" y1="330" x2="90" y2="20" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3b)"/>
+  <text x="790" y="368" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">arrival rate, requests/s</text>
+  <text x="102" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">requests/s</text>
+  <line x1="240" y1="330" x2="240" y2="160.15" stroke="var(--sF)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="240" y="132" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">3 requests/s</text>
+  <text x="240" y="148" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">99.6% within the limits</text>
+  <polyline points="140,308.5 190,287 240,265.51 290,244.01 340,222.52 390,201.03 440,179.54 490,158.05 540,136.58 590,115.21 640,93.87 690,72.56 740,55.27 790,54.45" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <circle cx="140" cy="308.5" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="190" cy="287" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="240" cy="265.51" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="290" cy="244.01" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="340" cy="222.52" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="390" cy="201.03" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="440" cy="179.54" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="490" cy="158.05" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="540" cy="136.58" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="590" cy="115.21" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="640" cy="93.87" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="690" cy="72.56" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="740" cy="55.27" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="790" cy="54.45" r="3" fill="var(--sC)" opacity=".85"/>
+  <polyline points="140,308.5 190,287.01 240,265.76 290,245.09 340,226.09 390,212.22 440,204.37 490,207.13 540,218.42 590,241.77 640,270.52 690,302.94 740,328.71 790,330" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <circle cx="140" cy="308.5" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="190" cy="287.01" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="240" cy="265.76" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="290" cy="245.09" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="340" cy="226.09" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="390" cy="212.22" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="440" cy="204.37" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="490" cy="207.13" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="540" cy="218.42" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="590" cy="241.77" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="640" cy="270.52" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="690" cy="302.94" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="740" cy="328.71" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="790" cy="330" r="3" fill="var(--sA)" opacity=".85"/>
+  <text x="576" y="102.1" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">served</text>
+  <text x="606" y="235.4" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">goodput</text>
+  <line x1="440" y1="210.37" x2="440" y2="247" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="440" y="262" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">highest goodput 5.84</text>
+  <text x="440" y="277" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">83.5% within the limits</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The number of requests served grows up to the limit of the server, while goodput falls behind it much earlier. The 99% share holds only up to <data data-kind="computed" data-ref="goodput">3 requests/s</data>, so the sustainable rate is read from the share and not from the peak of the goodput curve.</figcaption>
+</figure>
+
+<p>The limit of this model server is <data data-kind="computed" data-ref="open_loop">12.8 requests/s</data>. Goodput peaks at <data data-kind="computed" data-ref="goodput">7 requests/s</data>, where it reaches <data data-kind="computed" data-ref="goodput">5.84 requests/s</data>, but only <data data-kind="computed" data-ref="goodput">83.5%</data> of requests stay within the limits there. At <data data-kind="computed" data-ref="goodput">4 requests/s</data> the share is <data data-kind="computed" data-ref="goodput">98.8%</data>, which already breaks the service level. At <data data-kind="computed" data-ref="goodput">3 requests/s</data> it is <data data-kind="computed" data-ref="goodput">99.6%</data>. The sustainable rate is less than a quarter of the throughput limit.</p>
+
+<p>For the Meridian line this means that one such server carries the expected rate with no headroom. It does not carry a bursty stream. At a burstiness of 0.25 and the same mean rate, <data data-kind="computed" data-ref="goodput">73.9%</data> of requests stay within the limits. A second server halves the rate on each. If the burstiness stays the same, the share rises to <data data-kind="computed" data-ref="goodput">87.3%</data>, which is still not enough. The real burstiness of the stream must therefore be known before the number of servers is calculated.</p>
+
+<p>It helps to translate the share of requests into calls. If late answers are independent, a share of 99% leaves <data data-kind="computed" data-ref="goodput">90.4%</data> of ten-turn calls without a late answer, and a share of 95% leaves only <data data-kind="computed" data-ref="goodput">59.9%</data>. That is why we chose 99% for the line.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">goodput.py</span></figcaption>
+<pre><code>"""The saturation curve and the goodput of the server in open_loop.py."""
+import random
+
+STEP, PER_SEQUENCE, PREFILL = 8.0, 0.25, 48.0     # ms: a step, a sequence in it, the prefill of a request
+ANSWER, PLACES = 40, 16                           # tokens in the answer, places in the batch
+TTFT, TPOT, GOAL = 200.0, 20.0, 0.99              # limits of a request in ms and the target share
+PHRASE = 6                                        # tokens in the first phrase of the answer
+
+
+def serve(arrivals: list[float]) -&gt; tuple[list[tuple[float, float]], float]:
+    """TTFT and TPOT of every request in ms and the time the work ends."""
+    done, first, running = [(0.0, 0.0)] * len(arrivals), dict[int, float](), dict[int, int]()
+    now, following = 0.0, 0
+    while following &lt; len(arrivals) or running:
+        if not running:
+            now = max(now, arrivals[following])
+        admitted = 0
+        while following &lt; len(arrivals) and arrivals[following] &lt;= now and len(running) &lt; PLACES:
+            running[following] = ANSWER
+            following, admitted = following + 1, admitted + 1
+        now += STEP + PER_SEQUENCE * len(running) + PREFILL * admitted
+        for r in list(running):
+            first.setdefault(r, now)
+            running[r] -= 1
+            if not running[r]:
+                del running[r]
+                done[r] = first[r] - arrivals[r], (now - first[r]) / (ANSWER - 1)
+    return done, now
+
+
+def run(rate: float, burstiness: float = 1.0, requests: int = 10_000) -&gt; tuple[float, float, float]:
+    """Served per second, goodput, the share of requests within both limits."""
+    rng, now, arrivals = random.Random(1), 0.0, []
+    for _ in range(requests):
+        now += rng.gammavariate(burstiness, 1000 / (rate * burstiness))
+        arrivals.append(now)
+    scale = 1000 * requests / rate / now
+    done, end = serve([a * scale for a in arrivals])
+    good = sum(ttft &lt;= TTFT and tpot &lt;= TPOT for ttft, tpot in done)
+    return 1000 * requests / end, 1000 * good / end, good / requests
+
+
+if __name__ == "__main__":
+    print(f"the first phrase: {TTFT:.0f} + {PHRASE - 1} × {TPOT:.0f} = {TTFT + (PHRASE - 1) * TPOT:.0f} ms")
+    print(f"60 calls, a turn every 20 s: {60 / 20:.0f} requests/s")
+    print(f"a TPOT of {TPOT:.0f} ms by the formula of guidellm: {(TTFT + (ANSWER - 1) * TPOT) / ANSWER} ms")
+    curve = {rate: run(rate) for rate in range(1, 15)}
+    for rate, (served, good, share) in curve.items():
+        print(f"{rate} requests/s: served {served:.2f}, goodput {good:.2f}, share {share:.1%}")
+    highest = max(rate for rate, (_, _, share) in curve.items() if share &gt;= GOAL)
+    print(f"highest rate with a share of at least {GOAL:.0%}: {highest} requests/s")
+    for mean, burstiness in ((3, 0.25), (1.5, 0.25), (1.5, 1)):
+        print(f"{mean} requests/s at burstiness {burstiness}: share {run(mean, burstiness)[2]:.1%}")
+    for share in (0.99, 0.95):
+        print(f"share {share:.0%}: {share ** 10:.1%} of calls with 10 turns have no late answer")
+    assert curve[14][0] &gt; 2 * curve[14][1]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="first.setdefault(r, now)">line 23</span><p>This model keeps only the times of the first and last tokens, so it runs faster than the previous one. The service rules are the same in both.</p></div>
+    <div><span class="at" data-anchor="good = sum(ttft &lt;= TTFT and tpot &lt;= TPOT">line 39</span><p>A request counts only if it meets both limits. The share of such requests is lower than the share for either limit alone.</p></div>
+    <div><span class="at" data-anchor="highest = max(rate for rate">line 50</span><p>This is the sustainable rate, the highest of the rates tried at which the share reaches the target.</p></div>
+  </div>
+</figure>
+
+<h3 id="s-3-6"><span class="num">3.6</span>Exercise: load at five request rates</h3>
+
+<p>A test on your own server shows whether it reproduces the shape of the calculated curve. We have not run it, so only the calculation is given below. What matters is the order in which the metrics grow. According to the calculation, p99 rises long before saturation while the median stays almost where it was.</p>
+
+<p>A laptop is enough. Run Qwen3 8B with Q4_K_M weights under llama-server. We describe build b13793.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, build b13793</a> Let the server keep up to four sequences in the batch, and switch its prompt cache off with <code>--no-cache-prompt</code>. Use requests of 256 tokens and answers of 40. The client may run on the same laptop. It sends requests in an open loop, on the Poisson schedule of Section 3.4.</p>
+
+<p>Set the rates relative to the server's own limit. Find the limit with a trial run that sends all requests at once, and take 25, 50, 75, 90 and 110% of it. Send at least 400 requests at each rate. Put the rates in random order and repeat the first one at the end. A laptop under sustained load heats up and may slow down, and the difference between the two identical runs will show how large that effect is.</p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop"><table>
+<thead><tr><th>Rate, share of the limit</th><th>p50 TTFT relative to a lone request</th><th>p99 TTFT relative to a lone request</th></tr></thead>
+<tbody>
+<tr><th scope="row">25%</th><td>1.1 times</td><td>2.8 times</td></tr>
+<tr><th scope="row">50%</th><td>1.1 times</td><td>4.1 times</td></tr>
+<tr><th scope="row">75%</th><td>1.6 times</td><td>11.3 times</td></tr>
+<tr><th scope="row">90%</th><td>3.1 times</td><td>22.0 times</td></tr>
+<tr><th scope="row">110%</th><td>149.5 times</td><td>346.3 times</td></tr>
+</tbody></table></div>
+
+<p>The table holds the prediction of the model in Section 3.5 for 3,000 requests at each rate. That model has 16 places in the batch and different request lengths, so compare your result with the pattern of growth; the ratios themselves need not match. The last row depends on the length of the run. Above the limit the queue grows until the test ends, and the values show only that the server is overloaded.</p>
+
+<p>The result is read in three steps. First, check that the client sent its requests on time and that the two runs at the first rate agree. Next, find the rate at which p99 TTFT starts to grow faster than the median. If this happens below 75% of the limit, the calculation is confirmed. If p99 stays low right up to the limit, the model misses some property of the server and must not be used to choose a rate.</p>
+
+<h3 id="s-3-7"><span class="num">3.7</span>The test protocol and its tools</h3>
+
+<p>A test predicts how a server will behave if its conditions match those of production. The table lists the conditions that most often distort the result.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Condition</th><th>How to set it</th><th>What happens otherwise</th></tr></thead>
+<tbody>
+<tr><th scope="row">Request and answer lengths</th><td>take the distribution from the logs and generate the texts</td><td>prefill and decode are loaded in the wrong proportion</td></tr>
+<tr><th scope="row">Prefix cache</th><td>measure unique requests and requests with a shared beginning separately</td><td>repeated prompts make TTFT look too low</td></tr>
+<tr><th scope="row">Client</th><td>run it on a separate machine and compare sending times with the schedule</td><td>latency includes a queue inside the client, or the rate falls below the one requested</td></tr>
+<tr><th scope="row">Warm-up</th><td>send some requests before measuring</td><td>the latency of the first requests includes compilation and memory allocation</td></tr>
+<tr><th scope="row">Duration</th><td>measure each rate for at least ten minutes</td><td>the queue has no time to form, and a handful of requests decide p99</td></tr>
+<tr><th scope="row">Repeats</th><td>make three runs with different seeds</td><td>random variation between runs is taken for a property of the server</td></tr>
+</tbody></table></div>
+
+<p>Lengths come from the logs, but the texts are synthetic, because patients' calls contain medical data. For the Meridian line we assume an average of 1,200 request tokens and 40 answer tokens. The model spends time on prefill only when the request is not in the <a href="#ch-7" data-secref="7">prefix cache</a>. The random dataset in vLLM generates its texts from the seed, so a second run with the same seed sends the same requests.<a class="src" data-source="vllm-bench-datasets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/datasets/datasets.py" target="_blank" rel="noreferrer">vLLM 0.36.0, datasets.py</a> Every run therefore has its own seed.</p>
+
+<p>Ten minutes is also what MLPerf requires, where each scenario lasts at least <data data-kind="cited" data-ref="mlperf-inference-rules">600 seconds</data>.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> At <data data-kind="computed" data-ref="goodput">3 requests/s</data> this collects 1,800 observations. Runs at a low rate are made longer, because with fewer than <data data-kind="computed" data-ref="open_loop">368</data> requests a two-sided 95% interval for p99 does not exist.</p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">load_test.sh</span></figcaption>
+<pre><code>#!/bin/sh
+# The Meridian line: five request rates, each measured three times.
+# Runs on a separate machine, the environment names the server and the model.
+set -e
+: "${HOST:?}" "${MODEL:?}"
+OUT=results/$(date +%Y%m%d-%H%M)
+mkdir -p "$OUT"
+
+# --num-prompts   the rate multiplied by 600 seconds
+# --seed          differs in every run so that prompts miss the prefix cache
+# --goodput       the limits of one request in milliseconds
+# --num-warmups   warm-up requests, left out of the results
+for run in 1 2 3; do
+  for rate in 4 1 6 3 2; do
+    vllm bench serve \
+      --host "$HOST" \
+      --port 8000 \
+      --model "$MODEL" \
+      --dataset-name random \
+      --random-input-len 1200 \
+      --random-output-len 40 \
+      --random-range-ratio 0.3 \
+      --num-prompts $((rate * 600)) \
+      --request-rate "$rate" \
+      --burstiness 1.0 \
+      --seed $((run * 100 + rate)) \
+      --num-warmups 20 \
+      --percentile-metrics ttft,tpot,itl,e2el \
+      --metric-percentiles 50,95,99 \
+      --goodput ttft:200 tpot:20 \
+      --save-result \
+      --save-detailed \
+      --result-dir "$OUT" \
+      --result-filename "rate-$rate-run-$run.json"
+  done
+done</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="for rate in 4 1 6 3 2">line 14</span><p>The rates are shuffled so that a gradual change in the server does not coincide with rising load.</p></div>
+    <div><span class="at" data-anchor="--random-range-ratio 0.3">line 22</span><p>Request and answer lengths are drawn uniformly within 30% of the mean. Once logs exist, a file with the real lengths replaces the random dataset.</p></div>
+    <div><span class="at" data-anchor="--goodput ttft:200 tpot:20">line 30</span><p>The tool reports the number of requests per second that met both limits. Divide it by the number served per second to obtain the share, and count failed requests as late.</p></div>
+    <div><span class="at" data-anchor="--save-detailed">line 32</span><p>The file keeps the latencies of every request. The metrics can be recomputed for other limits without repeating the test.</p></div>
+  </div>
+</figure>
+
+<p>After a run, look first at the number of errors and at the rate achieved. If it is well below the rate requested, either the server is saturated or the client could not send requests fast enough. The vllm bench serve tool counts latency from the actual sending time, so a late client does not show in it. The guidellm tool also reports how far sending lagged behind the schedule and the latency counted from the scheduled time.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a> We check at least one rate with the second tool. If the results still differ once the formulas are aligned, the fault lies in the conditions of the test.</p>
+
+<div class="warn"><b>Common mistake</b>Capping the number of simultaneous requests with <code>--max-concurrency</code> and assuming that the test is still open. A request above the cap waits inside the client, and that wait is not part of TTFT. The vllm bench serve tool reports it as a separate metric, client_queue_time. If it is large, users would have waited longer than the report claims.</div>
+
+<p>Store the results together with the version and options of the server, the revision of the weights, the accelerator model, the client command and the seeds. Report the percentiles of the three runs side by side, because an average of percentiles is not a percentile of the combined sample. Once the line is live, the same limits move into monitoring, which <a href="#s-14-3" data-secref="14.3">Section 14.3</a> describes.</p>
+
+<h3 id="s-3-8" data-level="3"><span class="num">3.8</span>In depth: how many requests a stable p99 needs</h3>
+
+<h4 data-level="3">A confidence interval for a percentile</h4>
+<p data-level="3">A few of the slowest requests determine p99. In a sample of 1,000 observations p99 is the 990th in ascending order, and only ten lie above it. Repeat the test and those ten will be different, and p99 will change.</p>
+<p data-level="3">The bounds of the error can be found without assuming the shape of the distribution. The number of observations below the true p99 follows a binomial distribution with probability 0.99. This gives the ranks of two observations that enclose the true value with a probability of at least 95%. The function ranks in open_loop.py computes them. A two-sided interval exists from <data data-kind="computed" data-ref="open_loop">368</data> requests upwards. The guidellm documentation states the same threshold.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a></p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop" data-level="3"><table>
+<thead><tr><th>Requests</th><th>Ranks</th><th>p99 TTFT</th><th>Interval</th></tr></thead>
+<tbody>
+<tr><th scope="row">400</th><td>392 and 400</td><td>188 ms</td><td>157 to 204 ms</td></tr>
+<tr><th scope="row">1,000</th><td>983 and 997</td><td>160 ms</td><td>153 to 196 ms</td></tr>
+<tr><th scope="row">3,000</th><td>2,959 and 2,981</td><td>180 ms</td><td>166 to 192 ms</td></tr>
+<tr><th scope="row">10,000</th><td>9,880 and 9,920</td><td>166 ms</td><td>161 to 178 ms</td></tr>
+</tbody></table></div>
+
+<p data-level="3">The interval narrows slowly. With 400 requests it contains the <data data-kind="computed" data-ref="goodput">200 ms</data> limit, and such a test cannot decide whether the limit holds. With 1,000 requests the upper bound is only just below the limit.</p>
+
+<h4 data-level="3">Neighbouring requests are not independent</h4>
+<p data-level="3">The binomial calculation assumes independent observations. In a queue they are not, because one burst delays several neighbouring requests at once. We repeated the simulated test of 1,000 requests a hundred times and compared the intervals with the p99 of a long sample of 30,000 requests. At <data data-kind="computed" data-ref="open_loop">4 requests/s</data> the interval covered it in 76 cases out of 100, and at <data data-kind="computed" data-ref="open_loop">10 requests/s</data> in only 29. The closer a server is to saturation, the less independent information the same number of requests contains.</p>
+<p data-level="3">The spread between runs is correspondingly wide. At <data data-kind="computed" data-ref="open_loop">10 requests/s</data> the p99 of individual tests ranged from <data data-kind="computed" data-ref="open_loop">347 ms</data> to <data data-kind="computed" data-ref="open_loop">1,193 ms</data>. The stability of p99 is therefore checked by repeated runs on different schedules. If the runs disagree by more than the decision can tolerate, each run is made longer.</p>
+
+<h4 data-level="3">The margin of a share</h4>
+<p data-level="3">For a service level it is more convenient to estimate the share of requests within the limits than the percentile itself. To know a share of about 99% to within 0.5 percentage points with a probability of 95%, we need <data data-kind="computed" data-ref="open_loop">1,521</data> independent observations. Ten minutes at <data data-kind="computed" data-ref="goodput">3 requests/s</data> provide 1,800. The MLPerf rules work with a margin of 0.05 points and a probability of 99%, which takes <data data-kind="cited" data-ref="mlperf-inference-rules">262,742</data> requests.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> Our function for_margin gives the same number. A margin ten times smaller makes the sample a hundred times larger, and the higher probability accounts for the rest of the increase.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A guidellm report gives a TPOT of <data data-kind="computed" data-ref="goodput">24.5 ms</data>, and a vLLM report for the same server gives <data data-kind="computed" data-ref="goodput">20 ms</data>. Must one of the measurements be wrong?</summary>
+<div class="ans"><p>No. The guidellm tool divides the whole time since the request was sent by the number of tokens, TTFT included, while vLLM leaves the first token out. For an answer of 40 tokens and a TTFT of <data data-kind="computed" data-ref="goodput">200 ms</data>, the formulas alone produce this difference. Compare TPOT from the vLLM report with ITL from the guidellm report, because they follow one formula.</p></div>
+</details>
+<details>
+<summary>A test with 16 simultaneous requests showed a p99 TTFT below the limit. Can users be promised the same?</summary>
+<div class="ans"><p>Not if the users are independent. With a constant number of simultaneous requests the client slows down together with the server, and no queue grows. An open-loop test at the expected rate and burstiness is needed.</p></div>
+</details>
+<details>
+<summary>Why must the sustainable rate not be chosen at the maximum of goodput?</summary>
+<div class="ans"><p>The maximum shows the largest number of timely answers per second and puts no bound on the number of late ones. In our calculation about one request in six is late at the peak of goodput. The sustainable rate is the highest at which the required share still holds.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>TTFT includes the queue and prefill, ITL describes individual pauses, and TPOT averages them within an answer. Metrics with the same name from different tools are compared only after their formulas have been checked.</li>
+<li>A closed loop hides the queue. For independent users, send requests on a schedule and count latency from the planned moment.</li>
+<li>A stream is described by its mean rate and its burstiness. At the same mean rate, bursts sharply reduce the share of timely answers.</li>
+<li>The sustainable rate is the highest at which the target share of requests meets every limit. In the Meridian calculation it is less than a quarter of the throughput limit.</li>
+<li>A two-sided 95% interval for p99 needs at least 368 requests, and the runs are repeated on different schedules.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-1-3" data-secref="1.3">Section 1.3: the timeline of one request</a>
+<a href="#ch-6" data-secref="6">Chapter 6: how the scheduler divides steps between requests</a>
+<a href="#s-13-3" data-secref="13.3">Section 13.3: queue and cache signals for scaling</a>
+<a href="#s-14-2" data-secref="14.2">Section 14.2: the map of metrics of a running server</a>
+</p>
+</div>
+</section>

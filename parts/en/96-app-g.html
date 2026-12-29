@@ -1,0 +1,28 @@
+<section class="chapter" id="app-g">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Appendix G</p></div>
+  <h2 id="s-g"><span class="num">G</span>Customer files</h2>
+</div>
+
+<p>The customers are fictional. They come from the textbook <a href="https://fde.ragworld.org/#app-g" target="_blank" rel="noreferrer">Forward Deployed Engineering</a>, which holds their full files. What remains here is what determines the requirements for a model server.</p>
+
+<div data-case="CF2">
+<h3 id="s-g-1"><span class="num">G.1</span>CF2 · Meridian Health Network</h3>
+<p>A network of twelve clinics. Clinical documents and patient records are kept on its own servers, and protected health information does not leave the perimeter, so the model runs inside it. In voice intake no more than <data data-kind="required" data-ref="CF2">800 ms</data> pass between the end of the caller's phrase and the first sound of the answer.</p>
+</div>
+
+<div data-case="CF3">
+<h3 id="s-g-2"><span class="num">G.2</span>CF3 · Transkontinent Logistics</h3>
+<p>A logistics company that processes 40,000 shipments a day. Processing a document costs no more than two cents, and the 95th percentile of its time does not exceed eight seconds. The documents arrive in the languages of six countries, and some of them are scans.</p>
+</div>
+
+<div data-case="CF4">
+<h3 id="s-g-3"><span class="num">G.3</span>CF4 · Orion Telecom</h3>
+<p>A telecom operator with five business units: consumer, enterprise, home internet, wholesale and network operations. All of them use one fleet of models, and the costs are divided between them by actual consumption.</p>
+</div>
+
+<div data-case="CF6">
+<h3 id="s-g-4"><span class="num">G.4</span>CF6 · Helix Manufacturing</h3>
+<p>A maker of hydraulic assemblies with fourteen plants. Eleven plants send 48,000 requests a day to a central fleet of models, with 3,200 input and 300 output tokens on average. Three plants are isolated from outside networks: each runs a node with two 24 GiB cards in a cabinet with a power budget of 1.5 kW. The answer starts to appear on the terminal in under <data data-kind="required" data-ref="CF6">2 s</data> in 95% of cases.</p>
+</div>
+</section>

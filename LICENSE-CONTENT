@@ -1,0 +1,12 @@
+The text and the diagrams of the book "Serving Large Language Models"
+(the prose of parts/, the SVG diagrams, and the assembled
+serving-advanced.html with the exception of the code listings and the page
+script) are licensed under the Creative Commons Attribution 4.0
+International licence (CC BY 4.0):
+https://creativecommons.org/licenses/by/4.0/
+
+Attribution: Alexander Laputski, serving.ragworld.org.
+
+The code listings and the page script are covered by the MIT licence in
+LICENSE. The JSON schemas in schemas/ are derived from third-party projects
+under the Apache License 2.0; schemas/index.json names the source of each.

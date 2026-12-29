@@ -1,0 +1,695 @@
+<!-- ────────────────────────── CHAPTER 5 ────────────────────────── -->
+<section class="chapter" id="ch-5">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter five</p>
+    <span class="strata" role="img" aria-label="Layers C and F: the model server and its scheduler, the platform and operations">
+      <i></i><i></i><i data-s="C"></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-5"><span class="num">5</span>Model servers: selection criteria and the first launch</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>name the parts of a model server and follow a request through them;</li>
+<li>compare vLLM, SGLang, TensorRT LLM and llama.cpp from the documentation of the pinned versions;</li>
+<li>separate hard requirements from weighted criteria and justify the choice;</li>
+<li>write a launch command that gives the same result when repeated a year later;</li>
+<li>verify a started server before user requests are sent to it.</li>
+</ul>
+</div>
+
+<h3 id="s-5-1"><span class="num">5.1</span>The task: the first server at Meridian</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Case CF2 · Meridian Health Network</a></span>
+  <span class="tag">12 clinics</span>
+  <span class="tag">model inside the perimeter</span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 ms</data> to the first sound</span>
+  <span>network of clinics</span>
+</div>
+
+<p>Meridian is preparing its first model server of its own, for the nurses' line. <a href="#s-3-1" data-secref="3.1">Section 3.1</a> derived the target levels for it. The first token arrives within <data data-kind="computed" data-ref="ch-3/goodput">200 ms</data>, each following token takes <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data> or less on average, and 99% of requests meet both limits. About <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data> are expected, with a mean of 1,200 input and 40 output tokens.</p>
+
+<p>The other conditions are our assumptions. The node set aside for tests has one NVIDIA L40S card from the table in <a href="#s-4-3" data-secref="4.3">Section 4.3</a>. Qwen3 8B in the FP8 format (eight-bit floating point) has passed a quality check on call transcripts, so a different variant of the weights would need a new check. After a call the model fills in a case record that follows a fixed schema. The security team requires every server to check the key of the calling program itself and to send no data outside the perimeter.</p>
+
+<p>The NVIDIA L4 chosen for the Helix plant does not suit this line. In every decode step the card reads the weights and the KV cache (key-value cache) from its memory. By the calculation of <a href="#s-1-4" data-secref="1.4">Section 1.4</a> this takes the L4 at least <data data-kind="computed" data-ref="smoke_test">27.9 ms</data> even for a single request of average length, so no server can meet the limit of <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data> on it with these weights. The memory of the L40S is almost three times as fast, and the lower bound of the same step is <data data-kind="computed" data-ref="smoke_test">9.7 ms</data>.</p>
+
+<p>The team has to choose a program, write its launch command and make sure that the server works as intended. The choice starts with the structure of a server, because all four candidates do the same work and differ in the hardware, formats and checks they support.</p>
+
+<h3 id="s-5-2"><span class="num">5.2</span>The structure of a model server</h3>
+
+<p>A model server accepts requests over the network, distributes them over the steps of the model and returns tokens as they appear. The same parts can be found in every program considered here.</p>
+
+<dl class="def">
+<dt>HTTP front end</dt>
+<dd>Checks the key, parses the request and sends the answer as a stream. All four servers reproduce the OpenAI interface, so a client program moves from one server to another almost unchanged.</dd>
+<dt>Tokenisation</dt>
+<dd>Applies the chat template of the model to the messages and turns text into token numbers, and generated numbers back into text.</dd>
+<dt>Scheduler</dt>
+<dd>Decides before each step which requests take part in it. <a href="#ch-6" data-secref="6">Chapter 6</a> is devoted to its work.</dd>
+<dt>KV cache manager</dt>
+<dd>Assigns blocks of the cache to sequences and releases them. <a href="#ch-2" data-secref="2">Chapter 2</a> calculates the memory these blocks need.</dd>
+<dt>Worker</dt>
+<dd>The process that holds the weights in the memory of the accelerator, runs a step through the layers of the model and samples the next tokens.</dd>
+</dl>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 364" role="img" aria-label="A model server consists of an API process with HTTP handling and tokenisation, an engine process with the scheduler and the KV cache manager, and a worker process that runs the steps of the model on the accelerator; new tokens return to the client as a stream" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar5a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="150" y="34" width="240" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="270" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">API process</text>
+<rect x="420" y="34" width="220" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="530" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">engine process</text>
+<rect x="670" y="34" width="190" height="232" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/><text x="765" y="254" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">worker process</text>
+<g data-step="1" data-caption="The client sends a request. The HTTP front end checks the key and parses the body."><rect x="16" y="70" width="104" height="50" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/><text x="68" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Client</text><text x="68" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">request</text><path d="M120,86 H164" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="166" y="70" width="208" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="270" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">HTTP front end</text><text x="270" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">key, parsing, stream</text><text x="143" y="78" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">1</text></g>
+<g data-step="2" data-caption="The text of the request receives the chat template and turns into token numbers."><path d="M270,120 V168" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="166" y="170" width="208" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="270" y="192" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Tokenisation</text><text x="270" y="209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">text and token numbers</text><text x="282" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="start">2</text></g>
+<g data-step="3" data-caption="The scheduler adds the request to the next step and obtains blocks of the KV cache for it. If there are none, the request waits."><path d="M374,195 H405 V95 H434" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="436" y="70" width="188" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="530" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Scheduler</text><text x="530" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">contents of each step</text><path d="M530,122 V168" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar5a)" marker-end="url(#ar5a)"/><rect x="436" y="170" width="188" height="50" rx="6" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="530" y="192" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">KV cache manager</text><text x="530" y="209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">allocation of blocks</text><text x="411" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="start">3</text></g>
+<g data-step="4" data-caption="The worker runs the step through the layers of the model on the accelerator and samples the next token of every sequence."><path d="M624,95 H684" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><rect x="686" y="70" width="158" height="50" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="765" y="92" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Worker</text><text x="765" y="109" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">layers and sampling</text><path d="M765,122 V158" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar5a)" marker-end="url(#ar5a)"/><rect x="686" y="160" width="158" height="70" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="765" y="185" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Accelerator</text><text x="765" y="202" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">model weights</text><text x="765" y="217" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">KV cache blocks</text><text x="655" y="87" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">4</text></g>
+<g data-step="5" data-caption="New tokens return to the API process, turn into text and go to the client as a stream."><path d="M765,70 V14 H270 V68" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><path d="M166,106 H122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar5a)"/><text x="520" y="28" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">new tokens of every step</text><text x="143" y="121" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">5</text></g>
+<g data-step="6" data-caption="A live process is not yet a ready one. A trial request checks the whole path, the accelerator included."><path d="M150,284 V290 H640 V284" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="395" y="307" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">liveness check: the processes respond</text><path d="M150,328 V334 H860 V328" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="505" y="351" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">readiness check: a trial request passes through every part</text></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> A request passes through three processes, and the failure of any of them stops the answers. A liveness check sees only the processes, while a readiness check sends a trial request through every part down to the accelerator.</figcaption>
+</figure>
+
+<p>The process boundaries in the diagram are those of vLLM. There the HTTP front end with tokenisation, the engine with the scheduler, and the worker of each card run in separate processes.<a class="src" data-source="vllm-architecture" href="https://docs.vllm.ai/en/v0.36.0/design/arch_overview/" target="_blank" rel="noreferrer">vLLM 0.36.0, Architecture</a> Other servers draw the boundaries elsewhere. The llama-server program keeps every part in one C++ process, and its documentation uses other names for the parts. It calls the place reserved for one sequence a slot.</p>
+
+<p>Two practical conclusions follow from this structure. A server may answer over HTTP while the weights are still loading or a worker hangs, so an open port says nothing about readiness. Speed also depends on all the parts working together, so servers have to be compared as a whole, options included.</p>
+
+<h3 id="s-5-3"><span class="num">5.3</span>vLLM</h3>
+
+<p>The vLLM project started in the Sky Computing Lab at the University of California, Berkeley, and introduced paged storage of the KV cache. The program runs on NVIDIA, AMD and Intel cards and on ordinary processors, and separate plugins exist for other accelerators.<a class="src" data-source="vllm-readme" href="https://github.com/vllm-project/vllm/blob/v0.36.0/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, README</a> NVIDIA cards need compute capability (the version number of the architecture) 7.5 or higher. The documentation names the L4 as an example, and the L40S belongs to the same Ada generation.<a class="src" data-source="vllm-install" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/getting_started/installation/gpu.cuda.inc.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Installation</a></p>
+
+<p>The main weight format of vLLM is safetensors files from Hugging Face repositories, quantised ones included. GGUF files are handled by a separate plugin, which the documentation calls experimental.<a class="src" data-source="vllm-gguf" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/gguf/" target="_blank" rel="noreferrer">vLLM 0.36.0, GGUF</a> The xgrammar and guidance libraries produce answers that follow a JSON schema, and this feature is on by default.<a class="src" data-source="vllm-structured" href="https://docs.vllm.ai/en/v0.36.0/features/structured_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Structured Outputs</a> The server supports continuous batching, chunked prefill, a prefix cache and LoRA (low-rank adaptation) adapters. It accepts requests in the OpenAI and Anthropic formats.<a class="src" data-source="vllm-readme" href="https://github.com/vllm-project/vllm/blob/v0.36.0/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, README</a></p>
+
+<p>A regular vLLM release appears every two weeks, and backward compatibility lasts only for a few minor versions.<a class="src" data-source="vllm-release-process" href="https://docs.vllm.ai/en/v0.36.0/contributing/release_process/" target="_blank" rel="noreferrer">vLLM 0.36.0, Releasing vLLM</a> The version is therefore pinned, and an upgrade is treated as a change that needs testing. A technical committee runs the project under Linux Foundation rules, and the code is distributed under the Apache 2.0 licence.<a class="src" data-source="vllm-governance" href="https://docs.vllm.ai/en/v0.36.0/governance/process/" target="_blank" rel="noreferrer">vLLM 0.36.0, Governance</a></p>
+
+<p>The command for Meridian must produce the same server every time it is run. It therefore fixes the image, the weights, the length of a request and the number of sequences.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Two launches of vLLM">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+  <div role="tabpanel" data-title="Naive" data-level="2">
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">naive_launch.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# The quick-start command, moved to a production node unchanged.
+docker run --gpus all --ipc=host -p 8000:8000 \
+  vllm/vllm-openai:latest Qwen/Qwen3-8B-FP8</code></pre>
+</figure>
+    <p>The server will start and answer the first request, so its faults will show only later. In two weeks the latest tag will point to another version, and the repository with the weights may change as well. The port is open on every network interface of the node, and no key is required. Only the model configuration limits the length of a request, and clients address the model by the name of its repository.</p>
+  </div>
+  <div role="tabpanel" data-title="Considered">
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">vllm_serve.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# The Meridian line, vLLM 0.36.0: one NVIDIA L40S card, Qwen3 8B in the FP8 format.
+# The weights are in /srv/models/hf beforehand, the launch needs no network.
+set -e
+: "${VLLM_API_KEY:?}"
+IMAGE=vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+
+# --revision                       pins the weights that passed the quality check
+# --max-model-len                  limits a request together with its answer
+# --max-num-seqs                   limits the number of sequences in one step
+# --default-chat-template-kwargs   turns the reasoning of the model off
+docker run --rm --name meridian-voice --gpus all --ipc=host \
+  --publish 127.0.0.1:8000:8000 \
+  --volume /srv/models/hf:/root/.cache/huggingface \
+  --volume vllm-cache:/root/.cache/vllm \
+  --env VLLM_API_KEY --env HF_HUB_OFFLINE=1 --env DO_NOT_TRACK=1 \
+  --entrypoint "" "$IMAGE" \
+  vllm serve Qwen/Qwen3-8B-FP8 \
+  --revision 220b46e3b2180893580a4454f21f22d3ebb187d3 \
+  --served-model-name meridian-voice \
+  --max-model-len 4096 \
+  --max-num-seqs 16 \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --disable-fastapi-docs \
+  --host 0.0.0.0 \
+  --port 8000</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="IMAGE=vllm/vllm-openai@sha256">line 6</span><p>The content hash points to exactly one image. A tag can be moved to another image, a hash cannot.</p></div>
+    <div><span class="at" data-anchor="--publish 127.0.0.1:8000">line 13</span><p>The port is reachable only on the node itself. A reverse proxy with encryption accepts requests from outside, and <a href="#s-16-2" data-secref="16.2">Section 16.2</a> examines the trust boundaries.</p></div>
+    <div><span class="at" data-anchor="--env VLLM_API_KEY --env">line 16</span><p>The key comes from the environment and does not show in the process list. The variable <code>HF_HUB_OFFLINE</code> forbids calls to the weight repository, and <code>DO_NOT_TRACK</code> turns off the sending of statistics.</p></div>
+    <div><span class="at" data-anchor="--entrypoint &quot;&quot;">line 17</span><p>The vllm serve command is written out although the image can start it by itself. The complete command is then visible in one place.</p></div>
+    <div><span class="at" data-anchor="--max-num-seqs 16">line 22</span><p>This limit follows from the time per token. With 16 requests of average length a step takes at least <data data-kind="computed" data-ref="smoke_test">12.9 ms</data>, and with 60, which would fit into memory, at least <data data-kind="computed" data-ref="smoke_test">22.2 ms</data>.</p></div>
+    <div><span class="at" data-anchor="--host 0.0.0.0">line 25</span><p>This is the address inside the container. The port publishing option of docker run restricts access from outside.</p></div>
+  </div>
+</figure>
+    <p>This command and those of the following sections were not executed when the book was built. Their options were checked against the option lists of the pinned versions.</p>
+  </div>
+  <div role="tabpanel" data-title="The difference" data-level="2">
+<div class="tw"><table>
+<thead><tr><th>Decision</th><th>Naive</th><th>Considered</th></tr></thead>
+<tbody>
+<tr><th scope="row">Version</th><td>the latest tag</td><td>hash of the image</td></tr>
+<tr><th scope="row">Weights</th><td>current state of the repository</td><td>a revision, network access closed</td></tr>
+<tr><th scope="row">Length</th><td>limit from the model configuration</td><td>4,096 tokens</td></tr>
+<tr><th scope="row">Access</th><td>all interfaces, no key</td><td>local address and a key</td></tr>
+<tr><th scope="row">Model name</th><td>name of the repository</td><td>meridian-voice</td></tr>
+</tbody></table></div>
+    <p>A model name of its own lets the team replace the weights without changing the clients. The length limit ties the command to the memory calculation, and the start-up log can be compared with that calculation.</p>
+  </div>
+</div>
+
+<p>The limit of 4,096 tokens is more than three times the mean length of a request with its answer. At <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data>, an answer that stays within the target levels is ready in under a second, so about three requests run at once on average. A step for three requests takes at least <data data-kind="computed" data-ref="smoke_test">10.1 ms</data>, and the limit of 16 sequences leaves room for bursts.</p>
+
+<p>If all 16 sequences grow to 4,096 tokens, a step takes at least <data data-kind="computed" data-ref="smoke_test">20.7 ms</data>, slightly more than allowed. With a mean length of 1,240 tokens this is unlikely to happen. All these numbers are lower bounds. A real server adds its own overhead and the prefill of new requests, so the limit is tested with the protocol of <a href="#s-3-7" data-secref="3.7">Section 3.7</a>.</p>
+
+<p>By default vLLM sends usage statistics to its developers, and an environment variable turns this off.<a class="src" data-source="vllm-usage-stats" href="https://docs.vllm.ai/en/v0.36.0/usage/usage_stats/" target="_blank" rel="noreferrer">vLLM 0.36.0, Usage Stats</a> A server inside the perimeter needs this setting even if the network is closed, because network rules change over time.</p>
+
+<div class="warn"><b>Common mistake</b>Assuming that the <code>--api-key</code> option protects the whole vLLM server. In version 0.36.0 the key is checked only for paths with certain prefixes, <code>/v1</code> among them. The paths <code>/metrics</code>, <code>/tokenize</code>, <code>/invocations</code> and several others stay open without a key, and the documentation warns against relying on this option alone.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Close the paths you do not need at the reverse proxy.</div>
+
+<h3 id="s-5-4"><span class="num">5.4</span>SGLang</h3>
+
+<p>SGLang does the same job as vLLM on the same class of hardware. Its prefix cache stores the beginnings of requests as a tree and is on by default.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Such a cache helps where requests share a beginning, for example a long instruction or the history of a dialogue. <a href="#s-7-3" data-secref="7.3">Section 7.3</a> explains how the tree works.</p>
+
+<p>The project lists NVIDIA and AMD cards, Google TPU (tensor processing unit) accelerators, Intel cards and processors, Apple computers, and Huawei Ascend and Moore Threads accelerators. It is hosted by the non-profit organisation LMSYS under the Apache 2.0 licence.<a class="src" data-source="sglang-readme" href="https://github.com/sgl-project/sglang/blob/v1.0.1/README.md" target="_blank" rel="noreferrer">SGLang 1.0.1, README</a> The L40S is not among the listed examples, but other cards of the same Ada generation are. That is a reason to try a launch on your own card before choosing.</p>
+
+<p>FP8 weights are supported on NVIDIA and AMD cards.<a class="src" data-source="sglang-quantization" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/quantization.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Quantization</a> The XGrammar library builds answers that follow a JSON schema, and Outlines or Llguidance can take its place.<a class="src" data-source="sglang-structured" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/structured_outputs.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Structured Outputs</a> The server loads several LoRA adapters and applies different adapters within one batch.<a class="src" data-source="sglang-lora" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/lora.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, LoRA Serving</a> Besides the OpenAI interface it supports those of Anthropic and Ollama.<a class="src" data-source="sglang-api" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/basic_usage/overview.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Basic Usage</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">sglang_launch.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# The same task on SGLang 1.0.1: the same weights, limits and model name.
+set -e
+: "${MERIDIAN_API_KEY:?}"
+IMAGE=lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850
+
+# --context-length         limits a request together with its answer
+# --max-running-requests   limits the number of requests running at once
+# --enable-metrics         without it no metrics are published
+docker run --rm --name meridian-voice --gpus all --ipc=host \
+  --publish 127.0.0.1:30000:30000 \
+  --volume /srv/models/hf:/root/.cache/huggingface \
+  --env HF_HUB_OFFLINE=1 "$IMAGE" \
+  python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3-8B-FP8 \
+  --revision 220b46e3b2180893580a4454f21f22d3ebb187d3 \
+  --served-model-name meridian-voice \
+  --context-length 4096 \
+  --max-running-requests 16 \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --api-key "$MERIDIAN_API_KEY" \
+  --enable-metrics \
+  --host 0.0.0.0 \
+  --port 30000</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="python3 -m sglang.launch_server">line 14</span><p>The SGLang image has no preset command that starts the server, so the command is given in full.</p></div>
+    <div><span class="at" data-anchor="--context-length 4096">line 18</span><p>Corresponds to <code>--max-model-len</code> in vLLM. Without the option the value comes from the model configuration.</p></div>
+    <div><span class="at" data-anchor="--api-key &quot;$MERIDIAN">line 21</span><p>A key on the command line shows in the process list of the node. If other users work on the node, move the options to a file with restricted access and pass it through <code>--config</code>.</p></div>
+    <div><span class="at" data-anchor="--host 0.0.0.0">line 23</span><p>Without this option the server listens on 127.0.0.1 and could not be reached inside the container.</p></div>
+  </div>
+</figure>
+
+<p>The command performs the same task with other option names. The defaults differ too. SGLang listens only on the local address, its port is 30000, and metrics have to be turned on explicitly.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> The key is checked on every path except health checks and metrics. Control operations such as replacing the weights need a separate administrator key and are refused without one.<a class="src" data-source="sglang-auth" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/utils/auth.py" target="_blank" rel="noreferrer">SGLang 1.0.1, auth.py</a></p>
+
+<div class="warn"><b>Common mistake</b>Copying the values of memory options from one server to another. In SGLang the share set by <code>--mem-fraction-static</code> covers the weights and the KV cache, while working buffers and CUDA graphs use what remains.<a class="src" data-source="sglang-memory-tuning" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hyperparameter_tuning.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Hyperparameter Tuning</a> The vLLM option with a similar meaning limits all the memory of the process. The same number gives a cache of a different size.</div>
+
+<h3 id="s-5-5"><span class="num">5.5</span>TensorRT LLM and llama.cpp</h3>
+
+<p>The other two candidates suit narrower conditions. NVIDIA develops TensorRT LLM for its own accelerators, while llama.cpp aims to run on any computer with minimal setup.</p>
+
+<p>TensorRT LLM 1.3.0 runs models on PyTorch with NVIDIA's own compute kernels. The earlier method, which built a TensorRT engine in advance, has been removed, and weights are loaded directly from a Hugging Face repository. Instructions that use the trtllm-build command refer to old versions.<a class="src" data-source="trtllm-backend-removal" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/legacy/tensorrt-backend-removal.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Migration Guide</a> The hardware list contains only NVIDIA accelerators. The L40S is in the list.<a class="src" data-source="trtllm-hardware" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/supported-hardware.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Supported Hardware</a> The trtllm-serve server provides the OpenAI interface.<a class="src" data-source="trtllm-serve" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/commands/trtllm-serve/trtllm-serve.rst" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, trtllm-serve</a> It supports answers that follow a schema, through XGrammar or LLGuidance, and LoRA adapters.<a class="src" data-source="trtllm-guided" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/guided-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Guided Decoding</a><a class="src" data-source="trtllm-lora" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/lora.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, LoRA</a></p>
+
+<p>Two limitations of this version matter to Meridian. The options of trtllm-serve include no access key, so a gateway in front of the server has to check keys. Anonymous statistics are sent by default, and the <code>--no-telemetry</code> option turns them off. Some of the compute kernels are distributed under an NVIDIA agreement and the rest of the code under Apache 2.0.<a class="src" data-source="trtllm-readme" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/README.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, README</a> Lawyers should read both documents before deployment.</p>
+
+<p>The llama.cpp program is written in C and C++ and distributed under the MIT licence. It runs on ordinary processors, Apple computers and cards from several makers.<a class="src" data-source="llama-cpp-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, README</a> Its server, llama-server, starts as an ordinary program and needs neither Python nor a container. It keeps weights in GGUF files, so the approved FP8 weights cannot be used, and the quality of another variant would have to be assessed anew. The server supports JSON schemas, LoRA adapters and the OpenAI and Anthropic interfaces.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">llama_server.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# The same task on llama.cpp b13793, but with Q8_0 weights in a GGUF file.
+# The program comes from the release archive, there is no container.
+set -e
+MODEL=/srv/models/Qwen3-8B-Q8_0.gguf
+echo "408b955510e196121c1c375201744783b5c9a43c7956d73fc78df54c66e883d6  $MODEL" | sha256sum -c -
+
+# --ctx-size       the shared context: 16 slots of 4,096 tokens
+# --parallel       the number of slots, that is, of simultaneous requests
+# --n-gpu-layers   every layer goes into the memory of the accelerator
+# --reasoning      turns the reasoning of the model off
+exec /opt/llama-b13793/llama-server \
+  --model "$MODEL" \
+  --alias meridian-voice \
+  --ctx-size 65536 \
+  --parallel 16 \
+  --n-gpu-layers all \
+  --reasoning off \
+  --api-key-file /etc/meridian/llama-keys \
+  --metrics \
+  --no-slots \
+  --no-ui \
+  --offline \
+  --host 127.0.0.1 \
+  --port 8080</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="| sha256sum -c -">line 6</span><p>A local file has no repository revision, so a checksum pins the weights. If it does not match, the launch stops. The archive with the program is checked in the same way at installation.</p></div>
+    <div><span class="at" data-anchor="--ctx-size 65536">line 15</span><p>This is the total context, divided equally between the slots. In vLLM and SGLang the limit applies to one request.</p></div>
+    <div><span class="at" data-anchor="--api-key-file">line 19</span><p>The file holds one key per line. Without a key only the health check and the files of the built-in page are available, and <code>--no-ui</code> turns that page off.</p></div>
+    <div><span class="at" data-anchor="--no-slots">line 21</span><p>Closes the path that shows the state of the slots. It is open by default.</p></div>
+  </div>
+</figure>
+
+<p>The table collects the properties that most often decide the choice. They hold for the pinned versions and are checked again at every upgrade.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Property</th><th>vLLM 0.36.0</th><th>SGLang 1.0.1</th><th>TensorRT LLM 1.3.0</th><th>llama.cpp b13793</th></tr></thead>
+<tbody>
+<tr><th scope="row">Platforms</th><td>NVIDIA, AMD, Intel, processors, plugins</td><td>NVIDIA, AMD, Intel, TPU, Apple, Ascend</td><td>NVIDIA only</td><td>processors, Apple, cards of several makers</td></tr>
+<tr><th scope="row">Weights</th><td>safetensors; GGUF through a plugin</td><td>safetensors, GGUF</td><td>safetensors</td><td>GGUF</td></tr>
+<tr><th scope="row">Key</th><td>some paths, <code>/v1</code> included</td><td>all paths except health and metrics</td><td>none</td><td>all paths except health and the page</td></tr>
+<tr><th scope="row">Metrics</th><td>on</td><td>with an option</td><td>JSON, beta</td><td>with an option</td></tr>
+<tr><th scope="row">Releases</th><td>every two weeks</td><td>every few weeks</td><td>stable ones rare, candidates frequent</td><td>several builds a day</td></tr>
+<tr><th scope="row">Licence</th><td>Apache 2.0</td><td>Apache 2.0</td><td>Apache 2.0 and an NVIDIA agreement</td><td>MIT</td></tr>
+</tbody></table></div>
+
+<p>The rate of releases determines how much maintenance a server needs. For SGLang and TensorRT LLM we took it from the dates on their release pages in the last months of 2026.<a class="src" data-source="sglang-releases" href="https://github.com/sgl-project/sglang/releases" target="_blank" rel="noreferrer">SGLang, Releases</a><a class="src" data-source="trtllm-releases" href="https://github.com/NVIDIA/TensorRT-LLM/releases" target="_blank" rel="noreferrer">TensorRT LLM, Releases</a> Container images of llama.cpp are built once a day, so a particular build may have no image. There is none for b13793, and the command uses the program from the release archive.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp b13793, Releases</a></p>
+
+<h3 id="s-5-6"><span class="num">5.6</span>The server selection matrix</h3>
+
+<p>A server is chosen in two stages. Programs that fail a hard requirement are removed first. The remaining candidates are then compared by weighted criteria.</p>
+
+<dl class="def">
+<dt>Hard requirement</dt>
+<dd>A condition whose violation no other merit can make up for. The answer to it is only yes or no, and documentation or a trial launch confirms it.</dd>
+<dt>Weighted criterion</dt>
+<dd>A desirable property with a score and a weight. A weakness in one criterion can be offset by a strength in another.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 358" role="img" aria-label="A decision tree for choosing a server: a start without Python or a container leads to llama.cpp, accelerators of other makers lead to vLLM and SGLang, key checks at the gateway add TensorRT LLM, and the path of the Meridian line leaves vLLM and SGLang, after which the candidates are compared by a test" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar5b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="20" y="16" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="41" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Is a start without Python or a container needed?</text><text x="220" y="58" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">one program and a GGUF file</text>
+<rect x="560" y="16" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="41" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">llama.cpp</text><text x="700" y="58" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">one candidate</text>
+<path d="M420,44 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="37" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">yes</text>
+<path d="M220,72 V104" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="92" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">no</text>
+<rect x="20" y="106" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="131" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Are all accelerators made by NVIDIA?</text><text x="220" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">check the card against the support list</text>
+<rect x="560" y="106" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="131" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang</text><text x="700" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">compare the platform lists</text>
+<path d="M420,134 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="127" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">no</text>
+<path d="M220,162 V194" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="182" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">yes</text>
+<rect x="20" y="196" width="400" height="56" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="220" y="221" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Does the gateway check the client keys?</text><text x="220" y="238" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">trtllm-serve 1.3.0 does not check them</text>
+<rect x="560" y="196" width="280" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="700" y="221" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang, TensorRT LLM</text><text x="700" y="238" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">three candidates</text>
+<path d="M420,224 H558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<text x="490" y="217" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="middle">yes</text>
+<path d="M220,252 V284" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<text x="232" y="272" font-family="Inter,sans-serif" font-size="12" fill="currentColor" text-anchor="start">no</text>
+<rect x="20" y="286" width="400" height="56" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="220" y="311" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">vLLM, SGLang</text><text x="220" y="328" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">the Meridian line</text>
+<rect x="560" y="286" width="280" height="56" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="700" y="311" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Weighted criteria and a test</text><text x="700" y="328" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">the protocol of Section 3.7</text>
+<path d="M420,314 H558" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar5b)"/>
+<path d="M840,44 H862 V314 H842" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+<path d="M840,134 H862" fill="none" stroke="currentColor" stroke-width="1.3"/>
+<path d="M700,252 V284" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar5b)"/>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Hard requirements shorten the list of candidates before any scores are compared. The thick line shows the path of the Meridian line: vLLM and SGLang remain, and a test under the line's own load settles the choice between them.</figcaption>
+</figure>
+
+<p>The program applies these stages to three sites. The scores from 0 to 3 and the weights are assumed, as the Meridian team might set them. They do not describe the speed of the servers.</p>
+
+<figure class="code" data-fold="20">
+  <figcaption><span class="file">server_matrix.py</span></figcaption>
+  <pre><code>"""Choosing a server: hard requirements first, then weighted criteria."""
+
+# Properties confirmed by the documentation of the pinned versions.
+FEATURES: dict[str, set[str]] = {
+    "vLLM": {"FP8 weights", "key check", "JSON schema"},
+    "SGLang": {"FP8 weights", "GGUF weights", "key check", "JSON schema"},
+    "TensorRT LLM": {"FP8 weights", "JSON schema"},
+    "llama.cpp": {"GGUF weights", "key check", "JSON schema", "no Python needed"},
+}
+# Scores from 0 to 3 are assumed: the team that will run the server assigns them.
+SCORES: dict[str, dict[str, int]] = {
+    "vLLM": {"experience": 3, "diagnostics": 3, "updates": 2, "simplicity": 1},
+    "SGLang": {"experience": 1, "diagnostics": 3, "updates": 1, "simplicity": 1},
+    "TensorRT LLM": {"experience": 0, "diagnostics": 1, "updates": 3, "simplicity": 0},
+    "llama.cpp": {"experience": 2, "diagnostics": 2, "updates": 1, "simplicity": 3},
+}
+WEIGHTS: dict[str, int] = {"experience": 3, "diagnostics": 3, "updates": 2, "simplicity": 1}
+SITES: dict[str, set[str]] = {
+    "voice line": {"FP8 weights", "key check", "JSON schema"},
+    "gateway checks keys": {"FP8 weights", "JSON schema"},
+    "clinic workstation": {"GGUF weights", "JSON schema", "no Python needed"},
+}
+
+
+def total(server: str, weights: dict[str, int]) -&gt; int:
+    return sum(weight * SCORES[server][name] for name, weight in weights.items())
+
+
+def ranking(servers: list[str], weights: dict[str, int]) -&gt; list[str]:
+    return sorted(servers, key=lambda server: -total(server, weights))
+
+
+def choose(required: set[str], weights: dict[str, int]) -&gt; list[str]:
+    """The servers that meet every requirement, highest score first."""
+    admitted = [server for server in FEATURES if required &lt;= FEATURES[server]]
+    return ranking(admitted, weights)
+
+
+def show(servers: list[str], weights: dict[str, int]) -&gt; str:
+    return ", ".join(f"{server} {total(server, weights)}" for server in servers)
+
+
+if __name__ == "__main__":
+    everyone = ranking(list(FEATURES), WEIGHTS)
+    print("score alone:", show(everyone, WEIGHTS))
+    for site, required in SITES.items():
+        print(f"{site}: {show(choose(required, WEIGHTS), WEIGHTS)}")
+        for server in everyone:
+            if missing := required - FEATURES[server]:
+                print(f"  {server} is out, lacks: {', '.join(sorted(missing))}")
+
+    line, station = SITES["voice line"], SITES["clinic workstation"]
+    no_experience = WEIGHTS | {"experience": 0}
+    print("line without experience:", show(choose(line, no_experience), no_experience))
+    assert everyone[:2] == ["vLLM", "llama.cpp"]          # the score alone puts llama.cpp second
+    assert choose(line, WEIGHTS) == ["vLLM", "SGLang"]
+    assert choose(station, WEIGHTS) == ["llama.cpp"]      # the leader by score is unsuitable here
+    assert len(choose(SITES["gateway checks keys"], WEIGHTS)) == 3</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="admitted = [server">line 35</span><p>The <code>&lt;=</code> sign checks that the set of requirements lies within the set of properties. A server that lacks one property is removed whatever its score.</p></div>
+    <div><span class="at" data-anchor="no_experience = WEIGHTS">line 53</span><p>A second calculation with a zero weight shows which criterion decided the outcome.</p></div>
+    <div><span class="at" data-anchor="assert choose(station">line 57</span><p>On the workstation the leader by total score is removed, because it needs Python and weights in another format.</p></div>
+  </div>
+</figure>
+
+<div class="tw" data-kind="computed" data-ref="server_matrix"><table>
+<thead><tr><th>Site</th><th>Hard requirements</th><th>Candidates and scores</th></tr></thead>
+<tbody>
+<tr><th scope="row">No requirements</th><td>none</td><td>vLLM 23, llama.cpp 17, SGLang 15, TensorRT LLM 9</td></tr>
+<tr><th scope="row">Voice line</th><td>FP8 weights, key check, JSON schema</td><td>vLLM 23, SGLang 15</td></tr>
+<tr><th scope="row">Gateway checks keys</th><td>FP8 weights, JSON schema</td><td>vLLM 23, SGLang 15, TensorRT LLM 9</td></tr>
+<tr><th scope="row">Clinic workstation</th><td>GGUF weights, JSON schema, no Python needed</td><td>llama.cpp 17</td></tr>
+</tbody></table></div>
+
+<p>The requirements decide who the candidates are, and the scores affect only their order. Without requirements llama.cpp takes second place, although it does not suit the voice line. On a clinic workstation without Python or containers only llama.cpp remains, and the leader by total score is removed. If a gateway checks the keys, TensorRT LLM becomes a candidate again.</p>
+
+<p>On the voice line, the experience of the team accounts for three quarters of the difference between vLLM and SGLang. Without that criterion the scores are 14 and 12, and such a lead does not settle the choice. Both servers are therefore started on the team's own card and measured with the protocol of <a href="#s-3-7" data-secref="3.7">Section 3.7</a>. If both meet the target level, the team chooses the one it knows how to run. In the rest of the chapter we assume that Meridian starts with vLLM and keeps the SGLang command for comparison.</p>
+
+<p>Published speed comparisons do not replace a test of your own. The result depends on the model, the card, the length of requests, the share of repeated prefixes and the options of each server, and new versions appear every few weeks. For this reason we give no ranking by speed.</p>
+
+<p>The state of a project is a hard requirement as well. The Text Generation Inference repository has been archived, and its description announces maintenance mode and recommends vLLM, SGLang and llama.cpp.<a class="src" data-source="tgi-readme" href="https://github.com/huggingface/text-generation-inference" target="_blank" rel="noreferrer">Text Generation Inference, README</a> It is unsuitable for a new site, and a running installation should be moved to another server.</p>
+
+<div class="warn"><b>Common mistake</b>Adding hard requirements and preferences into one score. A high mark for experience or convenience then hides the absence of a required weight format, and the error surfaces only at launch.</div>
+
+<h3 id="s-5-7"><span class="num">5.7</span>Verifying the launch</h3>
+
+<p>A launch is verified in three stages. First make sure that the server is ready, then compare the log with the memory calculation, and finally send a few requests whose answers have known properties.</p>
+
+<dl class="def">
+<dt>Liveness check</dt>
+<dd>Tells whether the process is working. After several failures the process is restarted.</dd>
+<dt>Readiness check</dt>
+<dd>Tells whether the server can handle a request now. After a failure requests are no longer sent to it, but it is not restarted.</dd>
+</dl>
+
+<p>The two checks are kept apart because loading the weights and compiling take a long time. A server that is restarted before it is ready never finishes its start. The table shows what each server actually checks.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Server</th><th>Liveness</th><th>Readiness</th><th>What is checked</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>the first path checks the processes, the second the ability to run a model step</td></tr>
+<tr><th scope="row">SGLang</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>by default both generate one token; status 503 until warm-up ends</td></tr>
+<tr><th scope="row">TensorRT LLM</th><td><code>/health</code></td><td><code>/health_generate</code></td><td>the second path runs a short request</td></tr>
+<tr><th scope="row">llama.cpp</th><td><code>/health</code></td><td><code>/health</code></td><td>whether the model is loaded; status 503 while it loads</td></tr>
+</tbody></table></div>
+
+<p>The vLLM documentation recommends exactly this division of paths. A busy server counts as ready without extra work, and an idle one runs a trial step.<a class="src" data-source="vllm-health" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/online_serving/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Online Serving</a> In SGLang the <code>/health</code> path also generates a token by default, which the environment variable <code>SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION</code> turns off when set to false.<a class="src" data-source="sglang-health" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/entrypoints/http_server.py" target="_blank" rel="noreferrer">SGLang 1.0.1, http_server.py</a> Without this setting the reply takes at least a second even when the server is idle. A liveness check with a shorter timeout always fails, and a healthy server is restarted. In TensorRT LLM the <code>/health</code> path shuts the server down itself after a fatal engine error.<a class="src" data-source="trtllm-health" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/serve/openai_server.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, openai_server.py</a> For llama.cpp readiness means only that the model is loaded, so a trial request is sent separately.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a> <a href="#s-12-3" data-secref="12.3">Section 12.3</a> describes how to configure these checks in a cluster.</p>
+
+<p>The start-up log shows how much room the KV cache received. This number verifies the calculation of Chapter 2.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Server</th><th>What to look for in the log</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM</th><td><code>GPU KV cache size</code>, <code>Maximum concurrency</code></td><td>capacity in tokens and the number of requests of maximum length</td></tr>
+<tr><th scope="row">SGLang</th><td><code>max_total_num_tokens</code>, <code>context_len</code></td><td>capacity in tokens and the limit of one request</td></tr>
+<tr><th scope="row">TensorRT LLM</th><td><code>blocks_per_window</code></td><td>the number of blocks, to be multiplied by the block size</td></tr>
+<tr><th scope="row">llama.cpp</th><td><code>KV buffer size</code>, <code>n_ctx_slot</code></td><td>memory of the cache and the limit of one slot</td></tr>
+</tbody></table></div>
+
+<p>By the method of <a href="#s-2-5" data-secref="2.5">Section 2.5</a>, FP8 weights on a card with 48 GiB of memory leave <data data-kind="computed" data-ref="smoke_test">33.9 GiB</data> for the cache. With a limit of 4,096 tokens this is <data data-kind="computed" data-ref="smoke_test">60</data> requests of maximum length, and vLLM should report a similar value.<a class="src" data-source="vllm-kv-log" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_utils.py</a> If the driver reports less memory, repeat the calculation with its figure. A much smaller number means that another process occupies memory or that the working buffers are larger than expected. <a href="#s-2-7" data-secref="2.7">Section 2.7</a> explains in detail how to read this log.</p>
+
+<p>The last stage is carried out by a program that calls the server as an ordinary client would. It first prints the expected cache capacity and the lower bounds of a step. Then it checks readiness, the model name, refusal without a key, repeatability of the answer, absence of reasoning, streaming, token counts and refusal of an over-long request.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">smoke_test.py</span></figcaption>
+  <pre><code>"""Checking a started server through its OpenAI-compatible interface."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+# Method, path, body and key of a request give a status code and a response body.
+Transport = Callable[[str, str, dict[str, Any] | None, str], tuple[int, str]]
+
+
+@dataclass(frozen=True)
+class Expected:
+    model: str = "meridian-voice"
+    context: int = 4096
+    readiness: str = "/health_generate"
+    key: str = "test-key"
+
+
+# Qwen3 8B in FP8: bytes of weights a decode step reads (Section 1.4) and bytes of the file (Section 2.5).
+STEP_BYTES, FILE_BYTES = 8_190_427_136, 9_435_703_296
+CACHE_BYTES, GIB = 147_456, 2**30                         # cache of one token
+
+
+def step_ms(gb_per_s: int, sequences: int, tokens: int) -&gt; float:
+    """The lower bound of a decode step: weights and caches are read from memory."""
+    return (STEP_BYTES + CACHE_BYTES * tokens * sequences) / gb_per_s / 1e6
+
+
+def cache_bytes(memory_gib: float) -&gt; float:
+    """What is left for the cache beside the weights and the buffers."""
+    return (memory_gib * 0.92 - 1.5) * GIB - FILE_BYTES
+
+
+def expectations(context: int) -&gt; int:
+    """Prints the numbers that the log and the load test are compared with."""
+    for card, speed, sequences, tokens in (("L4", 300, 1, 1_240), ("L40S", 864, 1, 1_240), ("L40S", 864, 3, 1_240),
+                                           ("L40S", 864, 16, 1_240), ("L40S", 864, 60, 1_240), ("L40S", 864, 16, context)):
+        print(f"{card}, requests: {sequences}, tokens in each: {tokens}, a step takes at least {step_ms(speed, sequences, tokens):.1f} ms")
+    free = cache_bytes(48)
+    fit = int(free // (CACHE_BYTES * context))
+    print(f"L40S, expected in the log: {free / GIB:.1f} GiB, {free / CACHE_BYTES:.0f} tokens, {fit} requests of {context}")
+    return fit
+
+
+def http_transport(host: str, port: int) -&gt; Transport:
+    def call(method: str, path: str, body: dict[str, Any] | None, key: str) -&gt; tuple[int, str]:
+        connection = http.client.HTTPConnection(host, port, timeout=60)
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        connection.request(method, path, json.dumps(body) if body else None, headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode()
+    return call
+
+
+def read_stream(text: str) -&gt; tuple[list[str], dict[str, int], bool]:
+    """The pieces of the answer, the token counts and whether the stream was closed."""
+    events = [line.removeprefix("data: ") for line in text.splitlines() if line.startswith("data: ")]
+    chunks = [json.loads(event) for event in events if event != "[DONE]"]
+    parts = [c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"]]
+    usage: dict[str, int] = next((c["usage"] for c in chunks if c.get("usage")), {})
+    return [part for part in parts if part], usage, events[-1:] == ["[DONE]"]
+
+
+def smoke_test(call: Transport, want: Expected) -&gt; dict[str, bool]:
+    if call("GET", want.readiness, None, want.key)[0] != 200:
+        return {"readiness": False}                      # too early to check the rest
+    models = json.loads(call("GET", "/v1/models", None, want.key)[1])
+    served = models["data"][0]["id"]
+    chat = {"model": served, "temperature": 0, "seed": 7, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Name the capital of France in one word."}]}
+    path = "/v1/chat/completions"
+    first, second = (json.loads(call("POST", path, chat, want.key)[1]) for _ in range(2))
+    answer = first["choices"][0]["message"]["content"] or ""
+    streaming = chat | {"stream": True, "stream_options": {"include_usage": True}}
+    parts, usage, finished = read_stream(call("POST", path, streaming, want.key)[1])
+    long_text = "word " * want.context
+    too_long = chat | {"messages": [{"role": "user", "content": long_text}]}
+    return {
+        "readiness": True,
+        "model name": served == want.model,
+        "refusal without a key": call("POST", path, chat, "wrong")[0] == 401,
+        "repeatable answer": answer != "" and answer == second["choices"][0]["message"]["content"],
+        "no reasoning in answer": "&lt;think&gt;" not in answer,
+        "stream": finished and len(parts) &gt; 1 and "".join(parts) == answer,
+        "token counts": usage == first["usage"] and 0 &lt; usage["completion_tokens"] &lt;= 16
+        and usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"],
+        "refusal by length": call("POST", path, too_long, want.key)[0] == 400,
+    }
+
+
+@dataclass(frozen=True)
+class Imitation:
+    """An in-process server: it answers with canned text and holds no model."""
+    model: str
+    context: int
+    key: str | None = None
+    thinking: bool = False
+    loaded: bool = True
+
+    def __call__(self, method: str, path: str, body: dict[str, Any] | None, key: str) -&gt; tuple[int, str]:
+        if path.startswith("/health"):
+            return (200 if self.loaded else 503), ""
+        if self.key is not None and key != self.key:
+            return 401, "{}"
+        if body is None:
+            return 200, json.dumps({"data": [{"id": self.model}]})
+        words = ["&lt;think&gt;", " The question", " asks", " about"] if self.thinking else ["Par", "is", "."]
+        prompt = len(body["messages"][0]["content"].split())
+        if prompt + body["max_tokens"] &gt; self.context:
+            return 400, json.dumps({"error": {"message": "maximum context length"}})
+        usage = {"prompt_tokens": prompt, "completion_tokens": len(words),
+                 "total_tokens": prompt + len(words)}
+        if not body.get("stream"):
+            message = {"role": "assistant", "content": "".join(words)}
+            return 200, json.dumps({"choices": [{"message": message}], "usage": usage})
+        chunks: list[dict[str, Any]] = [{"choices": [{"delta": {"content": word}}]} for word in words]
+        chunks.append({"choices": [], "usage": usage})
+        return 200, "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+
+def report(title: str, results: dict[str, bool]) -&gt; list[str]:
+    failed = [name for name, passed in results.items() if not passed]
+    passed = f"{len(results) - len(failed)} of {len(results)}"
+    print(f"{title}: passed {passed}, failed: {', '.join(failed) or 'none'}")
+    return failed
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4:                                # address, port, readiness path
+        real = Expected(readiness=sys.argv[3], key=os.environ["MERIDIAN_API_KEY"])
+        transport = http_transport(sys.argv[1], int(sys.argv[2]))
+        sys.exit(1 if report(sys.argv[1], smoke_test(transport, real)) else 0)
+
+    want = Expected()
+    assert expectations(want.context) == 60
+    assert step_ms(300, 1, 1_240) &gt; 20 &gt; step_ms(864, 16, 1_240)
+    considered = Imitation(want.model, want.context, want.key)
+    defaults = Imitation("Qwen/Qwen3-8B-FP8", 40960, thinking=True)
+    loading = Imitation(want.model, want.context, want.key, loaded=False)
+    assert report("considered launch", smoke_test(considered, want)) == []
+    assert len(report("launch with defaults", smoke_test(defaults, want))) == 4
+    assert report("weights still loading", smoke_test(loading, want)) == ["readiness"]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def step_ms">line 29</span><p>The lower bound from Section 1.4. The card reads the weights once and the cache of every request.</p></div>
+    <div><span class="at" data-anchor="def cache_bytes">line 34</span><p>The calculation of Section 2.5, with a memory share of 0.92 and buffers of 1.5 GiB. The log is compared with its result.</p></div>
+    <div><span class="at" data-anchor="def http_transport">line 50</span><p>The connection to a real server. When the book is built, an in-process imitation takes its place, so no network is needed.</p></div>
+    <div><span class="at" data-anchor="served = models">line 73</span><p>Requests go to the name the server reported. One wrong name does not hide the results of the other checks.</p></div>
+    <div><span class="at" data-anchor="&quot;temperature&quot;: 0, &quot;seed&quot;: 7">line 74</span><p>At zero temperature the most probable token is chosen. Run the check on an idle server, because the contents of a batch can change rounding and with it the answer.</p></div>
+    <div><span class="at" data-anchor="* want.context">line 81</span><p>Every word takes at least one token, so such a request is certain to exceed the limit.</p></div>
+    <div><span class="at" data-anchor="class Imitation">line 97</span><p>The imitation reproduces the form of the answers. It tests the program itself and says nothing about a real server.</p></div>
+  </div>
+</figure>
+
+<p>The program was tried on three imitations of a server. The considered launch passes all 8 checks. The launch with defaults passes 4 of 8 and fails on the model name, the key check, the switched-off reasoning and the length limit. A server that is still loading weights stops the test at the first step. None of these errors is visible to someone who sends one request and reads the answer.</p>
+
+<p>Refusal of a long request is checked separately, because servers can behave differently. vLLM and SGLang return an error that states the limit.<a class="src" data-source="vllm-length" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/renderers/params.py" target="_blank" rel="noreferrer">vLLM 0.36.0, renderers/params.py</a><a class="src" data-source="sglang-length" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/tokenizer_manager.py" target="_blank" rel="noreferrer">SGLang 1.0.1, tokenizer_manager.py</a> With the <code>--allow-auto-truncate</code> option, however, SGLang keeps the start of the request and drops the end without an error, so the patient's latest words may disappear unnoticed.</p>
+
+<p>Together with a successful result, keep the hash of the image, the revision of the weights, the full command, the start-up log and the output of the check. The server is restored from these records after a failure, and the next version is compared with them. The same program runs after every upgrade, before the <a href="#s-14-4" data-secref="14.4">canary rollout</a>.</p>
+
+<h3 id="s-5-8" data-level="3"><span class="num">5.8</span>In depth: compilation, CUDA graphs and start-up time</h3>
+
+<p data-level="3">Start-up time is made up of stages that depend on different resources. To shorten it, first measure each stage from the log.</p>
+
+<h4 data-level="3">What makes up the start</h4>
+
+<p data-level="3">The table lists the start-up stages of vLLM 0.36.0 and the log lines that time them.<a class="src" data-source="vllm-startup-log" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/core.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/core.py</a></p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Stage</th><th>What it depends on</th><th>Log line</th></tr></thead>
+<tbody>
+<tr><th scope="row">Reading weights</th><td>file size, disk, network</td><td><code>Loading weights took</code></td></tr>
+<tr><th scope="row">Compilation</th><td>model, configuration, presence of a cache</td><td><code>torch.compile took</code></td></tr>
+<tr><th scope="row">Memory profiling and warm-up</th><td>batch sizes</td><td><code>Initial profiling/warmup run took</code></td></tr>
+<tr><th scope="row">Capture of CUDA graphs</th><td>number of batch sizes</td><td><code>Graph capturing finished in</code></td></tr>
+<tr><th scope="row">Whole engine start</th><td>sum of the stages without reading weights</td><td><code>init engine</code></td></tr>
+</tbody></table></div>
+
+<p data-level="3">Downloading the image and delivering the weights to the node happen earlier and are not part of these lines. In a cluster they may take longer than the server itself, and <a href="#s-13-4" data-secref="13.4">Section 13.4</a> examines them.</p>
+
+<h4 data-level="3">Compilation</h4>
+
+<p data-level="3">The PyTorch compiler turns the code of the layers into a graph of operations and fuses adjacent ones. vLLM finishes all compilation before it accepts requests, and no request triggers a new one.<a class="src" data-source="vllm-torch-compile" href="https://docs.vllm.ai/en/v0.36.0/design/torch_compile/" target="_blank" rel="noreferrer">vLLM 0.36.0, torch.compile</a> The start takes longer, but the first user does not wait for the compiler. The result is kept in a cache directory and is read from disk at the next start. Our command mounts the vllm-cache volume for this purpose.</p>
+
+<p data-level="3">The cache is valid only for the same model, configuration, PyTorch build and card model. After an upgrade the first start is slow again. The directory can be copied to other machines or built into the image. It contains executable code, so write access to it is restricted as strictly as access to the image itself.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a></p>
+
+<h4 data-level="3">CUDA graphs</h4>
+
+<p data-level="3">A CUDA graph is a recorded sequence of commands for the accelerator. Without it the processor sends every operation separately, and this cost is most noticeable in a short decode step. A recorded graph starts with one command. A graph is made for a particular batch size, so the server records a set of graphs for different sizes.<a class="src" data-source="vllm-cuda-graphs" href="https://docs.vllm.ai/en/v0.36.0/design/cuda_graphs/" target="_blank" rel="noreferrer">vLLM 0.36.0, CUDA Graphs</a></p>
+
+<p data-level="3">vLLM distinguishes piecewise and full graphs. In a piecewise graph attention runs in the ordinary way and the other operations are recorded. A full graph includes attention too. By default both kinds are recorded, which takes the most memory and time.<a class="src" data-source="vllm-cuda-graphs" href="https://docs.vllm.ai/en/v0.36.0/design/cuda_graphs/" target="_blank" rel="noreferrer">vLLM 0.36.0, CUDA Graphs</a> Graphs therefore reduce the KV cache, and an overly long list of sizes lowers the number of simultaneous requests.</p>
+
+<p data-level="3">The other servers make similar decisions with other defaults. TensorRT LLM records graphs for decode, while graphs for prefill are off by default.<a class="src" data-source="trtllm-args" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/llmapi/llm_args.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, llm_args.py</a> In SGLang compilation has an option of its own. The documentation marks it as experimental and warns that it is no longer maintained and may cause errors.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> SGLang can save recorded graphs to disk and restore them at the next start with the additional Foundry library. The model, the options and the card must then be the same, and LoRA adapters are not supported.<a class="src" data-source="sglang-graphs" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/cuda_graph_persistence.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, CUDA Graph Persistence</a> In llama-server warm-up is on by default and consists of one empty run.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, llama-server</a></p>
+
+<h4 data-level="3">Options that shorten the start</h4>
+
+<p data-level="3">The optimisation levels of vLLM set how much work is done before requests are accepted.<a class="src" data-source="vllm-opt-levels" href="https://docs.vllm.ai/en/v0.36.0/design/optimization_levels/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization Levels</a></p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Option</th><th>What changes</th><th>When to use it</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>-O0</code></th><td>no compilation or graphs, the fastest start and the lowest speed</td><td>debugging</td></tr>
+<tr><th scope="row"><code>-O1</code></th><td>simple compilation, piecewise graphs</td><td>development</td></tr>
+<tr><th scope="row"><code>-O2</code></th><td>full compilation, both kinds of graphs</td><td>the default, production servers</td></tr>
+<tr><th scope="row"><code>-O3</code></th><td>the same as -O2 in version 0.36.0</td><td>no separate use</td></tr>
+</tbody></table></div>
+
+<p data-level="3">On a production server, start by keeping the compilation cache, because that does not change the speed of answers. The size of the KV cache can then be set with <code>--kv-cache-memory-bytes</code>, and the server skips memory profiling. The value comes from the log of the previous start. It is correct only for the same card with the same amount of free memory, otherwise the launch ends with a shortage of memory.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> The <code>--enforce-eager</code> option turns off both compilation and graphs. It speeds up the start but slows down decode, so it is not left on in production.</p>
+
+<p data-level="3">For a single Meridian server that runs all the time, a slow start is acceptable if a second instance takes the calls during an upgrade. Work on a shorter start pays off when the number of replicas changes with the load.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A server has the highest weighted score but cannot load the weights that passed the quality check. Can it be chosen?</summary>
+<div class="ans"><p>No, as long as the requirement remains hard. The team can revise the requirement itself and check the quality of another variant of the weights. The comparison is then repeated with a new list of candidates.</p></div>
+</details>
+<details>
+<summary>An orchestrator uses the <code>/health</code> path of SGLang with default settings as a liveness check with a timeout shorter than a second. What will happen?</summary>
+<div class="ans"><p>This path starts generation and takes at least a second to reply. The check will miss its timeout, the orchestrator will restart a healthy server, and the answers in progress will be lost. The timeout has to be longer, and generation can be turned off for <code>/health</code> and left to the readiness check.</p></div>
+</details>
+<details>
+<summary>After an image upgrade the server answered a trial request. Why is that not enough?</summary>
+<div class="ans"><p>One answer does not show whether the key is checked, the length limit is in force, the reasoning is off and the token counts are correct. The capacity of the KV cache may have changed too, and only the log shows that. A full launch check and a load test are needed.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>A model server consists of an HTTP front end, tokenisation, a scheduler, a KV cache manager and workers. An open port does not mean that the server is ready.</li>
+<li>Hard requirements are applied before weighted criteria. For the Meridian line they leave vLLM and SGLang, and for a workstation without Python only llama.cpp.</li>
+<li>The order by speed is established by your own test with the protocol of Chapter 3.</li>
+<li>A repeatable launch fixes the hash of the image, the revision or checksum of the weights and every limit. The key, the network address and the sending of statistics are set explicitly.</li>
+<li>After the start, verify readiness, the capacity of the KV cache in the log and the answers to requests with known properties.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-2-7" data-secref="2.7">Section 2.7: the memory options of vLLM</a>
+<a href="#ch-6" data-secref="6">Chapter 6: how the scheduler assigns steps</a>
+<a href="#s-13-4" data-secref="13.4">Section 13.4: the anatomy of a cold start</a>
+<a href="#s-16-2" data-secref="16.2">Section 16.2: the trust boundaries of a model server</a>
+</p>
+</div>
+</section>

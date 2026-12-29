@@ -1,0 +1,812 @@
+<!-- ────────────────────────── ГЛАВА 3 ────────────────────────── -->
+<section class="chapter" id="ch-3">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава третья</p>
+    <span class="strata" role="img" aria-label="Слои A и F: нагрузка и целевые уровни, платформа и эксплуатация">
+      <i data-s="A"></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-3"><span class="num">3</span>Показатели и нагрузочные испытания</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>вычислить показатели задержки одного запроса и сопоставить отчёты разных инструментов;</li>
+<li>объяснить, почему испытание с закрытым циклом скрывает очередь;</li>
+<li>задать поток запросов с нужной частотой и неравномерностью;</li>
+<li>построить кривую насыщения и найти частоту, при которой соблюдаются целевые уровни;</li>
+<li>провести испытание так, чтобы другой инженер мог его повторить.</li>
+</ul>
+</div>
+
+<h3 id="s-3-1"><span class="num">3.1</span>Задача: горячая линия медсестёр Meridian</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Досье CF2 · Meridian Health Network</a></span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 мс</data> до первого звука</span>
+  <span class="tag">12 клиник</span>
+  <span class="tag">модель внутри периметра</span>
+  <span>сеть клиник</span>
+</div>
+
+<p>На горячую линию медсестёр Meridian звонят пациенты двенадцати клиник. Голосовой помощник выясняет причину обращения и передаёт запись дежурной медсестре. От конца фразы звонящего до первого звука ответа проходит не более <data data-kind="required" data-ref="CF2">800 мс</data>. Модель исполняется на серверах Meridian, потому что медицинские данные не покидают периметр.</p>
+
+<p>Предел относится ко всей голосовой цепочке, и серверу модели достаётся только часть этого времени. Мы принимаем распределение из <a href="https://fde.ragworld.org/#s-11-6" target="_blank" rel="noreferrer">раздела 11.6 учебника Forward Deployed Engineering</a> как допущение. Обнаружение конца фразы занимает в нём <data data-kind="cited" data-ref="book-fde-voice">250 мс</data>, окончательная расшифровка речи — <data data-kind="cited" data-ref="book-fde-voice">100 мс</data>, первая фраза модели — <data data-kind="cited" data-ref="book-fde-voice">300 мс</data>, первый звук синтеза — <data data-kind="cited" data-ref="book-fde-voice">150 мс</data>. Другой распознаватель или другой синтез речи изменит эти доли, и пределы для сервера придётся пересчитать.</p>
+
+<p>Синтез речи начинает работу, когда получает законченную фразу. Мы предполагаем, что первая фраза ответа состоит из шести токенов, то есть она готова после первого токена и ещё пяти интервалов. Если первый токен приходит не позднее <data data-kind="computed" data-ref="goodput">200 мс</data>, а каждый следующий в среднем через <data data-kind="computed" data-ref="goodput">20 мс</data>, фраза готова за <data data-kind="computed" data-ref="goodput">300 мс</data>.</p>
+
+<p>Целевой уровень обслуживания (service level objective, SLO) состоит из предела и доли запросов, которая должна в него уложиться. Для линии Meridian мы требуем, чтобы не менее 99 % запросов соблюдали оба предела одновременно. Нагрузку мы тоже предполагаем: 60 одновременных разговоров в часы пик и одна реплика звонящего раз в <data data-kind="computed" data-ref="goodput">20 с</data>. Это даёт в среднем <data data-kind="computed" data-ref="goodput">3 запроса/с</data>. Перед закупкой оборудования оба числа заменяют данными из журналов телефонии.</p>
+
+<p>Испытание должно показать, соблюдает ли сервер целевой уровень при такой частоте и насколько её можно увеличить. Для этого нужны точные определения показателей, правильный поток запросов и достаточное число наблюдений.</p>
+
+<h3 id="s-3-2"><span class="num">3.2</span>Показатели задержки: TTFT, ITL, TPOT</h3>
+
+<dl class="def">
+<dt>Время до первого токена <span class="en">(time to first token, TTFT)</span></dt>
+<dd>Время от отправки запроса до получения первого токена ответа. Оно включает передачу по сети, ожидание в очереди сервера и <a href="#s-1-2" data-secref="1.2">фазу prefill</a>.</dd>
+<dt>Время между токенами <span class="en">(inter-token latency, ITL)</span></dt>
+<dd>Промежуток между двумя соседними токенами одного ответа. Ответ из N токенов даёт N − 1 таких значений.</dd>
+<dt>Среднее время на токен <span class="en">(time per output token, TPOT)</span></dt>
+<dd>Время от первого до последнего токена, делённое на N − 1. Каждый ответ даёт одно значение.</dd>
+<dt>Полная задержка <span class="en">(end-to-end latency)</span></dt>
+<dd>Время от отправки запроса до последнего токена. Она равна TTFT + TPOT × (N − 1).</dd>
+</dl>
+
+<p>Каждый показатель вычисляют для множества запросов, а затем описывают распределение процентилями. Медиана, или 50-й процентиль (p50), делит наблюдения пополам. Не менее 99 % наблюдений не превышают 99-й процентиль (p99). Значения в таблице рассчитаны на модели сервера, которая подробно описана в <a href="#s-3-5" data-secref="3.5">разделе 3.5</a>. Шаг decode занимает в ней <data data-kind="computed" data-ref="open_loop">8 мс</data> и ещё <data data-kind="computed" data-ref="open_loop">0,25 мс</data> на каждую последовательность, а prefill одного запроса занимает <data data-kind="computed" data-ref="open_loop">48 мс</data>.</p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop"><table>
+<thead><tr><th>Показатель</th><th>Частота</th><th>Среднее</th><th>p50</th><th>p99</th></tr></thead>
+<tbody>
+<tr><th scope="row">TTFT</th><td>4 запроса/с</td><td>69,9 мс</td><td>61,1 мс</td><td>165,8 мс</td></tr>
+<tr><th scope="row">TPOT</th><td>4 запроса/с</td><td>11,3 мс</td><td>10,9 мс</td><td>20,1 мс</td></tr>
+<tr><th scope="row">ITL</th><td>4 запроса/с</td><td>11,3 мс</td><td>8,8 мс</td><td>57,5 мс</td></tr>
+<tr><th scope="row">TTFT</th><td>8 запросов/с</td><td>96,1 мс</td><td>66,2 мс</td><td>357,5 мс</td></tr>
+<tr><th scope="row">TPOT</th><td>8 запросов/с</td><td>16,8 мс</td><td>15,6 мс</td><td>29,8 мс</td></tr>
+<tr><th scope="row">ITL</th><td>8 запросов/с</td><td>16,8 мс</td><td>9,8 мс</td><td>106,8 мс</td></tr>
+</tbody></table></div>
+
+<p>Среднее значение не показывает, соблюдается ли целевой уровень. При <data data-kind="computed" data-ref="open_loop">8 запросах/с</data> среднее TTFT более чем вдвое меньше предела <data data-kind="computed" data-ref="goodput">200 мс</data>, а p99 превышает его более чем в полтора раза. Медиана почти не меняется, хотя частота запросов удвоилась. Перегрузка раньше всего видна в верхних процентилях, поэтому пределы задают для них.</p>
+
+<p>ITL и TPOT описывают одни и те же паузы по-разному. Средние значения ITL и TPOT здесь совпадают, потому что все ответы одинаковой длины, а p99 при <data data-kind="computed" data-ref="open_loop">4 запросах/с</data> различаются почти втрое. Когда моделируемый сервер выполняет prefill нового запроса, все начатые ответы ждут, и у каждого появляется один длинный промежуток. В статистику ITL он входит целиком, а в TPOT распределяется на 39 промежутков ответа. Для линии Meridian важен срок готовности всей фразы, поэтому мы ограничиваем TPOT. Для текста на экране, где читатель видит каждую остановку, задают и предел ITL. Как планировщик сокращает такие паузы, объяснено в <a href="#ch-6" data-secref="6">главе 6</a>.</p>
+
+<p>Инструменты вычисляют показатели с этими названиями по-разному. Таблица сравнивает определения двух инструментов, которые мы используем в разделе 3.7.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Показатель</th><th>vllm bench serve 0.36.0</th><th>guidellm 0.9.0</th></tr></thead>
+<tbody>
+<tr><th scope="row">TTFT</th><td>от отправки запроса до первого фрагмента потока</td><td>от отправки запроса до первого токена</td></tr>
+<tr><th scope="row">ITL</th><td>промежутки между соседними фрагментами, промежутки всех запросов собраны вместе</td><td>время от первого до последнего токена, делённое на N − 1</td></tr>
+<tr><th scope="row">TPOT</th><td>время от первого до последнего токена, делённое на N − 1</td><td>время от отправки запроса до последнего токена, делённое на N</td></tr>
+</tbody></table></div>
+
+<p>ITL в отчёте guidellm вычисляется по той же формуле, что и TPOT в отчёте vLLM.<a class="src" data-source="vllm-bench-serve" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/serve.py" target="_blank" rel="noreferrer">vLLM 0.36.0, benchmarks/serve.py</a><a class="src" data-source="guidellm-stats" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/src/guidellm/schemas/base/request_stats.py" target="_blank" rel="noreferrer">GuideLLM 0.9.0, request_stats.py</a> Ещё одно различие связано с фрагментами потока. Сервер может передать в одном фрагменте несколько токенов, например при <a href="#ch-8" data-secref="8">спекулятивном декодировании</a>. Тогда ITL в отчёте vLLM измеряет промежуток между фрагментами и оказывается больше времени на один токен.<a class="src" data-source="vllm-bench-client" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/lib/endpoint_request_func.py" target="_blank" rel="noreferrer">vLLM 0.36.0, endpoint_request_func.py</a></p>
+
+<div class="warn"><b>Типичная ошибка</b>Сравнивать TPOT двух серверов по отчётам разных инструментов. В guidellm этот показатель включает время до первого токена. Ответ из 40 токенов с TTFT <data data-kind="computed" data-ref="goodput">200 мс</data> и TPOT <data data-kind="computed" data-ref="goodput">20 мс</data> по формуле vLLM получит в guidellm TPOT <data data-kind="computed" data-ref="goodput">24,5 мс</data>. Перед сравнением пересчитывают оба отчёта по одной формуле.</div>
+
+<p>Внешним ориентиром служат пределы испытаний MLPerf Inference. Для модели DeepSeek-R1 сценарий Server допускает TTFT до <data data-kind="cited" data-ref="mlperf-inference-rules">2 000 мс</data> и TPOT до <data data-kind="cited" data-ref="mlperf-inference-rules">80 мс</data>, сценарий Interactive допускает <data data-kind="cited" data-ref="mlperf-inference-rules">1 500 мс</data> и <data data-kind="cited" data-ref="mlperf-inference-rules">15 мс</data>. Оба предела относятся к 99-му процентилю.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> Наш предел TPOT лежит между этими значениями, а предел TTFT в 7,5 раза жёстче, чем в сценарии Interactive. Перенести чужие пределы на линию Meridian нельзя, потому что они выбраны для другой модели и не учитывают распознавание и синтез речи.</p>
+
+<h3 id="s-3-3"><span class="num">3.3</span>Открытый и закрытый циклы нагрузки</h3>
+
+<dl class="def">
+<dt>Закрытый цикл нагрузки <span class="en">(closed loop)</span></dt>
+<dd>Клиент отправляет следующий запрос только после ответа на предыдущий. Число одновременных запросов постоянно, а частота зависит от скорости сервера.</dd>
+<dt>Открытый цикл нагрузки <span class="en">(open loop)</span></dt>
+<dd>Запросы поступают по расписанию, которое не зависит от ответов. Частота постоянна, а число одновременных запросов растёт, когда сервер замедляется.</dd>
+<dt>Согласованный пропуск <span class="en">(coordinated omission)</span></dt>
+<dd>Ошибка измерения, при которой клиент перестаёт отправлять запросы именно тогда, когда сервер отвечает медленно.<a class="src" data-source="wrk2" href="https://github.com/giltene/wrk2" target="_blank" rel="noreferrer">Tene, wrk2</a> Медленные наблюдения не попадают в выборку, и отчёт показывает заниженную задержку.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="naive_benchmark">
+<svg viewBox="0 0 880 350" role="img" aria-label="Шкала времени с остановкой сервера от десятой до пятнадцатой секунды: при закрытом цикле в остановку попадает один запрос, при открытом цикле запросы продолжают поступать, и накопленная очередь исчезает только на двадцатой секунде" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="250" y="40" width="250" height="266" rx="4" fill="none" stroke="var(--sC)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="375" y="28" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">сервер стоит</text>
+  <text x="136" y="72" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">закрытый цикл</text>
+  <text x="136" y="90" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запрос после ответа</text>
+  <rect x="150.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="155.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="160.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="165.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="170.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="175.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="180.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="185.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="190.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="195.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="200.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="205.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="210.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="215.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="220.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="225.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="230.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="235.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="240.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="245.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="250.5" y="62" width="254" height="16" rx="3" fill="none" stroke="var(--sA)" stroke-width="1.6"/>
+  <rect x="505.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="510.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="515.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="520.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="525.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="530.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="535.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="540.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="545.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="550.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="555.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="560.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="565.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="570.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="575.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="580.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="585.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="590.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="595.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="600.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="605.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="610.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="615.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="620.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="625.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="630.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="635.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="640.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="645.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="650.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="655.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="660.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="665.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="670.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="675.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="680.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="685.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="690.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="695.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="700.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="705.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="710.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="715.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="720.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="725.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="730.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="735.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="740.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="745.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="750.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="755.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="760.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="765.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="770.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="775.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="780.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="785.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="790.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="795.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="800.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="805.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="810.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="815.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="820.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="825.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="830.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="835.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="840.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <rect x="845.5" y="62" width="4" height="16" rx="2" fill="var(--sA)" opacity=".85"/>
+  <text x="375" y="98" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ждёт один запрос</text>
+  <text x="136" y="142" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">открытый цикл</text>
+  <text x="136" y="160" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">по расписанию</text>
+  <line x1="150" y1="128" x2="155" y2="128" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="160" y1="130.4" x2="165" y2="130.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="170" y1="132.8" x2="175" y2="132.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="180" y1="135.2" x2="185" y2="135.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="190" y1="137.6" x2="195" y2="137.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="200" y1="140" x2="205" y2="140" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="210" y1="142.4" x2="215" y2="142.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="220" y1="144.8" x2="225" y2="144.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="230" y1="147.2" x2="235" y2="147.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="240" y1="149.6" x2="245" y2="149.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="250" y1="152" x2="505" y2="152" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="260" y1="154.4" x2="510" y2="154.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="270" y1="156.8" x2="515" y2="156.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="280" y1="159.2" x2="520" y2="159.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="290" y1="161.6" x2="525" y2="161.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="300" y1="164" x2="530" y2="164" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="310" y1="166.4" x2="535" y2="166.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="320" y1="168.8" x2="540" y2="168.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="330" y1="171.2" x2="545" y2="171.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="340" y1="173.6" x2="550" y2="173.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="350" y1="176" x2="555" y2="176" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="360" y1="178.4" x2="560" y2="178.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="370" y1="180.8" x2="565" y2="180.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="380" y1="183.2" x2="570" y2="183.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="390" y1="185.6" x2="575" y2="185.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="400" y1="188" x2="580" y2="188" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="410" y1="190.4" x2="585" y2="190.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="420" y1="192.8" x2="590" y2="192.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="430" y1="195.2" x2="595" y2="195.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="440" y1="197.6" x2="600" y2="197.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="450" y1="200" x2="605" y2="200" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="460" y1="202.4" x2="610" y2="202.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="470" y1="204.8" x2="615" y2="204.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="480" y1="207.2" x2="620" y2="207.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="490" y1="209.6" x2="625" y2="209.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="500" y1="212" x2="630" y2="212" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="510" y1="214.4" x2="635" y2="214.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="520" y1="216.8" x2="640" y2="216.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="530" y1="219.2" x2="645" y2="219.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="540" y1="221.6" x2="650" y2="221.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="550" y1="224" x2="655" y2="224" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="560" y1="226.4" x2="660" y2="226.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="570" y1="228.8" x2="665" y2="228.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="580" y1="231.2" x2="670" y2="231.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="590" y1="233.6" x2="675" y2="233.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="600" y1="236" x2="680" y2="236" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="610" y1="238.4" x2="685" y2="238.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="620" y1="240.8" x2="690" y2="240.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="630" y1="243.2" x2="695" y2="243.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="640" y1="245.6" x2="700" y2="245.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="650" y1="248" x2="705" y2="248" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="660" y1="250.4" x2="710" y2="250.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="670" y1="252.8" x2="715" y2="252.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="680" y1="255.2" x2="720" y2="255.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="690" y1="257.6" x2="725" y2="257.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="700" y1="260" x2="730" y2="260" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="710" y1="262.4" x2="735" y2="262.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="720" y1="264.8" x2="740" y2="264.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="730" y1="267.2" x2="745" y2="267.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="740" y1="269.6" x2="750" y2="269.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="750" y1="272" x2="755" y2="272" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="760" y1="274.4" x2="765" y2="274.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="770" y1="276.8" x2="775" y2="276.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="780" y1="279.2" x2="785" y2="279.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="790" y1="281.6" x2="795" y2="281.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="800" y1="284" x2="805" y2="284" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="810" y1="286.4" x2="815" y2="286.4" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="820" y1="288.8" x2="825" y2="288.8" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="830" y1="291.2" x2="835" y2="291.2" stroke="var(--sA)" stroke-width="1.4"/>
+  <line x1="840" y1="293.6" x2="845" y2="293.6" stroke="var(--sA)" stroke-width="1.4"/>
+  <text x="555" y="142" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">опоздали 50 запросов</text>
+  <line x1="150" y1="318" x2="858" y2="318" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3a)"/>
+  <line x1="250" y1="314" x2="250" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="250" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10 с</text>
+  <line x1="500" y1="314" x2="500" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="500" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">15 с</text>
+  <line x1="750" y1="314" x2="750" y2="322" stroke="currentColor" stroke-width="1.4"/>
+  <text x="750" y="338" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20 с</text>
+  <text x="858" y="338" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">время</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Каждая линия или полоса изображает один запрос от отправки до ответа. При закрытом цикле остановка сервера задерживает один запрос, потому что остальные ещё не отправлены. При открытом цикле за то же время накапливается очередь, и она исчезает только через пять секунд после возобновления работы.</figcaption>
+</figure>
+
+<p>Диаграмма построена по расчёту для сервера, который отвечает за <data data-kind="computed" data-ref="naive_benchmark">100 мс</data> и один раз останавливается на пять секунд. Клиент отправляет 200 запросов. При закрытом цикле задержан один из них, поэтому среднее равно <data data-kind="computed" data-ref="naive_benchmark">125,0 мс</data>, а p99 равен <data data-kind="computed" data-ref="naive_benchmark">100 мс</data>, как у исправного сервера. По расписанию с интервалом <data data-kind="computed" data-ref="naive_benchmark">200 мс</data> опаздывают 50 запросов из 200, среднее достигает <data data-kind="computed" data-ref="naive_benchmark">737,5 мс</data>, а p99 достигает <data data-kind="computed" data-ref="naive_benchmark">4 900 мс</data>. Сервер в обоих случаях один и тот же.</p>
+
+<p>Вид цикла выбирают по источнику нагрузки. Пациенты звонят независимо друг от друга, поэтому линии Meridian соответствует открытый цикл. Внутри одного разговора следующая реплика звучит после ответа, и такую смешанную систему называют частично открытой.<a class="src" data-source="open-closed" href="https://www.usenix.org/legacy/event/nsdi06/tech/schroeder.html" target="_blank" rel="noreferrer">Schroeder et al., Open Versus Closed, 2006</a> При десятках одновременных разговоров реплики разных звонящих почти не связаны, и открытый цикл остаётся хорошим приближением. Закрытый цикл подходит для пакетной обработки, где постоянное число исполнителей берёт следующий документ после предыдущего.</p>
+
+<p>При равной загрузке закрытая система показывает заметно меньшее среднее время ответа, чем открытая.<a class="src" data-source="open-closed" href="https://www.usenix.org/legacy/event/nsdi06/tech/schroeder.html" target="_blank" rel="noreferrer">Schroeder et al., Open Versus Closed, 2006</a> Поэтому результат, полученный с постоянным числом одновременных запросов, нельзя сравнивать с целевым уровнем для независимых пользователей.</p>
+
+<h3 id="s-3-4"><span class="num">3.4</span>Поток поступления запросов</h3>
+
+<p>Средняя частота не определяет нагрузку полностью, потому что одни и те же <data data-kind="computed" data-ref="arrival_process">4 запроса/с</data> могут приходить равномерно или группами. Неравномерность потока описывает коэффициент вариации (coefficient of variation, CV) интервалов между запросами. Он равен стандартному отклонению интервала, делённому на среднее. У строго равномерного потока он равен нулю.</p>
+
+<p>Независимые пользователи образуют пуассоновский поток, у которого коэффициент вариации равен единице. Инструмент vllm bench serve выбирает интервалы из гамма-распределения, а параметр <code>--burstiness</code> задаёт его форму.<a class="src" data-source="vllm-bench-serve" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/serve.py" target="_blank" rel="noreferrer">vLLM 0.36.0, benchmarks/serve.py</a> Коэффициент вариации равен единице, делённой на корень из этого параметра. Значение 1 даёт пуассоновский поток, меньшие значения собирают запросы в группы.</p>
+
+<div class="tw" data-kind="computed" data-ref="arrival_process"><table>
+<thead><tr><th>Значение burstiness</th><th>CV интервалов</th><th>Секунды, в которые пришло не менее 8 запросов</th><th>Наибольшее число запросов за секунду</th></tr></thead>
+<tbody>
+<tr><th scope="row">10</th><td>0,32</td><td>0,0 %</td><td>7</td></tr>
+<tr><th scope="row">1</th><td>1,00</td><td>4,7 %</td><td>13</td></tr>
+<tr><th scope="row">0,5</th><td>1,42</td><td>11,2 %</td><td>18</td></tr>
+<tr><th scope="row">0,25</th><td>2,01</td><td>16,6 %</td><td>25</td></tr>
+</tbody></table></div>
+
+<p>Во всех строках средняя частота равна <data data-kind="computed" data-ref="arrival_process">4 запросам/с</data>. При пуассоновском потоке примерно каждая двадцатая секунда приносит не менее чем вдвое больше запросов, чем в среднем, а при значении 0,25 — каждая шестая. Сервер должен выдержать такие секунды, поэтому испытание с равномерными интервалами завышает допустимую частоту.</p>
+
+<p>Неравномерность берут из собственных журналов. Авторы набора BurstGPT исследовали запросы к службе Azure OpenAI за 213 дней и описали их гамма-распределением, форма которого меняется в течение дня.<a class="src" data-source="burstgpt" href="https://arxiv.org/abs/2401.17644" target="_blank" rel="noreferrer">Wang et al., BurstGPT, 2024</a> До появления журналов линии Meridian мы проводим основное испытание с пуассоновским потоком и повторяем его со значением 0,25, чтобы увидеть, как сервер переносит всплески.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы отправлять запросы">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="20">
+      <figcaption><span class="file">naive_benchmark.py</span></figcaption>
+<pre><code>"""Наивное испытание: запрос уходит после ответа на предыдущий, итог выражен средним."""
+# Миллисекунды: ответ занимает 100, с 10-й по 15-ю секунду сервер стоит.
+SERVICE, STOP, RESUME = 100, 10_000, 15_000
+
+
+def finish(start: int) -&gt; int:
+    return (RESUME if STOP &lt;= start &lt; RESUME else start) + SERVICE
+
+
+def test(requests: int, interval: int = 0) -&gt; list[int]:
+    """Задержки. При interval = 0 цикл закрытый, иначе запросы уходят по расписанию."""
+    free, latency = 0, []
+    for n in range(requests):
+        sent = n * interval if interval else free
+        free = finish(max(sent, free))
+        latency.append(free - sent)
+    return latency
+
+
+if __name__ == "__main__":
+    closed, scheduled = test(200), test(200, interval=200)
+    for name, sample in (("закрытый цикл", closed), ("расписание", scheduled)):
+        delayed = sum(x &gt; SERVICE for x in sample)
+        print(f"{name}: среднее = {sum(sample) / 200:.1f} мс, p99 = {sorted(sample)[197]} мс, "
+              f"ждали {delayed} из 200, доля {delayed / 2:g} %")
+    print(f"самый долгий запрос: {max(closed)} мс и {max(scheduled)} мс")
+    cleared = max(n * 200 + x for n, x in enumerate(scheduled) if x &gt; SERVICE)
+    print(f"остановка с {STOP / 1000:g} по {RESUME / 1000:g} с, очередь исчезает на {cleared / 1000:g} с")
+    assert sum(scheduled) &gt; 5 * sum(closed)       # сервер тот же, различается отправка</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="sent = n * interval if interval else free">строка 14</span><p>При закрытом цикле момент отправки равен моменту, когда освободился сервер. Очередь в таком испытании возникнуть не может.</p></div>
+        <div><span class="at" data-anchor="latency.append(free - sent)">строка 16</span><p>Задержка отсчитывается от запланированной отправки, поэтому ожидание в очереди входит в неё целиком.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="20">
+      <figcaption><span class="file">arrival_process.py</span></figcaption>
+<pre><code>"""Расписание отправки: интервалы между запросами подчиняются гамма-распределению."""
+import random
+from collections import Counter
+from statistics import fmean, pstdev
+
+
+def schedule(rate: float, requests: int, burstiness: float = 1.0, seed: int = 0) -&gt; list[float]:
+    """Моменты отправки в секундах. При burstiness = 1 поток пуассоновский."""
+    rng, now, moments = random.Random(seed), 0.0, []
+    for _ in range(requests):
+        now += rng.gammavariate(burstiness, 1 / (rate * burstiness))
+        moments.append(now)
+    scale = requests / rate / now                 # расписание длится ровно requests / rate
+    return [m * scale for m in moments]
+
+
+def variation(moments: list[float]) -&gt; float:
+    """Коэффициент вариации интервалов: отношение стандартного отклонения к среднему."""
+    gaps = [b - a for a, b in zip([0.0, *moments], moments)]
+    return pstdev(gaps) / fmean(gaps)
+
+
+if __name__ == "__main__":
+    rate, requests = 4, 24_000                    # 100 минут по 4 запроса в секунду
+    print(f"средняя частота {rate} запроса/с")
+    for burstiness in (10, 1, 0.5, 0.25):
+        moments = schedule(rate, requests, burstiness)
+        seconds = Counter(int(m) for m in moments)
+        crowded = sum(n &gt;= 2 * rate for n in seconds.values()) / (requests / rate)
+        cv = variation(moments)
+        print(f"burstiness {burstiness}: CV {cv:.2f} (теория {burstiness ** -0.5:.2f}), "
+              f"не менее {2 * rate} запросов в {crowded:.1%} секунд, максимум {max(seconds.values())}")
+        assert abs(cv * burstiness ** 0.5 - 1) &lt; 0.05
+    assert schedule(rate, 100) == schedule(rate, 100)   # одно зерно даёт одно и то же расписание</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="rng.gammavariate(burstiness">строка 11</span><p>Первый аргумент задаёт форму распределения, второй масштаб. Их произведение равно среднему интервалу 1 / rate при любой неравномерности.</p></div>
+        <div><span class="at" data-anchor="scale = requests / rate / now">строка 13</span><p>Случайная сумма интервалов немного отличается от плановой. Масштабирование делает среднюю частоту точной, так же поступает и vLLM.</p></div>
+        <div><span class="at" data-anchor="assert schedule(rate, 100)">строка 34</span><p>Одинаковое начальное значение генератора позволяет повторить испытание с тем же расписанием.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивное испытание позволяет серверу управлять потоком запросов. Пока сервер остановлен, клиент ждёт вместе с ним, и на 200 запросов приходится одно медленное наблюдение, то есть 0,5 %. В p99 оно не попадает.</p>
+    <p>Продуманное испытание сначала строит расписание, а затем отправляет запросы по нему независимо от ответов. Частота и неравномерность становятся условиями испытания, их можно записать и повторить.</p>
+  </div>
+</div>
+
+<h3 id="s-3-5"><span class="num">3.5</span>Кривая насыщения и goodput</h3>
+
+<p>Кривая насыщения (saturation curve) показывает, как показатели сервера зависят от частоты запросов. Чтобы построить её без ускорителя, мы моделируем сервер с непрерывным батчингом. На каждом шаге он принимает запросы из очереди, выполняет их prefill и порождает по одному токену для каждой последовательности. Все константы модели выбраны нами и не описывают конкретный ускоритель. Запрос содержит 1 200 токенов, ответ содержит 40 токенов, а в батче 16 мест.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">open_loop.py</span></figcaption>
+<pre><code>"""Модель сервера с непрерывным батчингом под нагрузкой открытого цикла."""
+import math
+import random
+from itertools import pairwise
+from statistics import NormalDist, fmean
+
+STEP, PER_SEQUENCE, PER_TOKEN = 8.0, 0.25, 0.04   # мс: шаг, последовательность в нём, токен prefill
+PROMPT, ANSWER, PLACES = 1_200, 40, 16            # токены запроса, токены ответа, места в батче
+
+
+def serve(arrivals: list[float]) -&gt; list[list[float]]:
+    """Время появления каждого токена каждого запроса, мс."""
+    tokens: list[list[float]] = [[] for _ in arrivals]
+    now, coming, waiting, running = 0.0, 0, list[int](), list[int]()
+    while coming &lt; len(arrivals) or waiting or running:
+        if not waiting and not running:
+            now = max(now, arrivals[coming])
+        while coming &lt; len(arrivals) and arrivals[coming] &lt;= now:
+            waiting.append(coming)
+            coming += 1
+        admitted = waiting[:PLACES - len(running)]
+        del waiting[:len(admitted)]
+        running += admitted
+        now += STEP + PER_SEQUENCE * len(running) + PER_TOKEN * PROMPT * len(admitted)
+        for r in running:
+            tokens[r].append(now)
+        running = [r for r in running if len(tokens[r]) &lt; ANSWER]
+    return tokens
+
+
+def metrics(rate: float, requests: int, seed: int = 1) -&gt; dict[str, list[float]]:
+    rng, now, arrivals = random.Random(seed), 0.0, []
+    for _ in range(requests):
+        now += rng.expovariate(rate / 1000)
+        arrivals.append(now)
+    tokens = serve(arrivals)
+    return {"TTFT": sorted(t[0] - a for t, a in zip(tokens, arrivals)),
+            "TPOT": sorted((t[-1] - t[0]) / (len(t) - 1) for t in tokens),
+            "ITL": sorted(b - a for t in tokens for a, b in pairwise(t))}
+
+
+def percentile(ordered: list[float], q: float) -&gt; float:
+    return ordered[math.ceil(q * len(ordered)) - 1]
+
+
+def ranks(n: int, q: float, confidence: float = 0.95) -&gt; tuple[int, int]:
+    """Номера наблюдений, между которыми квантиль q лежит с заданной вероятностью."""
+    tail, below, low, k = (1 - confidence) / 2, 0.0, 0, -1
+    while below &lt; 1 - tail:                       # below: вероятность, что ниже q лежит не более k из n
+        k += 1
+        below += math.exp(math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+                          + k * math.log(q) + (n - k) * math.log(1 - q))
+        low = k + 1 if below &lt;= tail else low
+    return low, k + 1                             # номер n + 1: верхней границы нет
+
+
+def for_margin(q: float, margin: float, confidence: float) -&gt; int:
+    """Сколько запросов нужно, чтобы доля q была известна с погрешностью margin."""
+    return round(NormalDist().inv_cdf((1 + confidence) / 2) ** 2 * q * (1 - q) / margin ** 2)
+
+
+if __name__ == "__main__":
+    for rate in (4, 8):
+        for name, sample in metrics(rate, 6_000).items():
+            print(f"{rate} запросов/с, {name}: среднее = {fmean(sample):.1f}, p50 = {percentile(sample, 0.5):.1f}, "
+                  f"p99 = {percentile(sample, 0.99):.1f} мс")
+    print(f"шаг {STEP:g} мс и ещё {PER_SEQUENCE} мс на последовательность, prefill запроса {PER_TOKEN * PROMPT:.0f} мс")
+    alone = STEP + PER_SEQUENCE + PER_TOKEN * PROMPT
+    capacity = 1000 / (PER_TOKEN * PROMPT + ANSWER * (STEP + PER_SEQUENCE * PLACES) / PLACES)
+    print(f"TTFT одиночного запроса {alone:.2f} мс, предел {capacity:.1f} запроса/с")
+    for load in (0.25, 0.5, 0.75, 0.9, 1.1):
+        sample = metrics(load * capacity, 3_000)["TTFT"]
+        p50, p99 = percentile(sample, 0.5) / alone, percentile(sample, 0.99) / alone
+        print(f"загрузка {load:.0%}: p50 TTFT в {p50:.1f} раза и p99 в {p99:.1f} раза больше, чем у одиночного")
+    smallest = next(n for n in range(1, 1000) if ranks(n, 0.99)[1] &lt;= n)
+    print(f"двусторонний интервал для p99 существует начиная с {smallest} запросов")
+    for n in (400, 1_000, 3_000, 10_000):
+        (low, high), sample = ranks(n, 0.99), metrics(4, n)["TTFT"]
+        print(f"{n} запросов: номера {low} и {high}, p99 TTFT = {percentile(sample, 0.99):.0f} мс, "
+              f"интервал от {sample[low - 1]:.0f} до {sample[high - 1]:.0f} мс")
+    low, high = ranks(1_000, 0.99)
+    for rate in (4, 10):                          # сверка коротких испытаний с длинным
+        true = percentile(metrics(rate, 30_000, seed=100)["TTFT"], 0.99)
+        short = [metrics(rate, 1_000, seed)["TTFT"] for seed in range(100)]
+        tails, hits = [percentile(s, 0.99) for s in short], sum(s[low - 1] &lt;= true &lt;= s[high - 1] for s in short)
+        print(f"{rate} запросов/с, 100 испытаний: p99 от {min(tails):.0f} до {max(tails):.0f} мс, "
+              f"интервал верен в {hits} из 100")
+    print(f"доля 99 % с погрешностью 0,5 пункта и вероятностью 95 %: {for_margin(0.99, 0.005, 0.95)}")
+    print(f"доля 99 % с погрешностью 0,05 пункта и вероятностью 99 %: {for_margin(0.99, 0.0005, 0.99)}")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="while coming &lt; len(arrivals) and arrivals[coming] &lt;= now">строка 18</span><p>Запросы поступают в очередь по расписанию, даже если все места заняты. Поэтому модель воспроизводит открытый цикл.</p></div>
+    <div><span class="at" data-anchor="now += STEP + PER_SEQUENCE">строка 24</span><p>Prefill новых запросов удлиняет шаг для всех последовательностей. Отсюда берутся длинные промежутки ITL.</p></div>
+    <div><span class="at" data-anchor="return ordered[math.ceil(q * len(ordered)) - 1]">строка 43</span><p>Процентиль равен одному из наблюдений. Для 1 000 запросов p99 равен 990-му наблюдению по возрастанию.</p></div>
+    <div><span class="at" data-anchor="capacity = 1000 /">строка 69</span><p>Предел выводится из работы на один запрос. Она складывается из prefill и доли запроса в 40 шагах заполненного батча.</p></div>
+  </div>
+</figure>
+
+<p>Пропускная способность сервера сама по себе не говорит, успевает ли он отвечать вовремя. Для этого используют goodput, число запросов в секунду, которые уложились во все пределы. Так его вычисляют vllm bench serve и guidellm для каждой заданной частоты.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a> Авторы DistServe определяют goodput иначе, как наибольшую частоту на один ускоритель, при которой нужная доля запросов соблюдает целевые уровни.<a class="src" data-source="distserve" href="https://arxiv.org/abs/2401.09670" target="_blank" rel="noreferrer">Zhong et al., DistServe, 2024</a> Далее словом goodput мы называем первую величину, а вторую называем допустимой частотой.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="goodput open_loop">
+<svg viewBox="0 0 880 382" role="img" aria-label="График: число обслуженных запросов в секунду растёт вместе с частотой до 12,8, а goodput отстаёт от него после четырёх запросов в секунду, достигает максимума 5,84 при семи и падает до нуля при четырнадцати" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar3b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <line x1="90" y1="287" x2="790" y2="287" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="291" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2</text>
+  <line x1="90" y1="244" x2="790" y2="244" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="248" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4</text>
+  <line x1="90" y1="201" x2="790" y2="201" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="205" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6</text>
+  <line x1="90" y1="158" x2="790" y2="158" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="162" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <line x1="90" y1="115" x2="790" y2="115" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="119" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="90" y1="72" x2="790" y2="72" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="76" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12</text>
+  <line x1="90" y1="29" x2="790" y2="29" stroke="var(--line)" stroke-width="1"/>
+  <text x="80" y="33" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">14</text>
+  <text x="140" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1</text>
+  <text x="190" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2</text>
+  <text x="240" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3</text>
+  <text x="290" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4</text>
+  <text x="340" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <text x="390" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6</text>
+  <text x="440" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">7</text>
+  <text x="490" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <text x="540" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">9</text>
+  <text x="590" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <text x="640" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">11</text>
+  <text x="690" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12</text>
+  <text x="740" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">13</text>
+  <text x="790" y="348" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">14</text>
+  <line x1="90" y1="330" x2="806" y2="330" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3b)"/>
+  <line x1="90" y1="330" x2="90" y2="20" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar3b)"/>
+  <text x="790" y="368" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">частота поступления, запросов/с</text>
+  <text x="102" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запросов/с</text>
+  <line x1="240" y1="330" x2="240" y2="160.15" stroke="var(--sF)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="240" y="132" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">3 запроса/с</text>
+  <text x="240" y="148" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доля в пределах 99,6 %</text>
+  <polyline points="140,308.5 190,287 240,265.51 290,244.01 340,222.52 390,201.03 440,179.54 490,158.05 540,136.58 590,115.21 640,93.87 690,72.56 740,55.27 790,54.45" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <circle cx="140" cy="308.5" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="190" cy="287" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="240" cy="265.51" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="290" cy="244.01" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="340" cy="222.52" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="390" cy="201.03" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="440" cy="179.54" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="490" cy="158.05" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="540" cy="136.58" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="590" cy="115.21" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="640" cy="93.87" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="690" cy="72.56" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="740" cy="55.27" r="3" fill="var(--sC)" opacity=".85"/>
+  <circle cx="790" cy="54.45" r="3" fill="var(--sC)" opacity=".85"/>
+  <polyline points="140,308.5 190,287.01 240,265.76 290,245.09 340,226.09 390,212.22 440,204.37 490,207.13 540,218.42 590,241.77 640,270.52 690,302.94 740,328.71 790,330" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <circle cx="140" cy="308.5" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="190" cy="287.01" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="240" cy="265.76" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="290" cy="245.09" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="340" cy="226.09" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="390" cy="212.22" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="440" cy="204.37" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="490" cy="207.13" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="540" cy="218.42" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="590" cy="241.77" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="640" cy="270.52" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="690" cy="302.94" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="740" cy="328.71" r="3" fill="var(--sA)" opacity=".85"/>
+  <circle cx="790" cy="330" r="3" fill="var(--sA)" opacity=".85"/>
+  <text x="576" y="102.1" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">обслужено</text>
+  <text x="606" y="235.4" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">goodput</text>
+  <line x1="440" y1="210.37" x2="440" y2="247" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="440" y="262" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">наибольший goodput 5,84</text>
+  <text x="440" y="277" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доля в пределах 83,5 %</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Число обслуженных запросов растёт до предела сервера, а goodput начинает отставать от него намного раньше. Доля 99 % соблюдается только до <data data-kind="computed" data-ref="goodput">3 запросов/с</data>, поэтому допустимую частоту определяют по доле, а не по вершине кривой goodput.</figcaption>
+</figure>
+
+<p>Предел этой модели сервера равен <data data-kind="computed" data-ref="open_loop">12,8 запроса/с</data>. Наибольший goodput достигается при <data data-kind="computed" data-ref="goodput">7 запросах/с</data> и равен <data data-kind="computed" data-ref="goodput">5,84 запроса/с</data>, но в пределы укладываются только <data data-kind="computed" data-ref="goodput">83,5 %</data> запросов. При <data data-kind="computed" data-ref="goodput">4 запросах/с</data> доля составляет <data data-kind="computed" data-ref="goodput">98,8 %</data>, и целевой уровень уже нарушен. При <data data-kind="computed" data-ref="goodput">3 запросах/с</data> она равна <data data-kind="computed" data-ref="goodput">99,6 %</data>. Допустимая частота оказывается более чем вчетверо ниже предела пропускной способности.</p>
+
+<p>Для линии Meridian отсюда следует, что один такой сервер выдерживает ожидаемую частоту без запаса. Неравномерный поток он не выдерживает. При burstiness 0,25 и той же средней частоте в пределы укладываются <data data-kind="computed" data-ref="goodput">73,9 %</data> запросов. Второй сервер вдвое снижает частоту запросов к каждому серверу. Если неравномерность при этом сохранится, доля вырастет до <data data-kind="computed" data-ref="goodput">87,3 %</data>, чего тоже недостаточно. Значит, перед расчётом числа серверов нужно узнать действительную неравномерность потока.</p>
+
+<p>Долю запросов полезно пересчитать на разговоры. Если опоздания независимы, при доле 99 % без опозданий проходят <data data-kind="computed" data-ref="goodput">90,4 %</data> разговоров из десяти реплик, а при доле 95 % только <data data-kind="computed" data-ref="goodput">59,9 %</data>. Поэтому для линии мы выбрали 99 %.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">goodput.py</span></figcaption>
+<pre><code>"""Кривая насыщения и goodput сервера из open_loop.py."""
+import random
+
+STEP, PER_SEQUENCE, PREFILL = 8.0, 0.25, 48.0     # мс: шаг, последовательность в нём, prefill запроса
+ANSWER, PLACES = 40, 16                           # токенов в ответе, мест в батче
+TTFT, TPOT, GOAL = 200.0, 20.0, 0.99              # пределы запроса в мс и целевая доля
+PHRASE = 6                                        # токенов в первой фразе ответа
+
+
+def serve(arrivals: list[float]) -&gt; tuple[list[tuple[float, float]], float]:
+    """TTFT и TPOT каждого запроса в мс и время окончания работы."""
+    done, first, running = [(0.0, 0.0)] * len(arrivals), dict[int, float](), dict[int, int]()
+    now, following = 0.0, 0
+    while following &lt; len(arrivals) or running:
+        if not running:
+            now = max(now, arrivals[following])
+        admitted = 0
+        while following &lt; len(arrivals) and arrivals[following] &lt;= now and len(running) &lt; PLACES:
+            running[following] = ANSWER
+            following, admitted = following + 1, admitted + 1
+        now += STEP + PER_SEQUENCE * len(running) + PREFILL * admitted
+        for r in list(running):
+            first.setdefault(r, now)
+            running[r] -= 1
+            if not running[r]:
+                del running[r]
+                done[r] = first[r] - arrivals[r], (now - first[r]) / (ANSWER - 1)
+    return done, now
+
+
+def run(rate: float, burstiness: float = 1.0, requests: int = 10_000) -&gt; tuple[float, float, float]:
+    """Обслужено в секунду, goodput, доля запросов в обоих пределах."""
+    rng, now, arrivals = random.Random(1), 0.0, []
+    for _ in range(requests):
+        now += rng.gammavariate(burstiness, 1000 / (rate * burstiness))
+        arrivals.append(now)
+    scale = 1000 * requests / rate / now
+    done, end = serve([a * scale for a in arrivals])
+    good = sum(ttft &lt;= TTFT and tpot &lt;= TPOT for ttft, tpot in done)
+    return 1000 * requests / end, 1000 * good / end, good / requests
+
+
+if __name__ == "__main__":
+    print(f"первая фраза: {TTFT:.0f} + {PHRASE - 1} × {TPOT:.0f} = {TTFT + (PHRASE - 1) * TPOT:.0f} мс")
+    print(f"60 разговоров, реплика каждые 20 с: {60 / 20:.0f} запроса/с")
+    print(f"TPOT {TPOT:.0f} мс по формуле guidellm: {(TTFT + (ANSWER - 1) * TPOT) / ANSWER} мс")
+    curve = {rate: run(rate) for rate in range(1, 15)}
+    for rate, (served, good, share) in curve.items():
+        print(f"{rate} запросов/с: обслужено {served:.2f}, goodput {good:.2f}, доля {share:.1%}")
+    highest = max(rate for rate, (_, _, share) in curve.items() if share &gt;= GOAL)
+    print(f"наибольшая частота с долей от {GOAL:.0%}: {highest} запроса/с")
+    for mean, burstiness in ((3, 0.25), (1.5, 0.25), (1.5, 1)):
+        print(f"{mean} запроса/с при burstiness {burstiness}: доля {run(mean, burstiness)[2]:.1%}")
+    for share in (0.99, 0.95):
+        print(f"доля {share:.0%}: без опозданий проходит {share ** 10:.1%} разговоров из 10 реплик")
+    assert curve[14][0] &gt; 2 * curve[14][1]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="first.setdefault(r, now)">строка 23</span><p>Модель хранит только время первого и последнего токена, поэтому работает быстрее предыдущей модели. Правила обслуживания в обеих моделях одинаковы.</p></div>
+    <div><span class="at" data-anchor="good = sum(ttft &lt;= TTFT and tpot &lt;= TPOT">строка 39</span><p>Запрос засчитывается, только если соблюдены оба предела. Доля таких запросов меньше, чем доля по каждому пределу отдельно.</p></div>
+    <div><span class="at" data-anchor="highest = max(rate for rate">строка 50</span><p>Это допустимая частота, то есть наибольшая из проверенных, при которой доля не меньше целевой.</p></div>
+  </div>
+</figure>
+
+<h3 id="s-3-6"><span class="num">3.6</span>Упражнение: нагрузка на пяти частотах запросов</h3>
+
+<p>Опыт на собственном сервере покажет, повторяет ли сервер форму рассчитанной кривой. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Важен порядок, в котором растут показатели. По расчёту p99 увеличивается задолго до насыщения, а медиана остаётся почти прежней.</p>
+
+<p>Для опыта достаточно ноутбука. Запустите Qwen3 8B с весами Q4_K_M на llama-server, мы описываем сборку b13793.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, сборка b13793</a> Разрешите серверу держать в батче до четырёх последовательностей и выключите кэш запросов параметром <code>--no-cache-prompt</code>. Возьмите запросы по 256 токенов и ответы по 40 токенов. Клиент может работать на том же ноутбуке. Он отправляет запросы открытым циклом, по пуассоновскому расписанию из раздела 3.4.</p>
+
+<p>Задайте частоты относительно предела самого сервера. Определите предел пробным прогоном, в котором все запросы отправлены сразу, и возьмите 25, 50, 75, 90 и 110 % от него. На каждой частоте отправьте не менее 400 запросов. Расположите частоты в случайном порядке и повторите первую частоту в конце. Ноутбук под длительной нагрузкой нагревается и может замедлиться, и расхождение двух одинаковых прогонов покажет величину этого эффекта.</p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop"><table>
+<thead><tr><th>Частота, доля предела</th><th>p50 TTFT относительно одиночного запроса</th><th>p99 TTFT относительно одиночного запроса</th></tr></thead>
+<tbody>
+<tr><th scope="row">25 %</th><td>в 1,1 раза больше</td><td>в 2,8 раза больше</td></tr>
+<tr><th scope="row">50 %</th><td>в 1,1 раза больше</td><td>в 4,1 раза больше</td></tr>
+<tr><th scope="row">75 %</th><td>в 1,6 раза больше</td><td>в 11,3 раза больше</td></tr>
+<tr><th scope="row">90 %</th><td>в 3,1 раза больше</td><td>в 22,0 раза больше</td></tr>
+<tr><th scope="row">110 %</th><td>в 149,5 раза больше</td><td>в 346,3 раза больше</td></tr>
+</tbody></table></div>
+
+<p>Таблица содержит предсказание модели из раздела 3.5 для 3 000 запросов на каждой частоте. В ней 16 мест в батче и другие длины запросов, поэтому с результатом опыта сравнивают характер роста, а сами отношения совпасть не обязаны. Последняя строка зависит от длины прогона. При частоте выше предела очередь растёт до конца испытания, и значения показывают только то, что сервер перегружен.</p>
+
+<p>Результат читают в три шага. Сначала проверяют, что клиент отправлял запросы вовремя и что два прогона на первой частоте близки. Затем находят частоту, при которой p99 TTFT начинает расти быстрее медианы. Если это происходит до 75 % предела, расчёт подтверждается. Если p99 остаётся низким до самого предела, модель не учитывает какое-то свойство сервера, и ею нельзя пользоваться для выбора частоты.</p>
+
+<h3 id="s-3-7"><span class="num">3.7</span>Протокол испытания и его инструменты</h3>
+
+<p>Результат испытания предсказывает поведение сервера, если условия совпадают с рабочими. Таблица перечисляет условия, которые чаще всего искажают результат.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Условие</th><th>Как его задать</th><th>Что произойдёт иначе</th></tr></thead>
+<tbody>
+<tr><th scope="row">Длины запросов и ответов</th><td>взять распределение из журналов, а тексты создать искусственно</td><td>prefill и decode получат нагрузку в другой пропорции</td></tr>
+<tr><th scope="row">Кэш префиксов</th><td>измерить отдельно уникальные запросы и запросы с общим началом</td><td>TTFT окажется занижен из-за повторов</td></tr>
+<tr><th scope="row">Клиент</th><td>запустить на отдельной машине и сверить моменты отправки с расписанием</td><td>в задержку войдёт очередь внутри клиента, или частота окажется ниже заданной</td></tr>
+<tr><th scope="row">Прогрев</th><td>отправить несколько запросов до начала измерения</td><td>в задержку первых запросов войдут компиляция и выделение памяти</td></tr>
+<tr><th scope="row">Длительность</th><td>измерять каждую частоту не меньше десяти минут</td><td>очередь не успеет сложиться, а p99 определят несколько запросов</td></tr>
+<tr><th scope="row">Повторы</th><td>провести три прогона с разными начальными значениями генератора</td><td>случайная разница прогонов будет принята за свойство сервера</td></tr>
+</tbody></table></div>
+
+<p>Длины берут из журналов, а тексты порождают искусственно, потому что разговоры пациентов содержат медицинские данные. Для линии Meridian мы предполагаем в среднем 1 200 токенов запроса и 40 токенов ответа. Модель тратит время на prefill, только если запроса нет в <a href="#ch-7" data-secref="7">кэше префиксов</a>. Набор random в vLLM создаёт тексты по начальному значению генератора, и второй прогон с тем же значением отправит те же запросы.<a class="src" data-source="vllm-bench-datasets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/benchmarks/datasets/datasets.py" target="_blank" rel="noreferrer">vLLM 0.36.0, datasets.py</a> Поэтому в каждом прогоне оно своё.</p>
+
+<p>Длительность в десять минут совпадает с требованием MLPerf, где каждый сценарий длится не менее <data data-kind="cited" data-ref="mlperf-inference-rules">600 секунд</data>.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> При <data data-kind="computed" data-ref="goodput">3 запросах/с</data> за это время набирается 1 800 наблюдений. На малой частоте прогон продлевают, потому что при числе запросов меньше <data data-kind="computed" data-ref="open_loop">368</data> двустороннего интервала для p99 с вероятностью 95 % не существует.</p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">load_test.sh</span></figcaption>
+<pre><code>#!/bin/sh
+# Линия Meridian: пять частот запросов, каждая измеряется трижды.
+# Запускается с отдельной машины, сервер и модель задаёт окружение.
+set -e
+: "${HOST:?}" "${MODEL:?}"
+OUT=results/$(date +%Y%m%d-%H%M)
+mkdir -p "$OUT"
+
+# --num-prompts   частота, умноженная на 600 секунд
+# --seed          в каждом прогоне своё, чтобы запросы не попали в кэш префиксов
+# --goodput       пределы одного запроса в миллисекундах
+# --num-warmups   прогревочные запросы, в результаты не входят
+for run in 1 2 3; do
+  for rate in 4 1 6 3 2; do
+    vllm bench serve \
+      --host "$HOST" \
+      --port 8000 \
+      --model "$MODEL" \
+      --dataset-name random \
+      --random-input-len 1200 \
+      --random-output-len 40 \
+      --random-range-ratio 0.3 \
+      --num-prompts $((rate * 600)) \
+      --request-rate "$rate" \
+      --burstiness 1.0 \
+      --seed $((run * 100 + rate)) \
+      --num-warmups 20 \
+      --percentile-metrics ttft,tpot,itl,e2el \
+      --metric-percentiles 50,95,99 \
+      --goodput ttft:200 tpot:20 \
+      --save-result \
+      --save-detailed \
+      --result-dir "$OUT" \
+      --result-filename "rate-$rate-run-$run.json"
+  done
+done</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="for rate in 4 1 6 3 2">строка 14</span><p>Частоты перемешаны, чтобы постепенное изменение сервера не совпало с ростом нагрузки.</p></div>
+    <div><span class="at" data-anchor="--random-range-ratio 0.3">строка 22</span><p>Длины запроса и ответа выбираются равномерно в пределах 30 % от среднего. Когда появятся журналы, набор random заменяют файлом с действительными длинами.</p></div>
+    <div><span class="at" data-anchor="--goodput ttft:200 tpot:20">строка 30</span><p>Инструмент сообщает число запросов в секунду, которые уложились в оба предела. Чтобы получить долю, его делят на число обслуженных запросов в секунду, а запросы с ошибкой причисляют к опоздавшим.</p></div>
+    <div><span class="at" data-anchor="--save-detailed">строка 32</span><p>В файл попадают задержки каждого запроса. По ним можно пересчитать показатели с другими пределами, не повторяя испытание.</p></div>
+  </div>
+</figure>
+
+<p>После прогона сначала смотрят на число ошибок и на достигнутую частоту. Если она заметно ниже заданной, сервер насыщен или клиент не успевал отправлять запросы. Инструмент vllm bench serve отсчитывает задержки от действительной отправки, поэтому опоздание клиента в них не видно. Инструмент guidellm дополнительно сообщает отставание отправки от расписания и задержку, отсчитанную от запланированного момента.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a> Мы проверяем вторым инструментом хотя бы одну частоту. Если после приведения к общим формулам результаты расходятся, ошибку ищут в условиях испытания.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Ограничивать число одновременных запросов параметром <code>--max-concurrency</code> и считать, что испытание осталось открытым. Запрос сверх ограничения ждёт внутри клиента, и это ожидание не входит в TTFT. Инструмент vllm bench serve выводит его отдельным показателем client_queue_time. Если показатель велик, пользователи ждали дольше, чем утверждает отчёт.</div>
+
+<p>Вместе с результатами сохраняют версию и параметры сервера, ревизию весов, модель ускорителя, команду клиента и начальные значения генератора. Процентили трёх прогонов приводят рядом, потому что среднее из процентилей не является процентилем общей выборки. После запуска линии те же пределы переходят в мониторинг, который описан в <a href="#s-14-3" data-secref="14.3">разделе 14.3</a>.</p>
+
+<h3 id="s-3-8" data-level="3"><span class="num">3.8</span>Вглубь: сколько запросов нужно для устойчивого p99</h3>
+
+<h4 data-level="3">Доверительный интервал для процентиля</h4>
+<p data-level="3">Значение p99 определяют несколько самых медленных запросов. В выборке из 1 000 наблюдений p99 равен 990-му наблюдению по возрастанию, и только десять наблюдений больше него. Если повторить испытание, этот десяток окажется другим, и p99 изменится.</p>
+<p data-level="3">Границы ошибки находят без предположений о форме распределения. Число наблюдений, которые меньше истинного p99, подчиняется биномиальному распределению с вероятностью 0,99. Отсюда следуют номера двух наблюдений, между которыми истинное значение лежит с вероятностью не менее 95 %. Их вычисляет функция ranks в листинге open_loop.py. Двусторонний интервал существует, начиная с <data data-kind="computed" data-ref="open_loop">368</data> запросов. Ту же границу указывает документация guidellm.<a class="src" data-source="guidellm-metrics" href="https://github.com/vllm-project/guidellm/blob/v0.9.0/docs/en/guides/metrics.md" target="_blank" rel="noreferrer">GuideLLM 0.9.0, Metrics</a></p>
+
+<div class="tw" data-kind="computed" data-ref="open_loop" data-level="3"><table>
+<thead><tr><th>Число запросов</th><th>Номера наблюдений</th><th>p99 TTFT</th><th>Интервал</th></tr></thead>
+<tbody>
+<tr><th scope="row">400</th><td>392 и 400</td><td>188 мс</td><td>от 157 до 204 мс</td></tr>
+<tr><th scope="row">1 000</th><td>983 и 997</td><td>160 мс</td><td>от 153 до 196 мс</td></tr>
+<tr><th scope="row">3 000</th><td>2 959 и 2 981</td><td>180 мс</td><td>от 166 до 192 мс</td></tr>
+<tr><th scope="row">10 000</th><td>9 880 и 9 920</td><td>166 мс</td><td>от 161 до 178 мс</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Интервал сужается медленно. При 400 запросах он включает предел <data data-kind="computed" data-ref="goodput">200 мс</data>, и по такому испытанию нельзя решить, соблюдается ли он. При 1 000 запросов верхняя граница лишь немного ниже предела.</p>
+
+<h4 data-level="3">Зависимость соседних запросов</h4>
+<p data-level="3">Биномиальный расчёт предполагает, что наблюдения независимы. В очереди это неверно, потому что один всплеск задерживает сразу несколько соседних запросов. Мы повторили модельное испытание из 1 000 запросов сто раз и сравнили интервалы со значением p99 на длинной выборке из 30 000 запросов. При <data data-kind="computed" data-ref="open_loop">4 запросах/с</data> интервал накрыл его в 76 случаях из 100, а при <data data-kind="computed" data-ref="open_loop">10 запросах/с</data> только в 29. Чем ближе сервер к насыщению, тем меньше независимых сведений содержит то же число запросов.</p>
+<p data-level="3">Разброс между прогонами при этом велик. При <data data-kind="computed" data-ref="open_loop">10 запросах/с</data> p99 в отдельных испытаниях менялся от <data data-kind="computed" data-ref="open_loop">347 мс</data> до <data data-kind="computed" data-ref="open_loop">1 193 мс</data>. Поэтому устойчивость p99 проверяют повторными прогонами с разными расписаниями. Если значения прогонов расходятся сильнее, чем допускает решение, каждый прогон удлиняют.</p>
+
+<h4 data-level="3">Погрешность доли</h4>
+<p data-level="3">Для целевого уровня удобнее оценивать долю запросов в пределах, а не сам процентиль. Чтобы знать долю около 99 % с погрешностью 0,5 процентного пункта и вероятностью 95 %, нужно <data data-kind="computed" data-ref="open_loop">1 521</data> независимое наблюдение. Десять минут при <data data-kind="computed" data-ref="goodput">3 запросах/с</data> дают 1 800. Правила MLPerf исходят из погрешности 0,05 пункта и вероятности 99 %, что требует <data data-kind="cited" data-ref="mlperf-inference-rules">262 742</data> запросов.<a class="src" data-source="mlperf-inference-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">MLPerf Inference Rules</a> Наша функция for_margin даёт то же число. Десятикратное уменьшение погрешности увеличивает выборку в сто раз, а остальное увеличение вызвано более высокой вероятностью.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>В отчёте guidellm TPOT равен <data data-kind="computed" data-ref="goodput">24,5 мс</data>, а в отчёте vLLM для того же сервера <data data-kind="computed" data-ref="goodput">20 мс</data>. Обязательно ли одно из измерений ошибочно?</summary>
+<div class="ans"><p>Нет. Инструмент guidellm делит на число токенов всё время от отправки запроса и включает в него TTFT, а vLLM исключает первый токен. При ответе из 40 токенов и TTFT <data data-kind="computed" data-ref="goodput">200 мс</data> такая разница возникает из-за одних формул. Сравнивать нужно TPOT из отчёта vLLM и ITL из отчёта guidellm, потому что они вычисляются по одной формуле.</p></div>
+</details>
+<details>
+<summary>Испытание с 16 одновременными запросами показало p99 TTFT ниже предела. Можно ли обещать такой же результат пользователям?</summary>
+<div class="ans"><p>Нет, если пользователи независимы. При постоянном числе одновременных запросов клиент замедляется вместе с сервером, и очередь не растёт. Нужно испытание открытым циклом с ожидаемой частотой и неравномерностью.</p></div>
+</details>
+<details>
+<summary>Почему допустимую частоту нельзя выбирать по максимуму goodput?</summary>
+<div class="ans"><p>Максимум показывает наибольшее число своевременных ответов в секунду и не ограничивает число опоздавших. В нашем расчёте при максимальном goodput опаздывает примерно каждый шестой запрос. Допустимой считается наибольшая частота, при которой соблюдается заданная доля.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>TTFT включает очередь и prefill, ITL описывает отдельные паузы, TPOT усредняет их внутри ответа. Одноимённые показатели разных инструментов сравнивают только после сверки формул.</li>
+<li>Закрытый цикл скрывает очередь. Для независимых пользователей запросы отправляют по расписанию, а задержку отсчитывают от запланированного момента.</li>
+<li>Поток описывают средней частотой и неравномерностью. При одинаковой средней частоте всплески резко снижают долю своевременных ответов.</li>
+<li>Допустимой считается наибольшая частота, при которой целевая доля запросов соблюдает все пределы. В расчёте для Meridian она более чем вчетверо ниже предела пропускной способности.</li>
+<li>Для двустороннего интервала p99 с вероятностью 95 % нужно не менее 368 запросов, а прогоны повторяют с разными расписаниями.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-1-3" data-secref="1.3">Раздел 1.3: шкала времени одного запроса</a>
+<a href="#ch-6" data-secref="6">Глава 6: как планировщик распределяет шаги между запросами</a>
+<a href="#s-13-3" data-secref="13.3">Раздел 13.3: сигналы очереди и кэша для масштабирования</a>
+<a href="#s-14-2" data-secref="14.2">Раздел 14.2: карта метрик работающего сервера</a>
+</p>
+</div>
+</section>

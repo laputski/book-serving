@@ -1,0 +1,952 @@
+<!-- ────────────────────────── CHAPTER 14 ────────────────────────── -->
+<section class="chapter" id="ch-14">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter fourteen</p>
+    <span class="strata" role="img" aria-label="Layers A and F: load and service levels, platform and operations">
+      <i data-s="A"></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-14"><span class="num">14</span>Observability, rollouts and hardware failures</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>trace a delay from what the caller notices to the metrics of the server, the card and the node;</li>
+<li>set up alerts on the burn rate of the error budget and check them by calculation;</li>
+<li>release a new version to part of the calls and return to the old one if the figures get worse;</li>
+<li>choose what to do with a card from the driver's error code and the card's metrics;</li>
+<li>take a node out of service without cutting answers short.</li>
+</ul>
+</div>
+
+<h3 id="s-14-1"><span class="num">14.1</span>The task: on call at Meridian</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Case CF2 · Meridian Health Network</a></span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 ms</data> to the first sound</span>
+  <span class="tag">three L40S cards</span>
+  <span class="tag">an engineer on call</span>
+  <span>a network of clinics</span>
+</div>
+
+<p>Meridian's voice assistant is in service, and an engineer on call now answers for it. The meridian-voice model runs in vLLM 0.36.0 on NVIDIA L40S cards with a limit of 16 sequences, as set up in <a href="#ch-5" data-secref="5">Chapter 5</a>. The service level objective (SLO) comes from <a href="#s-3-1" data-secref="3.1">Section 3.1</a>. At least 99% of requests must receive the first token within <data data-kind="computed" data-ref="ch-3/goodput">200 ms</data> (TTFT, time to first token) and the remaining tokens every <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data> on average (TPOT, time per output token).</p>
+
+<p>The number of servers is our assumption. Meridian has three replicas, each on one card in a node of its own. In the calculation of <a href="#ch-3" data-secref="3">Chapter 3</a> a single server at <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data> keeps both limits for 99.6% of requests, and at <data data-kind="computed" data-ref="ch-3/goodput">4 requests/s</data> it already misses the objective. One card therefore carries the busy hours with nothing to spare. The second covers a failure. The third lets the team update one node and still survive the failure of another. With all three running, each receives about <data data-kind="computed" data-ref="ch-3/goodput">1 request/s</data>.</p>
+
+<p>Three kinds of event await the engineer. Answers begin to arrive late, and the team has to know before patients complain. A new version of the server or the weights comes out every two weeks and cannot be given to all callers at once. Sooner or later a card fails and has to be replaced while the line keeps working. We also assume that the line is open round the clock and that few people call at night.</p>
+
+<h3 id="s-14-2"><span class="num">14.2</span>The map of metrics</h3>
+
+<dl class="def">
+<dt>Counter</dt>
+<dd>A metric that only grows, such as the number of finished requests. Its rate of growth over a chosen window is what we use.</dd>
+<dt>Histogram</dt>
+<dd>A set of counters with bounds. Each one holds the number of observations no greater than its bound. A histogram gives the share of requests within a limit and approximate percentiles.</dd>
+<dt>Xid</dt>
+<dd>The number of an error that the NVIDIA driver writes to the kernel log together with the address of the card.</dd>
+<dt>DCGM <span class="en">(Data Center GPU Manager)</span></dt>
+<dd>NVIDIA's service for monitoring and testing cards. Its exporter passes the readings of the cards to Prometheus.</dd>
+</dl>
+
+<p>Diagnosis starts from what the caller notices and works down to the hardware. The top level decides whether the objective is being missed. Metrics of the server, the card and the node explain the cause, and on their own they give no reason to wake anybody. A queue of five requests is harmless as long as the first token arrives in time.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 400" role="img" aria-label="A map of metrics on four levels: the caller, the model server, the card and the node; diagnosis goes from the top down" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Caller</text>
+  <text x="20" y="63" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">what the patient hears</text>
+  <rect x="180" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="259.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">First token</text>
+  <text x="259.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">TTFT</text>
+  <rect x="351" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="430.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Pace of the answer</text>
+  <text x="430.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">TPOT</text>
+  <rect x="522" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="601.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Errors</text>
+  <text x="601.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">server and gateway</text>
+  <rect x="693" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="772.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Aborts</text>
+  <text x="772.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the client gave up</text>
+  <line x1="70" y1="86" x2="70" y2="112" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="103" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">answers are late</text>
+  <text x="20" y="144" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Model server</text>
+  <text x="20" y="163" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">where a request waits</text>
+  <rect x="180" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="259.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Queue</text>
+  <text x="259.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">waiting for a place</text>
+  <rect x="351" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="430.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Batch</text>
+  <text x="430.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">requests in progress</text>
+  <rect x="522" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="601.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">KV cache</text>
+  <text x="601.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">usage, preemptions</text>
+  <rect x="693" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="772.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Prefix cache</text>
+  <text x="772.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">hit rate</text>
+  <line x1="70" y1="186" x2="70" y2="212" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="203" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the queue grows at the same load</text>
+  <text x="20" y="244" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Card</text>
+  <text x="20" y="263" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">is it healthy</text>
+  <rect x="180" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="259.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Clocks</text>
+  <text x="259.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">lowered by protection</text>
+  <rect x="351" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="430.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Heat</text>
+  <text x="430.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">temperature, power</text>
+  <rect x="522" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="601.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Card memory</text>
+  <text x="601.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">row remapping</text>
+  <rect x="693" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="772.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid codes</text>
+  <text x="772.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">driver errors</text>
+  <line x1="70" y1="286" x2="70" y2="312" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="303" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the card is slow or gone</text>
+  <text x="20" y="344" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Node</text>
+  <text x="20" y="363" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">are cards available</text>
+  <rect x="180" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="259.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Readiness</text>
+  <text x="259.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">check of the server</text>
+  <rect x="351" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="430.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Card count</text>
+  <text x="430.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">offered to the cluster</text>
+  <rect x="522" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="601.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Cooling</text>
+  <text x="601.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">fans, air</text>
+  <rect x="693" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="772.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Kernel log</text>
+  <text x="772.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">root cause</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> A breach shows at the top level and its cause is found below. The labels between the levels name the sign that sends the engineer one level down.</figcaption>
+</figure>
+
+<p>The table gives one main metric for each question. Metrics whose names begin with <code>vllm:</code> come from the server at <code>/metrics</code>.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a> Metrics whose names begin with <code>DCGM</code> come from an exporter that the NVIDIA GPU Operator v26.7.3 installs on every node with cards.<a class="src" data-source="gpu-operator-values" href="https://github.com/NVIDIA/gpu-operator/blob/v26.7.3/deployments/gpu-operator/values.yaml" target="_blank" rel="noreferrer">GPU Operator v26.7.3, values.yaml</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Question</th><th>Metric</th></tr></thead>
+<tbody>
+<tr><th scope="row">First token</th><td><code>vllm:time_to_first_token_seconds</code></td></tr>
+<tr><th scope="row">Pace of the answer</th><td><code>vllm:request_time_per_output_token_seconds</code></td></tr>
+<tr><th scope="row">Outcome</th><td><code>vllm:request_success_total</code></td></tr>
+<tr><th scope="row">Queue</th><td><code>vllm:num_requests_waiting</code></td></tr>
+<tr><th scope="row">Batch</th><td><code>vllm:num_requests_running</code></td></tr>
+<tr><th scope="row">KV cache</th><td><code>vllm:kv_cache_usage_perc</code></td></tr>
+<tr><th scope="row">Preemptions</th><td><code>vllm:num_preemptions_total</code></td></tr>
+<tr><th scope="row">Card clock</th><td><code>DCGM_FI_DEV_SM_CLOCK_HERTZ</code></td></tr>
+<tr><th scope="row">Overheating</th><td><code>DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL</code></td></tr>
+<tr><th scope="row">Card memory</th><td><code>DCGM_FI_DEV_ROW_REMAP_FAILED</code></td></tr>
+<tr><th scope="row">Xid code</th><td><code>DCGM_FI_DEV_XID_ERROR</code></td></tr>
+</tbody></table></div>
+
+<p>The DCGM names are those of exporter 4.9.0. Earlier versions used other names for some of them, and rules written with the old names fall silent after the update (<a href="#s-13-2" data-secref="13.2">Section 13.2</a>). The counter of time lost to heat is commented out in the default list and has to be enabled in a custom one.<a class="src" data-source="dcgm-counters" href="https://github.com/NVIDIA/dcgm-exporter/blob/4.9.0/etc/default-counters.csv" target="_blank" rel="noreferrer">dcgm-exporter 4.9.0, default-counters.csv</a></p>
+
+<h4>Outcomes, and what the server cannot see</h4>
+<p>The label <code>finished_reason</code> divides finished requests by cause. The values <code>stop</code> and <code>length</code> mean a normal end and a reached length limit, <code>error</code> an internal error of the server, and <code>abort</code> a client that disconnected. The value <code>repetition</code> means that the server stopped an answer that had begun to repeat itself.<a class="src" data-source="vllm-finish-reason" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/__init__.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/__init__.py</a> On a voice line a growing <code>abort</code> count means that patients interrupt the assistant or hang up. That is a reason to look at latency, although the server is not at fault in the strict sense.</p>
+<p>The server counts only the requests that reached it. If the number of requests has a limit, refused requests appear in <code>vllm:admission_rejections_total</code>, and by default the queue is unlimited.<a class="src" data-source="vllm-admission" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a><a class="src" data-source="vllm-loggers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> Requests that the gateway turned away or that never got a connection are absent from the metrics of vLLM. We therefore take the error rate from the counters of the gateway and use the server's metrics to explain it.</p>
+
+<h4>Why percentiles must not be averaged</h4>
+<p>The percentile of one replica says nothing about how many requests it served or how they were spread. In the calculation of the <a href="#s-14-3" data-secref="14.3">next section</a> one of three cards overheats, and the p99 TTFT of the cards is <data data-kind="computed" data-ref="naive_alerts">394 ms</data>, <data data-kind="computed" data-ref="naive_alerts">177 ms</data> and <data data-kind="computed" data-ref="naive_alerts">176 ms</data>. The mean of these numbers is <data data-kind="computed" data-ref="naive_alerts">249 ms</data>, while the p99 of all requests together is <data data-kind="computed" data-ref="naive_alerts">333 ms</data>. The Prometheus documentation marks such averaging as wrong. Its advice is to add up the histogram counters of all replicas first and to calculate the percentile afterwards.<a class="src" data-source="prometheus-histograms" href="https://prometheus.io/docs/practices/histograms/" target="_blank" rel="noreferrer">Prometheus, Histograms and summaries</a></p>
+
+<h4>Histogram bounds and the objective</h4>
+<p>A histogram gives the exact share of requests within a limit only if one of its bounds equals that limit.<a class="src" data-source="prometheus-histograms" href="https://prometheus.io/docs/practices/histograms/" target="_blank" rel="noreferrer">Prometheus, Histograms and summaries</a> vLLM has no such bound for us. Around our limits its default bounds are <data data-kind="cited" data-ref="vllm-buckets">100 ms</data> and <data data-kind="cited" data-ref="vllm-buckets">250 ms</data> for TTFT, and <data data-kind="cited" data-ref="vllm-buckets">10 ms</data> and <data data-kind="cited" data-ref="vllm-buckets">25 ms</data> for TPOT.<a class="src" data-source="vllm-buckets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/buckets.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/buckets.py</a> On the healthy cards of our calculation 78.1% of requests finish within <data data-kind="computed" data-ref="naive_alerts">100 ms</data> and 99.96% within <data data-kind="computed" data-ref="naive_alerts">250 ms</data>. Those two numbers cannot tell us whether 99% stay within <data data-kind="computed" data-ref="naive_alerts">200 ms</data>.</p>
+<p>The bounds are set at start-up with <code>--custom-histogram-buckets</code>. The option takes JSON with the keys <code>time_to_first_token</code> and <code>inter_token_latency</code> and replaces the whole list, so the list must contain the old values as well as the new 0.2 and 0.02.<a class="src" data-source="vllm-custom-buckets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Custom Histogram Buckets</a> The second key also covers TPOT. Every bound adds a time series on every replica, so bounds that nobody needs are removed.</p>
+
+<h4>Tracing without medical data</h4>
+<p>Tracing to the OpenTelemetry standard shows the path of a single request. The option <code>--otlp-traces-endpoint</code> turns it on. The record of a request holds its time in the queue, the time of prefill and decode, TTFT, token counts and generation parameters, and it does not hold the text of the prompt.<a class="src" data-source="vllm-tracing" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/output_processor.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/output_processor.py</a> Conversations at Meridian contain medical details, so they must stay out of the logs too. By default vLLM does not log requests. The option <code>--enable-log-requests</code> adds their identifiers and parameters to the log, and at level <code>DEBUG</code> their text as well.<a class="src" data-source="vllm-request-logger" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/serve/utils/request_logger.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_logger.py</a> The option <code>--enable-log-outputs</code> writes the text of the answers already at level <code>INFO</code>. Both this option and level <code>DEBUG</code> stay off on the live line. The client's part of a trace is checked separately, because the application chooses what to put in it.</p>
+
+<h3 id="s-14-3"><span class="num">14.3</span>Alerts on the error budget</h3>
+
+<dl class="def">
+<dt>Error budget</dt>
+<dd>The share of requests that the objective allows to miss the limits. With a target of 99% it is one request in a hundred over a period, usually 30 days.</dd>
+<dt>Burn rate</dt>
+<dd>The current share of bad requests divided by the allowed share. At a burn rate of 1 the budget runs out exactly at the end of the period, at 10 it runs out ten times sooner.</dd>
+</dl>
+
+<p>The engineer should be woken when the budget is being spent too fast. A threshold on a mean or on card utilisation has no connection with that condition. To show the difference we calculated one day of the Meridian line. By day <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data> arrive, at night about one request every hundred seconds, and one night request in fifty is slow. From ten in the morning to ten in the evening one card overheats and works 2.2 times slower. All of these values are assumed for the calculation.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to raise an alert">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+  <div role="tabpanel" data-title="Naive" data-level="2">
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">naive_alerts.py</span></figcaption>
+  <pre><code>"""Threshold alerts over one day at Meridian: the mean TTFT and card utilisation."""
+from math import exp
+from random import Random
+from statistics import fmean, quantiles
+
+CARDS, LIMIT_MS, BUDGET = 3, 200.0, 0.01
+WINDOW_S = 300                        # both rules look at five minutes
+DAY_RATE, NIGHT_RATE = 3.0, 0.01      # requests/s by day and from 22:00 to 06:00
+MEDIAN_MS, SPREAD = 75.0, 0.37        # TTFT of a healthy card, log-normal
+SLOWDOWN, FAULT = 2.2, range(10, 22)  # one card overheats from 10:00 to 22:00
+SLOW_SHARE, SLOW_MS = 0.02, 1500.0    # rare slow requests at night
+SERVICE_S = 0.38                      # time of one request on a card
+CHECK_HOURS = (3,)                    # quality check on an idle card
+
+
+def night(hour: float) -&gt; bool:
+    return hour &gt;= 22 or hour &lt; 6
+
+
+def requests(hour: float, rng: Random) -&gt; list[tuple[int, float]]:
+    """Requests of one window: the card and the TTFT in milliseconds."""
+    result = []
+    for _ in range(round(WINDOW_S * (NIGHT_RATE if night(hour) else DAY_RATE))):
+        card = rng.randrange(CARDS)
+        ttft = MEDIAN_MS * exp(rng.gauss(0, SPREAD))
+        if card == 0 and int(hour) in FAULT:
+            ttft *= SLOWDOWN
+        if night(hour) and rng.random() &lt; SLOW_SHARE:
+            ttft = SLOW_MS
+        result.append((card, ttft))
+    return result
+
+
+def utilisation(hour: float) -&gt; float:
+    """Share of time in which the busiest card is occupied."""
+    if int(hour) in CHECK_HOURS:
+        return 1.0
+    rate = (NIGHT_RATE if night(hour) else DAY_RATE) / CARDS
+    return 1 - exp(-rate * SERVICE_S * (SLOWDOWN if int(hour) in FAULT else 1.0))
+
+
+def pages(states: list[bool]) -&gt; int:
+    """How many times a rule started to fire."""
+    return sum(now and not before for before, now in zip([False, *states], states, strict=False))
+
+
+def p99(values: list[float]) -&gt; float:
+    return quantiles(values, n=100)[98]
+
+
+if __name__ == "__main__":
+    rng = Random(14)
+    hours = [w * WINDOW_S / 3600 for w in range(86_400 // WINDOW_S)]
+    day = [requests(h, rng) for h in hours]
+    mean_rule = [bool(w) and fmean(t for _, t in w) &gt; LIMIT_MS for w in day]
+    busy_rule = [utilisation(h) &gt; 0.9 for h in hours]
+    at_night = [night(h) for h in hours]
+    everything = [t for w in day for _, t in w]
+    allowed = BUDGET * len(everything)
+    night_late = sum(t &gt; LIMIT_MS for w, n in zip(day, at_night, strict=True) if n for _, t in w)
+    night_pages = pages([r and n for r, n in zip(mean_rule, at_night, strict=True)])
+    busy_pages = pages(busy_rule)
+    print(f"requests a day {len(everything)}, budget {allowed:.0f}")
+    print(f"night: pages from the mean {night_pages}, "
+          f"from utilisation {busy_pages}")
+    print(f"night: late requests {night_late}, "
+          f"that is {100 * night_late / allowed:.1f} % of the budget")
+
+    fault = [(c, t) for w, h in zip(day, hours, strict=True) if int(h) in FAULT for c, t in w]
+    times = [t for _, t in fault]
+    late = sum(t &gt; LIMIT_MS for t in times)
+    day_pages = pages([r and int(h) in FAULT for r, h in zip(mean_rule, hours, strict=True)])
+    healthy = [t for w, h in zip(day, hours, strict=True) if 6 &lt;= h &lt; 10 for _, t in w]
+    print(f"mean TTFT: healthy cards {fmean(healthy):.0f} ms, "
+          f"with one overheated {fmean(times):.0f} ms")
+    print(f"utilisation of the overheated card {100 * utilisation(12):.0f} %")
+    print(f"overheating: late {late}, share {100 * late / len(times):.1f} %, "
+          f"daily budgets spent {late / allowed:.1f}, pages {day_pages}")
+    by_card = [p99([t for c, t in fault if c == card]) for card in range(CARDS)]
+    print("p99 by card:", ", ".join(f"{v:.0f}" for v in by_card), "ms")
+    print(f"mean of the three p99: {fmean(by_card):.0f} ms, "
+          f"p99 of all requests: {p99(times):.0f} ms")
+    shares = [100 * sum(t &lt;= bound for t in healthy) / len(healthy) for bound in (100, 200, 250)]
+    print(f"healthy cards: within 100, 200, 250 ms: "
+          f"{shares[0]:.1f} %, {shares[1]:.1f} %, {shares[2]:.2f} %")
+    assert night_pages &gt;= 3 and busy_pages == 1 and day_pages == 0
+    assert night_late &lt; 0.02 * allowed &lt; late
+    assert fmean(times) &lt; LIMIT_MS and utilisation(12) &lt; 0.9
+    assert fmean(by_card) &lt; 0.9 * p99(times)</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="CHECK_HOURS = (3,)">line 13</span><p>At night a quality check runs on a card that takes no calls. The card is fully busy and no patient is affected.</p></div>
+    <div><span class="at" data-anchor="def utilisation">line 34</span><p>Utilisation here is the share of time in which the card has at least one request. It does not show whether the card is on time.</p></div>
+    <div><span class="at" data-anchor="mean_rule = ">line 55</span><p>The first rule compares the mean TTFT over five minutes with the limit, the second waits for utilisation above 90%.</p></div>
+  </div>
+</figure>
+    <p>The rules woke the engineer five times in one night and stayed silent through twelve hours of overheating. A night window holds three requests, and a single slow one lifts the mean above the limit. By day the mean rose only from <data data-kind="computed" data-ref="naive_alerts">81 ms</data> to <data data-kind="computed" data-ref="naive_alerts">113 ms</data>, because two cards out of three work normally.</p>
+  </div>
+  <div role="tabpanel" data-title="Considered">
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">burn_rate.py</span></figcaption>
+  <pre><code>"""Alerts on the burn rate of the error budget: two windows, several thresholds."""
+from math import comb, floor
+from random import Random
+
+BUDGET = 0.01                       # 99% of requests meet both limits
+PERIOD_H = 30 * 24                  # period of the objective, hours
+# long and short window in hours, share of the budget spent by the alert
+RULES = ((1, 1 / 12, 0.02), (6, 0.5, 0.05), (72, 6, 0.10))
+
+
+def factor(long_h: float, spent: float, period_h: float = PERIOD_H) -&gt; float:
+    """The burn rate that spends this share of the budget in one window."""
+    return spent * period_h / long_h
+
+
+def detection(bad: float) -&gt; tuple[float, float] | None:
+    """Hours to the first alert and the share of the budget spent."""
+    times = [long_h * factor(long_h, spent) * BUDGET / bad
+             for long_h, _, spent in RULES if bad &gt; factor(long_h, spent) * BUDGET]
+    return (min(times), bad * min(times) / (BUDGET * PERIOD_H)) if times else None
+
+
+def tail(n: int, p: float, k: int) -&gt; float:
+    """Probability of at least k bad requests out of n."""
+    return max(0.0, 1 - sum(comb(n, i) * p**i * (1 - p) ** (n - i) for i in range(k)))
+
+
+def to_page(per_hour: int) -&gt; int:
+    """Bad requests in an hour that exceed the first factor."""
+    return floor(factor(1, 0.02) * BUDGET * per_hour) + 1
+
+
+def simulate(rng: Random) -&gt; tuple[int, int]:
+    """False pages in 30 healthy days: a 1% threshold and the two-window rule."""
+    total, bad = [0], [0]           # running sums over five-minute steps
+    naive = pages = 0
+    was_naive = was_page = False
+    for step in range(PERIOD_H * 12):
+        dark = not 6 &lt;= step / 12 % 24 &lt; 22
+        n, p = (3, 0.02) if dark else (900, 0.004)
+        total.append(total[-1] + n)
+        bad.append(bad[-1] + rng.binomialvariate(n, p))
+
+        def burn(hours: float) -&gt; float:
+            back = max(0, len(total) - 1 - round(hours * 12))
+            return (bad[-1] - bad[back]) / (total[-1] - total[back]) / BUDGET
+
+        now_naive = burn(1 / 12) &gt; 1
+        now_page = any(min(burn(long_h), burn(short_h)) &gt; factor(long_h, spent)
+                       for long_h, short_h, spent in RULES[:2])
+        naive += now_naive and not was_naive
+        pages += now_page and not was_page
+        was_naive, was_page = now_naive, now_page
+    return naive, pages
+
+
+if __name__ == "__main__":
+    for period_h in (PERIOD_H, 7 * 24):
+        print(f"period {period_h // 24} days, factors:",
+              ", ".join(f"{factor(w, s, period_h):.2f}" for w, _, s in RULES))
+    print(f"period 7 days, factor 14.4: in an hour "
+          f"{100 * 14.4 / (7 * 24):.1f} % of the budget")
+    print("bad, %  to alert, min  to alert, h  budget, %")
+    for share in (1.0, 1 / 3, 0.10, 0.02):
+        found = detection(share)
+        assert found is not None
+        print(f"{100 * share:8.0f} {60 * found[0]:14.1f} {found[0]:13.1f} {100 * found[1]:10.0f}")
+    assert detection(0.009) is None
+
+    naive_pages, burn_pages = simulate(Random(14))
+    print(f"30 healthy days: 1% threshold {naive_pages}, "
+          f"two windows {burn_pages}")
+    print(f"by day a page needs in an hour, bad: {to_page(10_800)}")
+    print("night: requests an hour, bad to page, false in 30 nights")
+    for per_hour in (10, 36, 360):
+        false = 30 * 8 * tail(per_hour, 0.02, to_page(per_hour))
+        print(f"{per_hour:6d} {to_page(per_hour):5d} {false:6.1f}")
+    print(f"one synthetic request every 10 s: {3600 // 10} an hour")
+    assert round(10 * factor(1, 0.02)) == 144 and round(factor(6, 0.05)) == 6
+    assert naive_pages &gt; 100 and burn_pages == 0</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="RULES = (">line 8</span><p>Each rule is given by two windows and the share of the budget that may be spent before the alert. The threshold follows from them.</p></div>
+    <div><span class="at" data-anchor="def factor">line 11</span><p>The threshold is proportional to the length of the period. For 30 days the results are 14.4, 6 and 1.</p></div>
+    <div><span class="at" data-anchor="def detection">line 16</span><p>The detection time assumes an even stream of bad requests and a clean history, with no errors before the fault.</p></div>
+    <div><span class="at" data-anchor="now_page = any(">line 49</span><p>Both windows must exceed the threshold. The long one filters out chance bursts, the short one clears the alert soon after the fault ends.</p></div>
+  </div>
+</figure>
+  </div>
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>A threshold rule watches a quantity that is convenient to plot. A budget rule watches the share of patients who were answered late and compares it with the promise. The four night pages from the mean concerned six requests, or 0.3% of the daily budget. The overheating by day delayed 13,494 requests, 10.4% of the traffic in those hours, and spent 7.8 daily budgets.</p>
+    <p>The burn rate during the overheating is 10.4. The rule with a threshold of 6 finds such a loss within a few hours. The threshold of 14.4 is too high for it and is meant for heavier faults.</p>
+  </div>
+</div>
+
+<h4>Why the thresholds are 14.4 and 6</h4>
+<p>The scheme with several windows comes from Google's workbook on site reliability engineering (SRE).<a class="src" data-source="sre-workbook-alerting" href="https://sre.google/workbook/alerting-on-slos/" target="_blank" rel="noreferrer">Google SRE Workbook, Alerting on SLOs</a> Its recommendations start from a share of the budget. The engineer is paged if 2% of a 30-day budget is spent within an hour, or 5% within six hours. A ticket for working hours is opened if 10% is spent within three days. Thirty days have 720 hours, so spending 2% of the budget in one hour means a burn rate of 0.02 × 720 = 14.4. For six hours the result is 0.05 × 720 / 6 = 6. The short window is one twelfth of the long one.</p>
+<p>With another period the same shares give other thresholds. For seven days they are 3.36 and 1.40. If the 14.4 is copied to a weekly period unchanged, 8.6% of the budget is spent in an hour before the first page.</p>
+
+<p>The table shows when the three rules notice faults of different weight. The first column describes the fault, the second gives the share of bad requests, the third the time to the first alert, and the fourth the part of the monthly budget spent by then.</p>
+
+<div class="tw" data-kind="computed" data-ref="burn_rate"><table>
+<thead><tr><th>Fault</th><th>Bad</th><th>To alert</th><th>Budget</th></tr></thead>
+<tbody>
+<tr><th scope="row">The line is down</th><td>100%</td><td>8.6 min</td><td>2%</td></tr>
+<tr><th scope="row">One replica of three</th><td>33%</td><td>25.9 min</td><td>2%</td></tr>
+<tr><th scope="row">One card overheats</th><td>10%</td><td>3.6 h</td><td>5%</td></tr>
+<tr><th scope="row">A slight loss</th><td>2%</td><td>36.0 h</td><td>10%</td></tr>
+</tbody></table></div>
+
+<p>A weaker fault takes longer to find, yet no more than 10% of the budget is spent by then. In 30 healthy days the two paging rules did not fire once. A plain threshold of more than 1% bad requests in five minutes produced 178 false pages in the same calculation.</p>
+
+<h4>Nights and low traffic</h4>
+<p>By day 10,800 requests arrive in an hour, and the first rule needs at least 1,556 bad ones. At night the denominator is small. At ten requests an hour two bad ones exceed the threshold, and if one request in fifty is slow, that makes about four false pages in 30 nights. At 36 requests an hour six bad ones are needed, and false pages practically disappear.</p>
+<p>Two remedies suit low traffic. A rule can demand at least ten bad requests in the window. Isolated cases are then ignored, but a complete outage at night is found late. The other remedy is to send a synthetic request every <data data-kind="computed" data-ref="burn_rate">10 s</data>, which gives 360 observations an hour. The Google workbook lists artificial traffic among its solutions.<a class="src" data-source="sre-workbook-alerting" href="https://sre.google/workbook/alerting-on-slos/" target="_blank" rel="noreferrer">Google SRE Workbook, Alerting on SLOs</a> We use both. The synthetic request carries no patient data and passes through the gateway, so it tests the whole path as well.</p>
+
+<h4>The late share in the metrics of vLLM</h4>
+<p>vLLM does not report the share of requests that missed at least one limit, because TTFT and TPOT are kept in separate histograms.<a class="src" data-source="vllm-metrics-meaning" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/design/metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics design</a> We add the late shares of the two limits. The sum is never below the true share and at most twice as large, so the rule may fire early but never late. The finished file, together with the rules for the cards, is in <a href="#s-14-5" data-secref="14.5">Section 14.5</a>.</p>
+
+<div class="warn"><b>Common mistake</b>A rule is written for the bound 0.2, and the server runs with the default bounds. No series has that label, the expression returns nothing, and the alert stays silent at any latency. After every update, check on the running server that every series named in the rules exists.</div>
+
+<h3 id="s-14-4"><span class="num">14.4</span>Canary rollout and rollback</h3>
+
+<dl class="def">
+<dt>Canary rollout</dt>
+<dd>An update in which the new version first receives a small part of the requests while its figures are compared with those of the old one.</dd>
+<dt>Rollback</dt>
+<dd>The return of all requests to the old version.</dd>
+</dl>
+
+<p>Any change that can affect an answer or its latency counts as a new version. That covers the server image, the driver, the weights, the quantisation format, the chat template and the start-up options. Two changes are never released together, because a loss could not be traced to either of them.</p>
+
+<p>Before its first call the new version passes the smoke test of <a href="#s-5-7" data-secref="5.7">Section 5.7</a> and the quality gate of <a href="#s-9-5" data-secref="9.5">Section 9.5</a>. Quality is checked in advance, since the metrics of the server say nothing about it. A model with a broken chat template answers quickly and without errors. On live calls the content of the answers can be judged only indirectly, for example by the share of conversations handed over to a nurse.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="canary_compare">
+<svg viewBox="0 0 880 340" role="img" aria-label="A canary rollout in four steps: a check without calls, a tenth, a third and all traffic; a rollback to the old version is possible from every step" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="24" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the share of calls on the new version is filled</text>
+  <rect x="20" y="286" width="841" height="40" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="440.5" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">rollback: weight 0 for the new version, calls go to the old replicas at once</text>
+  <g data-step="1" data-caption="The new version starts beside the old one. It passes the smoke test and the quality gate and receives no calls.">
+  <text x="20" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">1. Check</text>
+  <rect x="20" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="92" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">no calls</text>
+  <text x="92" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">test requests</text>
+  <text x="92" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">and the quality gate</text>
+  <line x1="86" y1="174" x2="230" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="92" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">within limits</text>
+  </g>
+  <g data-step="2" data-caption="A tenth of the calls shows start-up faults, but the replica is nearly idle and its latency cannot be compared yet.">
+  <text x="235" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">2. Small share</text>
+  <rect x="235" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="238" y="174.8" width="54" height="12.2" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="307" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">10%</text>
+  <text x="307" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">gross faults</text>
+  <text x="307" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">and cache warm-up</text>
+  <line x1="301" y1="174" x2="445" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="307" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">within limits</text>
+  <line x1="265" y1="194" x2="265" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="275" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">worse than allowed</text>
+  </g>
+  <g data-step="3" data-caption="With a third of the calls all three replicas carry the same load. The decision is taken once, when the planned number of requests is reached.">
+  <text x="450" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">3. Equal share</text>
+  <rect x="450" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="453" y="146.333" width="54" height="40.6667" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="522" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">33%</text>
+  <text x="522" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">2,043 requests</text>
+  <text x="522" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">34 min</text>
+  <line x1="516" y1="174" x2="660" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="522" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">within limits</text>
+  <line x1="480" y1="194" x2="480" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="490" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">worse than allowed</text>
+  </g>
+  <g data-step="4" data-caption="The other replicas are updated one by one. At every step a rollback only changes the weight, because the old version is still running.">
+  <text x="665" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">4. All traffic</text>
+  <rect x="665" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="668" y="65" width="54" height="122" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="737" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">all calls</text>
+  <text x="737" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the old version</text>
+  <text x="737" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">keeps running</text>
+  <line x1="695" y1="194" x2="695" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="705" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">an alert fired</text>
+  </g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The decision is taken at the third step, where all replicas carry the same load. A rollback is always possible, because the old version is still running.</figcaption>
+</figure>
+
+<h4>The share of requests</h4>
+<p>In a cluster the share is set by weights in an <code>HTTPRoute</code> of the Gateway API. A weight is a proportion, and the sum of the weights in the rule is the denominator. A separate match on a header sends only test requests to the new version.<a class="src" data-source="gateway-traffic-splitting" href="https://gateway-api.sigs.k8s.io/guides/user-guides/traffic-splitting/" target="_blank" rel="noreferrer">Gateway API, HTTP traffic splitting</a> Tools for staged rollouts can change the same weights on a schedule.</p>
+<p>Meridian gives one of its three replicas to the new version, so no fourth card is needed. The two old replicas can carry the traffic even if the new one fails. At a weight of 10% the new replica receives less than a third of the requests it would get under an equal load. Its batch is nearly empty, and its latency looks better than it will be after the release. This step reveals only gross faults. Latency can be compared at a weight of 33%, when every replica receives about <data data-kind="computed" data-ref="ch-3/goodput">1 request/s</data>.</p>
+
+<h4>How many requests a decision needs</h4>
+<p>The number depends on the loss we want to notice. In the table the old version keeps the limits for 99.6% of requests, and the first column gives the share for the new version. The calculation allows about 5% false alarms and notices the loss with a probability of at least 80%. The times are for a stream of <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data>.</p>
+
+<div class="tw" data-kind="computed" data-ref="canary_compare"><table>
+<thead><tr><th>Within limits</th><th>Weight</th><th>Requests</th><th>Time</th></tr></thead>
+<tbody>
+<tr><th scope="row">98.0%</th><td>10%</td><td>485</td><td>27 min</td></tr>
+<tr><th scope="row">98.0%</th><td>33%</td><td>522</td><td>9 min</td></tr>
+<tr><th scope="row">99.0%</th><td>10%</td><td>1,777</td><td>99 min</td></tr>
+<tr><th scope="row">99.0%</th><td>33%</td><td>2,043</td><td>34 min</td></tr>
+<tr><th scope="row">99.4%</th><td>10%</td><td>9,903</td><td>550 min</td></tr>
+<tr><th scope="row">99.4%</th><td>33%</td><td>12,298</td><td>205 min</td></tr>
+</tbody></table></div>
+
+<p>A fall to 99%, the edge of the objective, shows after 34 minutes at a weight of 33%. In that time 12 more answers than usual are late. Telling 99.4% from 99.6% takes more than three hours, and we do not look for so small a difference. The calculation assumes independent requests. The turns of one conversation depend on each other, so the computed number is a lower estimate.</p>
+
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">canary_compare.py</span></figcaption>
+  <pre><code>"""How many requests a canary needs and why frequent checks are dangerous."""
+from math import ceil, sqrt
+from random import Random
+from statistics import NormalDist
+
+RATE = 3.0                       # requests/s for the whole line
+HEALTHY = 0.996                  # share in time for the old version
+ALPHA, POWER = 0.05, 0.80        # false alarm and chance to notice a loss
+
+
+def needed(worse: float, weight: float) -&gt; int:
+    """Requests to the new version that reveal a fall of the share to worse."""
+    z = NormalDist().inv_cdf(1 - ALPHA) + NormalDist().inv_cdf(POWER)
+    ratio = (1 - weight) / weight
+    variance = worse * (1 - worse) + HEALTHY * (1 - HEALTHY) / ratio
+    return ceil(z**2 * variance / (HEALTHY - worse) ** 2)
+
+
+def score(late_new: int, n_new: int, late_old: int, n_old: int) -&gt; float:
+    """How much higher the late share of the new version is, in standard errors."""
+    pooled = (late_new + late_old) / (n_new + n_old)
+    error = sqrt(pooled * (1 - pooled) * (1 / n_new + 1 / n_old))
+    return (late_new / n_new - late_old / n_old) / error if error else 0.0
+
+
+def looks(share_new: float, checks: int, size: int, rng: Random) -&gt; list[float]:
+    """The score after every check; the old version gets twice as many."""
+    late_new = late_old = 0
+    result = []
+    for i in range(1, checks + 1):
+        late_new += rng.binomialvariate(size, 1 - share_new)
+        late_old += rng.binomialvariate(2 * size, 1 - HEALTHY)
+        result.append(score(late_new, i * size, late_old, 2 * i * size))
+    return result
+
+
+if __name__ == "__main__":
+    print("new share, %  weight, %  requests to new  time, min  extra late")
+    for worse in (0.98, 0.99, 0.994):
+        for weight in (0.10, 1 / 3):
+            n = needed(worse, weight)
+            print(f"{100 * worse:8.1f} {100 * weight:8.0f} {n:10d} {n / (RATE * weight) / 60:10.0f} "
+                  f"{n * (HEALTHY - worse):8.0f}")
+
+    rng, checks, size = Random(14), 20, 100
+    limit = NormalDist().inv_cdf(1 - ALPHA)
+    same = [looks(HEALTHY, checks, size, rng) for _ in range(4000)]
+    worse_runs = [looks(0.99, checks, size, rng) for _ in range(4000)]
+    strict = sorted(max(run) for run in same)[ceil((1 - ALPHA) * len(same))]
+
+    def alarms(runs: list[list[float]], bound: float, only_last: bool) -&gt; float:
+        return 100 * sum((run[-1] if only_last else max(run)) &gt; bound for run in runs) / len(runs)
+
+    once, often = alarms(same, limit, True), alarms(same, limit, False)
+    print(f"same versions, bound {limit:.2f}: one check {once:.1f} %, "
+          f"{checks} checks {often:.1f} % false rollbacks")
+    print(f"one check notices a fall to 99% in {alarms(worse_runs, limit, True):.0f} %")
+    print(f"bound {strict:.2f}: {checks} checks {alarms(same, strict, False):.1f} % false, "
+          f"a fall to 99% noticed in {alarms(worse_runs, strict, False):.0f} %")
+    assert needed(0.99, 1 / 3) / (RATE / 3) &lt; needed(0.99, 0.10) / (RATE * 0.10)
+    assert once &lt; 7 and often &gt; 3 * ALPHA * 100
+    assert alarms(same, strict, False) &lt;= 100 * ALPHA</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def needed">line 11</span><p>The formula compares two shares in groups of unequal size. The smaller the difference, the more requests are needed, and the dependence is quadratic.</p></div>
+    <div><span class="at" data-anchor="def score">line 19</span><p>The score says by how many standard errors the new version is worse than the old one.</p></div>
+    <div><span class="at" data-anchor="strict = sorted">line 49</span><p>The strict bound is found by simulation. With twenty checks of identical versions it is exceeded in 5% of cases.</p></div>
+  </div>
+</figure>
+
+<h4>Frequent checks</h4>
+<p>Looking at the comparison every few minutes and stopping at the first excess raises the number of false rollbacks. We compared two identical versions 4,000 times. A single check at the end gave a false alarm in 5.2% of cases, twenty intermediate checks in 21.1%. There are two ways out. The number of requests can be fixed in advance and the decision taken once. Such a check on 2,000 requests notices a fall to 99% in 86% of cases. Or the comparison can be checked twenty times against a bound of 2.45 instead of 1.64, which keeps false alarms at 5% and notices the same fall in 77% of cases.</p>
+<p>The budget rules of <a href="#s-14-3" data-secref="14.3">Section 14.3</a> also apply during a rollout, separately for each version. They stop it after a serious fault without waiting for the planned number of requests.</p>
+
+<h4>A cold cache and conversations that stay in one place</h4>
+<p>The prefix cache of a new replica is empty. The first requests compute the system prompt again, and their TTFT is higher. We leave these requests out of the comparison and let the new replica warm up during the second step. If the way a request is assembled has changed, the hit rate stays low, and that is a property of the version itself (<a href="#s-7-1" data-secref="7.1">Section 7.1</a>).</p>
+<p>A whole conversation should stay with one version. Otherwise the assistant changes its manner in the middle of a call, and the cache of the history has to be computed again. Route weights divide individual requests, so the version is chosen by the identifier of the conversation, as in <a href="#ch-11" data-secref="11">Chapter 11</a>. The field <code>sessionPersistence</code> in an <code>HTTPRoute</code> rule is marked as deprecated in version 1.7.1.<a class="src" data-source="gateway-httproute-types" href="https://github.com/kubernetes-sigs/gateway-api/blob/v1.7.1/apis/v1/httproute_types.go" target="_blank" rel="noreferrer">Gateway API v1.7.1, httproute_types.go</a></p>
+
+<h4>Rollback</h4>
+<p>While the old version is still running, changing the route weights is enough for a rollback. The engineer first returns all requests to it and only then looks for the cause. Once the old replicas have been stopped, a rollback becomes a new start, with weights to load and a server to warm up. The last old replica is therefore left alone until the next working day, and the two new ones carry the traffic meanwhile. The image and weights of the old version stay on the nodes until the next release. Isolated sites follow another procedure, described in <a href="#s-16-5" data-secref="16.5">Section 16.5</a>.</p>
+
+<h3 id="s-14-5"><span class="num">14.5</span>Accelerator failures</h3>
+
+<p>A failing card shows itself in three ways. The process ends with an error, the card disappears from the system, or it keeps working more slowly. The driver marks the first two cases with an Xid code. The message goes to the kernel log, where it is found by the string <code>NVRM: Xid</code>.<a class="src" data-source="nvidia-xid-working" href="https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html" target="_blank" rel="noreferrer">NVIDIA, Working with Xid Errors</a> The third case is visible only in the metrics.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 428" role="img" aria-label="Triage of an accelerator failure: six kinds of signal with an action for each; the node is drained before a reset, a cooling check or a return of the card" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">signal</text>
+  <text x="500" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">action</text>
+  <rect x="486" y="222" width="382" height="196" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <rect x="20" y="32" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="52" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 43</text>
+  <text x="34" y="69" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">a fault in the application, the card is healthy</text>
+  <line x1="364" y1="56" x2="494" y2="56" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="32" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="52" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Leave the card alone</text>
+  <text x="512" y="69" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">look for the cause in the software</text>
+  <rect x="20" y="94" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="114" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 13, 31</text>
+  <text x="34" y="131" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the program used an invalid memory address</text>
+  <line x1="364" y1="118" x2="494" y2="118" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="94" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="114" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Restart the process</text>
+  <text x="512" y="131" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">if it repeats on the same card, drain the node</text>
+  <rect x="20" y="156" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="176" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 63 without Xid 48</text>
+  <text x="34" y="193" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">a memory row was replaced by a spare one</text>
+  <line x1="364" y1="180" x2="494" y2="180" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="156" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="176" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Schedule a card reset</text>
+  <text x="512" y="193" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">in the next maintenance window</text>
+  <rect x="20" y="234" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="254" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 48, 64, 119, 120</text>
+  <text x="34" y="271" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the memory or the firmware of the card</text>
+  <line x1="364" y1="258" x2="494" y2="258" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="234" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="254" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Reset the card</text>
+  <text x="512" y="271" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">Xid 154 may ask for a reboot of the node</text>
+  <rect x="20" y="296" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="316" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Clocks lowered by heat</text>
+  <text x="34" y="333" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">there is no Xid code</text>
+  <line x1="364" y1="320" x2="494" y2="320" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="296" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="316" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Check the cooling</text>
+  <text x="512" y="333" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">then run the DCGM diagnostics</text>
+  <rect x="20" y="358" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="378" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 79, Xid 48 with 64</text>
+  <text x="34" y="395" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the card is gone or a row was not replaced</text>
+  <line x1="364" y1="382" x2="494" y2="382" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="358" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="378" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Return the card to the supplier</text>
+  <text x="512" y="395" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">after the NVIDIA Field Diagnostic check</text>
+  <text x="476" y="214" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">drain the node first</text>
+  <line x1="480" y1="214" x2="500" y2="220" stroke="currentColor" stroke-width="1.4"/>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The first three signals do not call for an urgent drain. For the others the card is freed from work first and only then reset, inspected or replaced.</figcaption>
+</figure>
+
+<h4>Xid codes and actions</h4>
+<p>NVIDIA publishes a catalogue of codes with the recommended action.<a class="src" data-source="nvidia-xid-catalog" href="https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html" target="_blank" rel="noreferrer">NVIDIA, Xid Catalog</a> The table lists codes that concern L40S cards. For memory errors the catalogue looks at combinations of codes.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Xid</th><th>What happened</th><th>Action</th></tr></thead>
+<tbody>
+<tr><th scope="row">13, 31</th><td>a program used an invalid memory address</td><td>restart the process, run diagnostics if it repeats on the same card</td></tr>
+<tr><th scope="row">43</th><td>an application was ended by its own fault</td><td>leave the card alone</td></tr>
+<tr><th scope="row">48</th><td>an uncorrectable memory error</td><td>reset the card</td></tr>
+<tr><th scope="row">63</th><td>a memory row was replaced by a spare one</td><td>reset the card in a maintenance window</td></tr>
+<tr><th scope="row">64</th><td>a row could not be replaced</td><td>reset the card and contact support, with code 48 return it to the supplier</td></tr>
+<tr><th scope="row">79</th><td>the card is gone from the bus</td><td>contact support</td></tr>
+<tr><th scope="row">119, 120</th><td>the card's own processor (GPU System Processor, GSP) does not respond</td><td>reset the card, contact support if it repeats</td></tr>
+<tr><th scope="row">154</th><td>the driver named the action needed</td><td>do what it names</td></tr>
+</tbody></table></div>
+
+<p>Code 64 with the words “already pending remapping” means that the replacement of this row is already recorded and waits for a reset. It needs no action of its own and is no reason to return the card.</p>
+<p>Code 74 concerns NVLink connections, which the L40S does not have. Codes 94 and 95 come from cards that can contain a memory error within one process. Cards of the Ada generation, the L40S among them, do not support such containment.<a class="src" data-source="nvidia-memerr-gpus" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/supported-gpus.html" target="_blank" rel="noreferrer">NVIDIA, GPU Memory Error Management, Supported GPUs</a> On them an uncorrectable memory error concerns every process of the card. If the log contains code 154, its instruction outweighs the actions for the other codes. The field GPU Recovery Action in the output of nvidia-smi shows the same instruction.<a class="src" data-source="nvidia-smi-recovery" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, nvidia-smi</a></p>
+
+<h4>Replacing memory rows</h4>
+<p>The memory of the card is protected by an error-correcting code (ECC). When a row of memory is damaged, the card replaces it with a spare one. The replacement takes effect after a reset, and there can be up to 512 of them.<a class="src" data-source="nvidia-row-remapping" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/row-remapping.html" target="_blank" rel="noreferrer">NVIDIA, Row Remapping</a> One replacement is no reason to change the card. The metric <code>DCGM_FI_DEV_ROW_REMAP_FAILED</code> reports that a replacement did not succeed. Such a card goes back to the supplier once the NVIDIA Field Diagnostic tool confirms the defect.<a class="src" data-source="nvidia-rma-policy" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html" target="_blank" rel="noreferrer">NVIDIA, RMA Policy Thresholds for Row-Remapping</a></p>
+
+<h4>A card that has slowed down</h4>
+<p>An overheated card lowers its clocks and keeps answering. When the hardware protection against heat acts, the clocks fall by a factor of two or more.<a class="src" data-source="nvidia-smi-recovery" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, nvidia-smi</a> There is no Xid code, the readiness check passes, and in our calculation the utilisation of the card reaches only 57%. The slowdown is found by comparing identical cards under the same load. If the TPOT of one replica is clearly higher, we look at its clocks and at the counter of time lost to heat. Then we check the air flow. The L40S has passive cooling, which means that the fans of the node drive air through it, as they do for the cards in <a href="#s-4-5" data-secref="4.5">Section 4.5</a>.<a class="src" data-source="nvidia-l40s-thermal" href="https://www.nvidia.com/en-us/data-center/l40s/" target="_blank" rel="noreferrer">NVIDIA L40S</a></p>
+
+<h4>The rules as a program</h4>
+<p>The listing applies the table to log lines and to two metrics. Of several actions it picks the most severe. An unknown code goes to a person. The sample lines were composed for the book in the format of the NVIDIA documentation.</p>
+
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">failure_triage.py</span></figcaption>
+  <pre><code>"""A decision for an L40S card from kernel log lines and DCGM metrics."""
+import re
+from collections import Counter, defaultdict
+from enum import IntEnum
+
+
+class Action(IntEnum):
+    """Actions in order of severity: of several, the last one wins."""
+    IGNORE = 0
+    RESTART_PROCESS = 1
+    RESET_LATER = 2       # in the next maintenance window
+    RESET_CARD = 3        # drain the node first
+    REBOOT_NODE = 4       # drain the node first
+    DIAGNOSE = 5          # drain the node, a person decides
+    RETURN_CARD = 6       # drain the node, contact the supplier
+
+
+XID = {
+    13: Action.RESTART_PROCESS, 31: Action.RESTART_PROCESS, 43: Action.IGNORE,
+    48: Action.RESET_CARD, 63: Action.RESET_LATER, 64: Action.RESET_CARD,
+    79: Action.RETURN_CARD,
+    119: Action.RESET_CARD, 120: Action.RESET_CARD,
+}
+REPEATED = {13: Action.DIAGNOSE, 31: Action.DIAGNOSE, 119: Action.RETURN_CARD, 120: Action.RETURN_CARD}
+NAMED_BY_DRIVER = {       # Xid 154 names the action in words
+    "none": Action.IGNORE, "Drain and Reset": Action.RESET_CARD,
+    "GPU Reset Required": Action.RESET_CARD, "node Reboot Required": Action.REBOOT_NODE,
+}
+LINE = re.compile(r"NVRM: Xid \((?:PCI:)?([0-9a-fA-F:.]+)\): (\d+)(.*)")
+NEW_ACTION = re.compile(r"to 0x[0-9a-f]+ \(([^)]+)\)")
+
+
+def by_log(lines: list[str]) -&gt; dict[str, tuple[list[int], Action]]:
+    """The codes and the action for every card."""
+    codes: dict[str, list[int]] = defaultdict(list)
+    named: dict[str, Action] = {}
+    for line in lines:
+        if not (found := LINE.search(line)):
+            continue
+        card, code, rest = found[1], int(found[2]), found[3]
+        if code == 64 and "already pending" in rest:    # this row already has its replacement recorded
+            continue
+        codes[card].append(code)
+        if code == 154 and (text := NEW_ACTION.search(rest)):
+            named[card] = NAMED_BY_DRIVER.get(text[1], Action.DIAGNOSE)
+    return {card: (seen, max(decide(seen), named.get(card, Action.IGNORE))) for card, seen in codes.items()}
+
+
+def decide(seen: list[int]) -&gt; Action:
+    count = Counter(code for code in seen if code != 154)
+    if 48 in count and 64 in count:    # the memory row could not be replaced
+        return Action.RETURN_CARD
+    found = [XID.get(code, Action.DIAGNOSE) for code in count]
+    found += [REPEATED[code] for code, times in count.items() if times &gt; 1 and code in REPEATED]
+    return max(found, default=Action.IGNORE)
+
+
+def by_metrics(throttled_share: float, remap_failed: bool) -&gt; Action:
+    """Failures without an Xid: lowered clocks and a failed row replacement."""
+    if remap_failed:
+        return Action.RETURN_CARD
+    return Action.DIAGNOSE if throttled_share &gt; 0.1 else Action.IGNORE
+
+
+def answer_seconds(tokens: int, ttft_s: float = 0.2, tpot_s: float = 0.02) -&gt; float:
+    return ttft_s + (tokens - 1) * tpot_s
+
+
+GRACE_S = 90              # terminationGracePeriodSeconds
+LOG = """\
+kernel: NVRM: Xid (PCI:0000:17:00): 31, pid=4121
+kernel: NVRM: Xid (PCI:0000:3b:00): 13, pid=977
+kernel: NVRM: Xid (PCI:0000:3b:00): 13, pid=1412
+kernel: NVRM: Xid (PCI:0000:5a:00): 79, GPU has fallen off the bus.
+kernel: NVRM: Xid (PCI:0000:65:00): 48, pid=2210
+kernel: NVRM: Xid (PCI:0000:65:00): 63, pid=2210
+kernel: NVRM: Xid (PCI:0000:98:00): 48, pid=3301
+kernel: NVRM: Xid (PCI:0000:98:00): 64, pid=3301
+kernel: NVRM: Xid (PCI:0000:b1:00): 119, pid=88
+kernel: NVRM: Xid (PCI:0000:b1:00): 154, GPU recovery action changed from 0x0 (none) to 0x2 (node Reboot Required)
+kernel: NVRM: Xid (PCI:0000:ca:00): 43, pid=5150
+kernel: NVRM: Xid (PCI:0000:d8:00): 63, pid=6021
+kernel: NVRM: Xid (PCI:0000:d8:00): 64, already pending remapping
+kernel: usb 1-2: new high-speed USB device
+"""
+
+if __name__ == "__main__":
+    decisions = by_log(LOG.splitlines())
+    for card, (seen, action) in decisions.items():
+        print(f"{card}  {'+'.join(map(str, seen)):8} {action.name}")
+    print("overheating:", by_metrics(0.4, False).name)
+    print("row not replaced:", by_metrics(0.0, True).name)
+
+    longest = 4096 - 1200
+    print(f"ordinary answer 40 tokens: {answer_seconds(40):.2f} s")
+    print(f"longest answer {longest} tokens: {answer_seconds(longest):.1f} s")
+    wait, route = 60, 10     # server wait and route update, s
+    print(f"pause {route} s, the server waits {wait} s, the cluster {GRACE_S} s, "
+          f"reserve {GRACE_S - wait - route} s")
+    card_days = 16_384 * 54 / (0.587 * 419)   # Llama 3 training: cards, days, faults
+    print(f"one card fault per {card_days:.0f} card-days, with three cards once in "
+          f"{card_days / 3:.0f} days")
+    assert [a.name for _, a in decisions.values()] == [
+        "RESTART_PROCESS", "DIAGNOSE", "RETURN_CARD", "RESET_CARD", "RETURN_CARD", "REBOOT_NODE", "IGNORE",
+        "RESET_LATER"]
+    assert 30 &lt; answer_seconds(longest) &lt; wait</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="class Action">line 7</span><p>The order of the values expresses severity, so <code>max</code> picks the most serious action.</p></div>
+    <div><span class="at" data-anchor="REPEATED = ">line 24</span><p>A repeat on the same card changes the conclusion. An error that stays with the card points to faulty hardware.</p></div>
+    <div><span class="at" data-anchor="named[card] = ">line 45</span><p>The action of code 154 is read from the text of the message. We do not let it soften our own conclusion, although the catalogue gives it priority.</p></div>
+    <div><span class="at" data-anchor="if 48 in count and 64 in count">line 51</span><p>Each of the two codes asks for a reset. Together they mean that the card goes back.</p></div>
+  </div>
+</figure>
+
+<h4>What the cluster notices</h4>
+<p>NVIDIA's device plugin tells Kubernetes about the cards of a node. It watches for critical Xid codes and marks the card as unhealthy. Codes 13, 31, 43, 45, 68 and 109 are ignored as application errors.<a class="src" data-source="device-plugin-health" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/internal/rm/health.go" target="_blank" rel="noreferrer">k8s-device-plugin v0.20.2, health.go</a> Kubernetes then places no new pods on the card, but a pod that is already running stays there.<a class="src" data-source="k8s-device-health" href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/" target="_blank" rel="noreferrer">Kubernetes, Device Plugins</a> The liveness check of <a href="#s-12-3" data-secref="12.3">Section 12.3</a> has to stop it. The plugin cannot clear the mark by itself, so it is restarted after a repair.<a class="src" data-source="device-plugin-server" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/internal/plugin/server.go" target="_blank" rel="noreferrer">k8s-device-plugin v0.20.2, server.go</a></p>
+<p>With dynamic resource allocation (DRA) a single card can be closed with a <code>DeviceTaintRule</code>. The effect <code>NoSchedule</code> keeps new pods away from it, and <code>NoExecute</code> also removes the running ones.<a class="src" data-source="k8s-device-taints" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/device-taints/" target="_blank" rel="noreferrer">Kubernetes, Device Taints and Tolerations</a> The other cards of the node keep working. The health check in the DRA driver itself is still experimental (<a href="#s-12-4" data-secref="12.4">Section 12.4</a>). The program node-problem-detector reads the kernel log and turns matching lines into a condition of the node, but its standard kernel rules contain no patterns for NVIDIA messages.<a class="src" data-source="node-problem-detector" href="https://github.com/kubernetes/node-problem-detector/blob/master/README.md" target="_blank" rel="noreferrer">node-problem-detector, README</a> Those have to be added.</p>
+
+<h4>How often cards fail</h4>
+<p>Detailed figures were published for the training of Llama 3. In <data data-kind="cited" data-ref="llama3-paper">54 days</data> on a cluster of up to 16,384 H100 cards there were 419 unexpected interruptions, and the cards caused 58.7% of them.<a class="src" data-source="llama3-paper" href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noreferrer">The Llama 3 Herd of Models, Section 3.3.4</a> That is one fault in about 3,600 card-days, or one in 1,200 days for three cards. The estimate does not carry over to Meridian directly. Training keeps the cards under full load and stops as a whole when one of them fails, whereas here the card is a different model, the load varies and the replicas are independent. The result is good for an order of magnitude. A card at Meridian is likely to fail once in several years, so nobody will remember the procedure from last time. It is written down and rehearsed every six months.</p>
+
+<h4>Rules for Prometheus</h4>
+<p>We keep the alerts on the server and on the cards in one <code>PrometheusRule</code> resource for Prometheus Operator v0.96.0. The file was checked against the schema of the resource and was not run in the build of the book. The first group repeats the calculation of <a href="#s-14-3" data-secref="14.3">Section 14.3</a>, the second watches the cards.</p>
+
+<figure class="code" data-fold="22" data-run="no">
+  <figcaption><span class="file">alert_rules.yaml</span></figcaption>
+  <pre><code>apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: meridian-voice
+spec:
+  groups:
+    - name: meridian-voice-objective
+      interval: 30s
+      rules:
+        - record: meridian:finished:rate5m
+          expr: sum(rate(vllm:request_success_total{model_name="meridian-voice"}[5m]))
+        # The bounds 0.2 and 0.02 are set by --custom-histogram-buckets.
+        - record: meridian:late:rate5m
+          expr: |
+            sum(rate(vllm:time_to_first_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:time_to_first_token_seconds_bucket{model_name="meridian-voice",le="0.2"}[5m]))
+            + sum(rate(vllm:request_time_per_output_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:request_time_per_output_token_seconds_bucket{model_name="meridian-voice",le="0.02"}[5m]))
+            + sum(rate(vllm:request_success_total{model_name="meridian-voice",finished_reason="error"}[5m]))
+        # At least 2% of the 30-day error budget was spent in an hour
+        - alert: MeridianVoiceBudgetFast
+          expr: |
+            avg_over_time(meridian:late:rate5m[1h]) &gt; 14.4 * 0.01 * avg_over_time(meridian:finished:rate5m[1h])
+            and meridian:late:rate5m &gt; 14.4 * 0.01 * meridian:finished:rate5m
+            and avg_over_time(meridian:late:rate5m[1h]) * 3600 &gt;= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 2% of the 30-day error budget was spent in an hour"
+        # At least 5% of the error budget was spent in six hours
+        - alert: MeridianVoiceBudgetSlow
+          expr: |
+            avg_over_time(meridian:late:rate5m[6h]) &gt; 6 * 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+            and avg_over_time(meridian:late:rate5m[30m]) &gt; 6 * 0.01 * avg_over_time(meridian:finished:rate5m[30m])
+            and avg_over_time(meridian:late:rate5m[6h]) * 6 * 3600 &gt;= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 5% of the error budget was spent in six hours"
+        # At least 10% of the error budget was spent in three days
+        - alert: MeridianVoiceBudgetTicket
+          expr: |
+            avg_over_time(meridian:late:rate5m[3d]) &gt; 0.01 * avg_over_time(meridian:finished:rate5m[3d])
+            and avg_over_time(meridian:late:rate5m[6h]) &gt; 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+          labels: {severity: ticket}
+          annotations:
+            summary: "At least 10% of the error budget was spent in three days"
+        # Fewer than two replicas report metrics
+        - alert: MeridianVoiceReplicasLost
+          expr: (count(vllm:num_requests_running{model_name="meridian-voice"}) or vector(0)) &lt; 2
+          for: 2m
+          labels: {severity: page}
+          annotations:
+            summary: "Fewer than two replicas report metrics"
+    - name: meridian-voice-cards
+      rules:
+        # The card lowers its clocks because of heat more than 10% of the time
+        - alert: CardThermalThrottle
+          expr: rate(DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL[10m]) &gt; 0.1
+          for: 10m
+          labels: {severity: ticket}
+          annotations:
+            summary: "The card lowers its clocks because of heat more than 10% of the time"
+        # Last Xid code
+        - alert: CardXid
+          expr: DCGM_FI_DEV_XID_ERROR &gt; 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "Last Xid code: {{ $value }}"
+        # A damaged memory row could not be replaced
+        - alert: CardRowRemapFailed
+          expr: DCGM_FI_DEV_ROW_REMAP_FAILED &gt; 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "A damaged memory row could not be replaced"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="record: meridian:late:rate5m">line 13</span><p>Bad requests per second equal all requests minus those within the limit. Internal errors of the server are added as a separate term.</p></div>
+    <div><span class="at" data-anchor="alert: MeridianVoiceBudgetFast">line 21</span><p>The condition repeats the first rule of the calculation and asks for at least ten bad requests in an hour.</p></div>
+    <div><span class="at" data-anchor="alert: MeridianVoiceReplicasLost">line 47</span><p>When a replica disappears, its metrics disappear too. The function <code>vector(0)</code> covers the case in which none responds.</p></div>
+    <div><span class="at" data-anchor="alert: CardXid">line 63</span><p>The metric holds the last code. A repeat of the same code does not change it, so events are counted from the kernel log.</p></div>
+  </div>
+</figure>
+
+<p>If the line is down altogether, the servers stop reporting metrics and there is nothing to calculate the late share from. The rule on the number of replicas and the counters of the gateway cover that case. The rules for the cards open a ticket and wake nobody. If overheating harms patients, the budget rule will say so. If it does not, the card is inspected in the morning.</p>
+
+<div class="warn"><b>Common mistake</b>After code 79 the node is rebooted, the card is visible again, and it goes back to work unchecked. The cause is still there and the card will vanish again, perhaps while a neighbouring replica is down. A node returns only after diagnostics and a note of the cause.</div>
+
+<h3 id="s-14-6"><span class="num">14.6</span>Draining a node</h3>
+
+<dl class="def">
+<dt>Drain</dt>
+<dd>Freeing a node from work. The node is closed to new pods. Running pods finish and start on other nodes if there is room for them.</dd>
+<dt>Disruption budget <span class="en">(PodDisruptionBudget)</span></dt>
+<dd>A Kubernetes resource that limits how many pods of an application may be stopped at once during planned work.</dd>
+</dl>
+
+<p>A card can be reset only when no process is using it, so the node is freed first.<a class="src" data-source="nvidia-gpu-triage" href="https://docs.nvidia.com/deploy/gpu-debug-guidelines/gpu-node-triage.html" target="_blank" rel="noreferrer">NVIDIA GPU Debug Guidelines, Node Triage</a> The order is the same for a repair, a driver update and the replacement of a card.</p>
+
+<ol>
+<li>Make sure that the other replicas are healthy and no other node is under maintenance.</li>
+<li>Run <code>kubectl drain --ignore-daemonsets</code> with the name of the node. The command closes the node to new pods and evicts the running ones within the disruption budget.<a class="src" data-source="k8s-drain" href="https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/" target="_blank" rel="noreferrer">Kubernetes, Safely Drain a Node</a></li>
+<li>Wait until the server has finished the answers in progress and stopped.</li>
+<li>Reset the card, reboot the node or replace the card, as decided in <a href="#s-14-5" data-secref="14.5">Section 14.5</a>.</li>
+<li>Run the diagnostics <code>dcgmi diag -r 3</code>. They take about 30 minutes.<a class="src" data-source="nvidia-gpu-triage" href="https://docs.nvidia.com/deploy/gpu-debug-guidelines/gpu-node-triage.html" target="_blank" rel="noreferrer">NVIDIA GPU Debug Guidelines, Node Triage</a></li>
+<li>Restart the device plugin, open the node with <code>kubectl uncordon</code> and run the smoke test of <a href="#s-5-7" data-secref="5.7">Section 5.7</a>.</li>
+</ol>
+
+<h4>The disruption budget</h4>
+<p>For three replicas we set <code>minAvailable: 2</code>. A second node then cannot be drained until the replica of the first is working again. A value of three would forbid every eviction, and the drain would never finish.<a class="src" data-source="k8s-pdb-config" href="https://kubernetes.io/docs/tasks/run-application/configure-pdb/" target="_blank" rel="noreferrer">Kubernetes, Specifying a Disruption Budget</a> The budget governs planned evictions only. It neither prevents the failure of a card nor allows for one in advance, so before planned work the engineer confirms that there is something in reserve. If one node is drained and a second fails, the only replica left receives all <data data-kind="computed" data-ref="ch-3/goodput">3 requests/s</data> and works at its limit.</p>
+<p>Meridian has no free fourth card, and the evicted pod waits for the node to return. That is normal while the work lasts.</p>
+
+<h4>How long to wait for answers in progress</h4>
+<p>By default vLLM cuts off answers in progress as soon as it receives the <code>TERM</code> signal. The option <code>--shutdown-timeout</code> sets how many seconds the server waits for them to finish.<a class="src" data-source="vllm-arg-utils" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> Kubernetes stops the process by force after <code>terminationGracePeriodSeconds</code>. The default is <data data-kind="cited" data-ref="k8s-pod-termination">30 s</data>.<a class="src" data-source="k8s-pod-termination" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/" target="_blank" rel="noreferrer">Kubernetes, Termination of Pods</a></p>
+<p>The waiting time is calculated from the longest answer. An ordinary Meridian answer of 40 tokens is ready in <data data-kind="computed" data-ref="failure_triage">0.98 s</data>. The length limit is 4,096 tokens including the prompt, so after a prompt of 1,200 tokens an answer cannot exceed 2,896 tokens. With TPOT at the edge of the objective it takes <data data-kind="computed" data-ref="failure_triage">58.1 s</data>. The default <data data-kind="cited" data-ref="k8s-pod-termination">30 s</data> would cut it off.</p>
+<p>We wait <data data-kind="computed" data-ref="failure_triage">60 s</data>. For another <data data-kind="computed" data-ref="failure_triage">10 s</data> before the signal the pod keeps accepting requests, so that the gateway can remove it from its routes. A <code>preStop</code> handler sets this pause, and its length is an assumption. For <code>terminationGracePeriodSeconds</code> we take 90, which is <data data-kind="computed" data-ref="failure_triage">20 s</data> more than the sum. The manifest in <a href="#s-12-3" data-secref="12.3">Section 12.3</a> uses the same values. If the application limits the length of an answer, both times can be shortened.</p>
+
+<h4>A model on two nodes</h4>
+<p>If a model is split between two nodes, as in <a href="#s-10-7" data-secref="10.7">Section 10.7</a>, draining one node stops the whole group. The replica is therefore taken off the route as a whole, its answers are allowed to finish, and only then is the node drained. The disruption budget is counted in groups, and a reserve means a second group, that is, two more nodes. <a href="#s-12-5" data-secref="12.5">Section 12.5</a> describes how Kubernetes starts and restarts a group.</p>
+
+<h3 id="s-14-7" data-level="3"><span class="num">14.7</span>In depth: non-determinism and comparing versions</h3>
+
+<h4 data-level="3">Where the differences come from</h4>
+<p data-level="3">The result of adding floating-point numbers depends on the order. In Python (0.1 + 0.2) + 0.3 equals 0.6000000000000001, while 0.1 + (0.2 + 0.3) equals 0.6. The compute kernels of a card divide sums into parts, and the division depends on the size of the batch. Other people's requests determine that size, so the logits of one and the same request vary slightly from run to run. If the two most probable tokens are almost equal, the choice changes, and from there the texts diverge.</p>
+<p data-level="3">A temperature of zero does not prevent this. In an experiment by Thinking Machines the Qwen3 235B model answered one prompt a thousand times at temperature 0 and produced 80 different texts. The first 102 tokens were the same in all of them, and the difference began at token 103. With kernels whose result does not depend on the batch size, all the texts were identical.<a class="src" data-source="thinking-nondeterminism" href="https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/" target="_blank" rel="noreferrer">Thinking Machines, Defeating Nondeterminism in LLM Inference</a></p>
+
+<h4 data-level="3">What vLLM offers</h4>
+<p data-level="3">The documentation of vLLM 0.36.0 does not promise reproducibility by default and gives speed as the reason. For a running server it offers batch invariance, and only for the same hardware and the same version.<a class="src" data-source="vllm-reproducibility" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/reproducibility.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Reproducibility</a> The variable <code>VLLM_BATCH_INVARIANT=1</code> turns the mode on. It has beta status and may reduce performance. The list of tested models includes Qwen3-8B but lacks Qwen3-8B-FP8, which Meridian uses.<a class="src" data-source="vllm-batch-invariance" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/batch_invariance.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Batch Invariance</a></p>
+<p data-level="3">The same experiment gives an idea of the cost. A thousand requests to Qwen3 8B took <data data-kind="cited" data-ref="thinking-nondeterminism">26 s</data> with the ordinary kernels of vLLM and <data data-kind="cited" data-ref="thinking-nondeterminism">42 s</data> with improved deterministic ones. The kernels have changed since then, and for version 0.36.0 the cost has to be measured again. We leave the mode off on the live line. It helps in the search for a bug, when one particular answer has to be repeated.</p>
+
+<h4 data-level="3">How to compare versions</h4>
+<p data-level="3">Two versions of a server cannot be expected to give identical texts even with identical weights. A small probability of divergence builds up over the length of an answer. If it is 0.1% at every token, an answer of 40 tokens matches in 96% of cases and one of 1,000 tokens in 37%. A test for an exact match would reject a sound version.</p>
+<p data-level="3">Results of tasks on a large sample are compared instead. First the old version is run twice to measure how often it differs from itself. That is the level of noise. Then the new version is compared with the old one by the method of <a href="#s-9-5" data-secref="9.5">Section 9.5</a>. A difference counts if the new version makes more mistakes, and a changed wording alone is not enough. Answers are compared by the fields the application uses, such as the reason for the call that goes into the note for the nurse.</p>
+<p data-level="3">Latency follows the same principle. One pair of measurements proves nothing, and the decision rests on the number of requests from <a href="#s-14-4" data-secref="14.4">Section 14.4</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>The mean TTFT of three replicas is <data data-kind="computed" data-ref="naive_alerts">113 ms</data> and the utilisation of the busiest card is 57%. Is the objective being met?</summary>
+<div class="ans"><p>No. In the calculation 10.4% of requests are late at these values, so the budget is spent ten times faster than allowed. The mean hides one slow card behind two healthy ones, and utilisation shows only that the card is occupied. What is needed is the share of requests within the limits, calculated from the histograms of all replicas.</p></div>
+</details>
+<details>
+<summary>A canary received 10% of the requests, and its TPOT is lower than that of the old version. Is this enough for a full release?</summary>
+<div class="ans"><p>No. At this weight the new replica serves fewer requests at once, and its step is shorter. The comparison has to be made under an equal load per replica and on a number of requests fixed in advance. The quality gate must also have been passed before the release, because latency says nothing about the content of the answers.</p></div>
+</details>
+<details>
+<summary>The log of a node shows Xid 48 and Xid 64 for the same card. What does the engineer do?</summary>
+<div class="ans"><p>The engineer makes sure that the other two replicas are healthy, drains the node and waits for the answers in progress. The combination means an uncorrectable memory error for which no spare row could be used. A reset is not enough. The card goes back to the supplier once the NVIDIA Field Diagnostic tool confirms the defect.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>The share of requests outside the objective is what pages the engineer. Metrics of the server, the card and the node explain the cause.</li>
+<li>Percentiles of replicas are not averaged. Histograms are added up, and their bounds are set equal to the limits of the objective.</li>
+<li>The thresholds 14.4 and 6 belong with a period of 30 days. Another period needs new ones, and low traffic needs synthetic requests.</li>
+<li>Versions are compared under an equal load per replica and on a number of requests fixed in advance. The old version is stopped last.</li>
+<li>Xid codes and their combinations determine what to do with a card. A slowdown caused by heat has no code.</li>
+<li>The time for a drain is calculated from the longest answer. With its default settings vLLM cuts answers off at once.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-3-7" data-secref="3.7">Section 3.7: testing a server before launch</a>
+<a href="#s-9-5" data-secref="9.5">Section 9.5: the quality gate</a>
+<a href="#s-12-3" data-secref="12.3">Section 12.3: checks of the state of a pod</a>
+<a href="#s-13-3" data-secref="13.3">Section 13.3: signals for scaling</a>
+<a href="#s-15-4" data-secref="15.4">Section 15.4: tenant quotas</a>
+</p>
+</div>
+</section>

@@ -1,0 +1,947 @@
+<!-- ────────────────────────── CHAPTER 10 ────────────────────────── -->
+<section class="chapter" id="ch-10">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter ten</p>
+    <span class="strata" role="img" aria-label="Layers B and E: the model, accelerators and the network">
+      <i></i><i data-s="B"></i><i></i><i></i><i data-s="E"></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-10"><span class="num">10</span>Parallelism, MoE models and the network</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>decide whether a model has to be split over cards or whether more replicas are enough;</li>
+<li>calculate the weights and the cache on one card under tensor, pipeline and expert parallelism;</li>
+<li>estimate what part of a step goes into exchanges between cards when the speed of the links is known;</li>
+<li>start a model on two nodes and check which link carries the exchanges;</li>
+<li>tell when uneven load on the experts calls for a new placement and when it calls for copies.</li>
+</ul>
+</div>
+
+<h3 id="s-10-1"><span class="num">10.1</span>The task: a model that does not fit an Orion node</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Case CF4 · Orion Telecom</a></span>
+  <span class="tag">five business units</span>
+  <span class="tag">one fleet of models</span>
+  <span class="tag">nodes of 4 H200 NVL cards</span>
+  <span>a telecom operator</span>
+</div>
+
+<p>The network operations unit of Orion asks for a model that connects events from different incident logs. It has chosen DeepSeek V3.2, which has open weights and an MIT licence. The case file states neither request sizes nor speed requirements, so we take the load assumed in <a href="#s-6-1" data-secref="6.1">Section 6.1</a>: a request of 6,000 tokens and an answer of 300.</p>
+
+<p>DeepSeek V3.2 is a mixture-of-experts model (mixture of experts, MoE) with 671 billion parameters. Almost all of them are stored in FP8 (eight-bit floating point), and the weight files take <data data-kind="cited" data-ref="deepseek-v32-card">689.5 GB</data>.<a class="src" data-source="deepseek-v32-card" href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2" target="_blank" rel="noreferrer">DeepSeek V3.2, model card</a> We assume that an Orion node has four H200 NVL cards of <data data-kind="cited" data-ref="nvidia-h200">141 GB</data> each, which makes 564 GB per node. The weights are larger than that, so the model has to be split over two nodes.</p>
+
+<p>Shrinking the model to one node is also possible. NVIDIA has published an NVFP4 version that takes <data data-kind="cited" data-ref="deepseek-v32-nvfp4">415.1 GB</data>.<a class="src" data-source="deepseek-v32-nvfp4" href="https://huggingface.co/nvidia/DeepSeek-V3.2-NVFP4" target="_blank" rel="noreferrer">DeepSeek V3.2 NVFP4</a> It needs the quality check of <a href="#ch-9" data-secref="9">Chapter 9</a> on the company's own logs. Until that check exists we plan for the original weights and keep the NVFP4 version as a fallback.</p>
+
+<p>A model is split when it does not fit a smaller number of cards together with its cache. If it fits one card, a second card is better used for a second replica. Replicas do not wait for each other, their throughput adds up, and the failure of one does not stop the other. A split model spends part of every step on exchanges and stops as a whole when any card fails. The vLLM documentation starts from the same question: a model that fits one card needs no distribution.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, parallelism</a> There is one exception. When a single request has to be answered faster than one card can manage, the model is split even if the memory suffices.</p>
+
+<p>Three questions remain for Orion: how to split the model over eight cards, how many requests fit into the memory that is left, and how long the exchanges between the nodes take.</p>
+
+<h3 id="s-10-2"><span class="num">10.2</span>Tensor parallelism</h3>
+
+<dl class="def">
+<dt>Tensor parallelism <span class="en">(TP)</span></dt>
+<dd>Splitting every layer over several cards. All cards compute their parts of the same layer at the same time and then combine the results.</dd>
+<dt>All-reduce <span class="en">(sum shared by all)</span></dt>
+<dd>An exchange after which every card holds the sum of the vectors computed by all cards.</dd>
+</dl>
+
+<p>The matrices of a layer are cut so that two neighbouring matrices need only one exchange. The first matrix is cut by columns, and each card obtains its part of the intermediate vector. The second is cut by rows, and each card multiplies only its own part by it. The results are partial sums of full length, which one exchange adds up. A layer contains two such pairs, one in the attention and one in the feed-forward block, so there are two all-reduces per layer. The authors of Megatron-LM described this scheme.<a class="src" data-source="megatron-lm" href="https://arxiv.org/abs/1909.08053" target="_blank" rel="noreferrer">Megatron-LM, 2019</a></p>
+
+<p>Attention is cut by heads. DeepSeek V3.2 has 128 heads in a layer, and with eight cards each of them handles 16. The number of heads must be divisible by the number of cards, otherwise vLLM refuses to start the model.<a class="src" data-source="vllm-model-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/model.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/model.py</a> This is why tensor parallelism is normally used on two, four or eight cards.</p>
+
+<p>The KV cache (key-value cache) is divided together with the heads. When there are fewer key-value heads than cards, the heads have to be copied. Multi-head latent attention (MLA), which DeepSeek uses, is the extreme case. Its cache holds one compressed vector for all heads (<a href="#s-2-4" data-secref="2.4">Section 2.4</a>), and that vector cannot be cut by heads. In vLLM every card of the tensor group therefore computes and stores the whole vector.<a class="src" data-source="vllm-deepseek-v2" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/model_executor/models/deepseek_v2.py" target="_blank" rel="noreferrer">vLLM 0.36.0, deepseek_v2.py</a> Adding cards to the group reduces the weights on each of them but leaves the cache of a request as large as before.</p>
+
+<p>The computing time of a layer falls almost in proportion to the number of cards. The time of the exchanges does not fall, and it takes a growing part of the step as the group grows. The computation itself also has losses. FlashMLA, the attention routine with which vLLM reads the FP8 cache of DeepSeek V3.2, pads the heads of a card to 64. The authors of the recipe therefore advise against splitting the model over eight cards. For the Hopper generation, to which H200 belongs, they prefer groups of two.<a class="src" data-source="vllm-deepseek-v32-recipe" href="https://github.com/vllm-project/recipes/blob/main/models/deepseek-ai/DeepSeek-V3.2.yaml" target="_blank" rel="noreferrer">vLLM, DeepSeek V3.2 recipe</a> With four cards each one has 32 heads, and part of this loss remains. The recipe also covers earlier versions of the server, so the difference has to be measured on version 0.36.0.</p>
+
+<div class="warn"><b>Common mistake</b>Adding as many cards to the tensor group as the missing memory requires. Five H200 NVL cards would hold the weight files, but 128 heads do not divide by five, and the server ends its start-up with an error.</div>
+
+<h3 id="s-10-3"><span class="num">10.3</span>Pipeline parallelism</h3>
+
+<dl class="def">
+<dt>Pipeline parallelism <span class="en">(PP)</span></dt>
+<dd>Splitting a model by layers. Each group of cards stores several consecutive layers as a whole and passes its result to the next group.</dd>
+<dt>Stage <span class="en">(of a pipeline)</span></dt>
+<dd>A group of cards with its share of the layers.</dd>
+<dt>Micro-batch <span class="en">(part of a batch)</span></dt>
+<dd>The part of the simultaneous requests that passes through the stages together. While the second stage works on one micro-batch, the first works on the next.</dd>
+<dt>Bubble <span class="en">(idle stage)</span></dt>
+<dd>Time during which a stage waits for work, because there are fewer micro-batches than stages or because their durations differ.</dd>
+</dl>
+
+<p>Only the hidden state of the last layer of a stage travels between the stages. In DeepSeek V3.2 it has 7,168 values of two bytes, about 14 KB per token. The transfer happens once per pass through the model, while tensor parallelism makes the cards exchange data twice in each of the 61 layers.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 398" role="img" aria-label="On the left a layer is split over four cards: each stores a quarter of every layer and part of the cache, and the cards add up their results twice per layer. On the right two cards store the whole layers of their stage and pass the state on once per pass" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <text x="24" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Tensor parallelism, 4 cards</text>
+  <text x="500" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Pipeline parallelism, 2 stages</text>
+  <rect x="24" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="71" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 1</text>
+  <rect x="35" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="130" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="177" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 2</text>
+  <rect x="141" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="236" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="283" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 3</text>
+  <rect x="247" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="342" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="389" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 4</text>
+  <rect x="353" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <path d="M28 107 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 143 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 179 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 215 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <text x="24" y="296" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">on each card: a share of every layer</text>
+  <text x="24" y="312" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">some attention heads and their cache</text>
+  <text x="24" y="340" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Exchange: two all-reduces in every layer</text>
+  <text x="24" y="358" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">122 exchanges per pass for 61 layers</text>
+  <rect x="500" y="44" width="160" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="580" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 1</text>
+  <rect x="516" y="80" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="516" y="116" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="516" y="152" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="516" y="188" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="516" y="236" width="128" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="516" y="236" width="64" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="580" y="226" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">layers 1–31</text>
+  <rect x="696" y="44" width="160" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="776" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">card 2</text>
+  <rect x="712" y="80" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="712" y="116" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="712" y="152" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="712" y="188" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="712" y="236" width="128" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="776" y="236" width="64" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="776" y="226" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">layers 32–61</text>
+  <path d="M644 125 H678 V161 H710" fill="none" stroke="var(--sE)" stroke-width="1.6" marker-end="url(#ar10a)"/>
+  <text x="500" y="296" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">on each card: the layers of one stage</text>
+  <text x="500" y="312" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">as a whole, and their cache</text>
+  <text x="500" y="340" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Exchange: one state between the stages</text>
+  <text x="500" y="358" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">once per pass</text>
+  <rect x="24" y="376" width="12" height="12" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="42" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">weights on the card</text>
+  <rect x="180" y="376" width="12" height="12" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="198" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">KV cache on the card</text>
+  <path d="M352 382 H384" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)"/>
+  <text x="392" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">exchange between cards</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Tensor parallelism divides every layer and needs exchanges in every layer, so it depends on fast links. Pipeline parallelism divides the list of layers and passes the state on once, so it suits a slow network. The cache is drawn for a model whose cache is divided by heads.</figcaption>
+</figure>
+
+<p>A pipeline does not speed up the answer to a single request. A token passes the stages in turn, and only one of them works on it at any moment. Two stages of four cards process one request at the speed of four cards. Throughput grows because the second stage serves other requests in the meantime. The authors of GPipe proposed cutting a batch into micro-batches to keep all stages busy.<a class="src" data-source="gpipe" href="https://arxiv.org/abs/1811.06965" target="_blank" rel="noreferrer">GPipe, 2018</a></p>
+
+<p>The vLLM scheduler keeps at least as many batches in flight as the pipeline has stages.<a class="src" data-source="vllm-pp-batches" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> It cuts long prompts into portions so that every stage has work.<a class="src" data-source="vllm-pp-microbatch" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/pp_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, pp_utils.py</a> With a single request in the system, half of the cards are still idle during decode. A pipeline therefore makes sense under a steady stream of requests.</p>
+
+<p>The layers are shared out evenly between the stages, but their number does not always divide. vLLM gives 31 layers to the first stage and 30 to the second, because the last stage also performs the closing computations of the model.<a class="src" data-source="vllm-pp-layers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/distributed/utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, distributed/utils.py</a> The variable <code>VLLM_PP_LAYER_PARTITION</code> sets a different split. The slowest stage determines the speed of the pipeline, and the stage with less free memory limits the number of requests.</p>
+
+<p>The schemes combine. The vLLM documentation proposes tensor parallelism inside a node and pipeline parallelism between nodes, which is 4 × 2 for Orion.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, parallelism</a> The other option it gives is tensor parallelism over all eight cards.</p>
+
+<h3 id="s-10-4"><span class="num">10.4</span>MoE models and expert placement</h3>
+
+<dl class="def">
+<dt>Expert <span class="en">(in a MoE layer)</span></dt>
+<dd>One of many feed-forward blocks of the same shape in a layer. A token passes through only a few of them.</dd>
+<dt>Expert router <span class="en">(gate)</span></dt>
+<dd>A small matrix that scores all experts of the layer for a given token. The experts with the highest scores process the token.</dd>
+<dt>Shared expert <span class="en">(always used)</span></dt>
+<dd>An expert that every token passes through, whatever the router decides.</dd>
+<dt>Data parallelism <span class="en">(DP)</span></dt>
+<dd>Several copies of the same weights, each of which serves its own requests and stores its own cache.</dd>
+<dt>Expert parallelism <span class="en">(EP)</span></dt>
+<dd>Placing whole experts on cards. A token is sent to the cards that hold the experts chosen for it.</dd>
+</dl>
+
+<p>A MoE model stores far more weights than it reads for one token. Each of 58 layers of DeepSeek V3.2 has 256 experts and one shared expert, and the router chooses eight.<a class="src" data-source="deepseek-v32-config" href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json" target="_blank" rel="noreferrer">DeepSeek V3.2, config.json</a> Computing one token involves 37 billion parameters out of 671 billion.<a class="src" data-source="deepseek-v3-report-deploy" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3, technical report</a> That shortens prefill, whose duration depends on the number of operations (<a href="#s-1-4" data-secref="1.4">Section 1.4</a>).</p>
+
+<p>A decode step for a batch reads more, because different tokens choose different experts. If all choices are equally likely, one token reads <data data-kind="computed" data-ref="collective_cost">3%</data> of the experts, a batch of 64 tokens reads <data data-kind="computed" data-ref="collective_cost">87%</data>, and a batch of 128 reads <data data-kind="computed" data-ref="collective_cost">98%</data>. The memory has to hold all experts whatever the batch is. Cards are therefore chosen by the full size of the model, and they pay off only with many simultaneous requests.</p>
+
+<p>Experts can be split like an ordinary layer or placed whole. By default vLLM applies tensor parallelism to MoE layers, and every card holds a share of every expert. With <code>--enable-expert-parallel</code> each card receives experts of its own.<a class="src" data-source="vllm-expert-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/expert_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, expert parallelism</a></p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 404" role="img" aria-label="At the top each of eight experts is split over four cards. At the bottom each card stores two whole experts, while attention and the shared expert are present on every card; a token of the first card uses experts on the second and the fourth, and busy expert 2 has a second copy" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <text x="24" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Experts split like an ordinary layer</text>
+  <text x="24" y="208" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Whole experts: expert parallelism</text>
+  <rect x="24" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="36" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 1</text>
+  <rect x="38" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="38" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="46.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="59.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="59.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="67.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="81" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="81" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="89.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="102.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="102.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="110.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="124" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="124" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="132.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="145.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="145.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="153.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="167" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="167" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="175.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="188.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="188.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="196.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="24" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="36" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 1</text>
+  <rect x="38" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="76" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">attention</text>
+  <rect x="122" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="164" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">shared</text>
+  <rect x="38" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="57" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="84" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="103" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="236" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="248" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 2</text>
+  <rect x="250" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="250" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="258.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="271.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="271.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="279.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="293" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="293" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="301.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="314.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="314.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="322.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="336" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="336" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="344.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="357.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="357.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="365.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="379" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="379" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="387.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="400.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="400.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="408.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="236" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="248" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 2</text>
+  <rect x="250" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="288" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">attention</text>
+  <rect x="334" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="376" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">shared</text>
+  <rect x="250" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="269" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="296" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="315" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="448" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="460" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 3</text>
+  <rect x="462" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="462" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="470.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="483.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="483.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="491.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="505" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="505" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="513.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="526.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="526.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="534.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="548" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="548" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="556.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="569.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="569.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="577.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="591" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="591" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="599.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="612.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="612.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="620.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="448" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="460" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 3</text>
+  <rect x="462" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="500" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">attention</text>
+  <rect x="546" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="588" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">shared</text>
+  <rect x="462" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="481" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="508" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="527" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="660" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="672" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 4</text>
+  <rect x="674" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="674" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="682.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="695.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="695.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="703.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="717" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="717" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="725.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="738.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="738.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="746.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="760" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="760" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="768.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="781.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="781.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="789.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="803" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="803" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="811.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="824.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="824.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="832.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="660" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="672" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">card 4</text>
+  <rect x="674" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="712" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">attention</text>
+  <rect x="758" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="800" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">shared</text>
+  <rect x="674" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="693" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="720" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="739" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="766" y="300" width="38" height="26" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="785" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">copy of 2</text>
+  <path d="M52 282 V291 H303 V298" fill="none" stroke="var(--sE)" stroke-width="1.5" marker-end="url(#ar10b)"/>
+  <path d="M303 291 H679 V298" fill="none" stroke="var(--sE)" stroke-width="1.5" marker-end="url(#ar10b)"/>
+  <text x="24" y="168" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">a quarter of every expert on each card, no imbalance</text>
+  <text x="24" y="376" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">a token of card 1 chose experts 3 and 6: its state travels to cards 2 and 4 and back</text>
+  <text x="24" y="393" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">dashed: a redundant copy of a busy expert</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Split experts load the cards equally, but every card takes part in every exchange. Whole experts let the cards run attention for their own requests independently, and the load of a card then depends on the choices of the router.</figcaption>
+</figure>
+
+<p>Expert parallelism is usually combined with data parallelism. Every card stores a full copy of the attention weights and its own part of the experts. Attention needs no exchange, and one exchange per MoE layer remains: the states of the tokens travel to the experts and return. The cache of a request is stored on one card only, so the copying of the latent vector described in <a href="#s-10-2" data-secref="10.2">Section 10.2</a> disappears.</p>
+
+<p>This scheme has a price of its own. The weights of the attention and of the shared experts are repeated on every card. In MoE models all copies pass through the layers in lockstep, and a copy without requests runs empty passes along with the others.<a class="src" data-source="vllm-data-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/data_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, data parallelism</a> The requests also have to be distributed among the copies, which is the subject of <a href="#ch-11" data-secref="11">Chapter 11</a>.</p>
+
+<p>We now calculate the weights and the cache on one card for four schemes on eight cards. The memory share of 0.92 and the buffers of 1.5 GiB come from <a href="#s-2-5" data-secref="2.5">Section 2.5</a>. By default vLLM 0.36.0 stores the cache of this model in 16 bits. A comment in the file <code>config/cache.py</code> names FP8 as the default for it, but the code makes no such switch.<a class="src" data-source="vllm-models-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/model_executor/models/config.py" target="_blank" rel="noreferrer">vLLM 0.36.0, models/config.py</a> We switch the cache to FP8 with <code>--kv-cache-dtype fp8</code>. With the index of the sparse attention a row then takes 788 bytes per token in each layer instead of 1,284. The quality of the answers with such a cache is checked as in <a href="#ch-9" data-secref="9">Chapter 9</a>.<a class="src" data-source="vllm-flashmla-sparse" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/attention/backends/mla/flashmla_sparse.py" target="_blank" rel="noreferrer">vLLM 0.36.0, flashmla_sparse.py</a></p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to split a model over cards">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <p>The size of the weight files is divided by the number of cards. The calculation finds the smallest number of cards for which the quotient is below the memory of one card.</p>
+    <figure class="code" data-fold="0">
+  <figcaption><span class="file">naive_split.py</span></figcaption>
+  <pre><code>"""A naive split: the size of the weights is divided by the number of cards."""
+
+WEIGHTS_GB = 689.5      # the files of DeepSeek V3.2 in FP8
+CARD_GB = 141           # NVIDIA H200 NVL
+
+
+def share(cards: int) -&gt; float:
+    return WEIGHTS_GB / cards
+
+
+if __name__ == "__main__":
+    fewest = next(n for n in range(1, 100) if share(n) &lt; CARD_GB)
+    assert fewest == 5
+    for cards in (4, fewest, 8):
+        free = CARD_GB - share(cards)
+        print(f"cards: {cards}, weights per card {share(cards):.1f} GB, left over {free:.1f} GB")</code></pre>
+    </figure>
+    <p>By this calculation five cards are enough, with <data data-kind="computed" data-ref="naive_split">3.1 GB</data> left on each. One could buy a single card and put it into the second node.</p>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <p>The listing adds up the divided and the repeated parts of the weights from the fields of config.json, checks that the heads divide and gives the remaining memory to the cache. The module for multi-token prediction (MTP) is left out, because the server does not load it without speculative decoding.</p>
+    <figure class="code" data-fold="24">
+  <figcaption><span class="file">parallel_memory.py</span></figcaption>
+  <pre><code>"""Weights and cache of DeepSeek V3.2 on one card under different layouts."""
+from dataclasses import dataclass
+
+GB, GIB = 1000**3, 1024**3
+HIDDEN, LAYERS, DENSE, EXPERTS, HEADS, VOCAB = 7168, 61, 3, 256, 128, 129_280
+# Parameters of one layer. FP8 takes one byte per parameter, BF16 takes two.
+EXPERT = 3 * HIDDEN * 2048                              # three matrices of one expert
+DENSE_MLP = 3 * HIDDEN * 18_432                         # layers 0, 1 and 2 have no experts
+ATTENTION_SPLIT = 1536 * HEADS * 192 + 512 * HEADS * 256 + HEADS * 128 * HIDDEN
+ATTENTION_COPIED = HIDDEN * (1536 + 512 + 64) + 1536 * 64 * 128 + HIDDEN * (128 + 64)
+ROUTER = 2 * EXPERTS * HIDDEN                           # BF16
+TABLE = 2 * VOCAB * HIDDEN                              # embeddings or output matrix, BF16
+
+CARD = 141 * GB
+ROOM = CARD * 0.92 - 1.5 * GIB                          # share and buffers of Section 2.5
+CACHE_ROW = 656 + 132                                   # bytes per token and layer: MLA in FP8 and the index
+REQUEST = 6_300                                         # a request of network operations with its answer
+
+
+@dataclass(frozen=True)
+class Layout:
+    tp: int                                             # cards that share one layer
+    pp: int = 1                                         # stages of the pipeline
+    dp: int = 1                                         # copies of attention that share the experts
+
+    @property
+    def cards(self) -&gt; int:
+        return self.tp * self.pp * self.dp
+
+    def stages(self) -&gt; list[range]:
+        """Layers of the stages. vLLM gives no remainder to the last stage."""
+        first = -(-LAYERS // self.pp)
+        return [range(LAYERS)] if self.pp == 1 else [range(first), range(first, LAYERS)]
+
+    def weights(self, layers: range) -&gt; float:
+        """Bytes of weights on one card of the stage."""
+        if HEADS % self.tp:
+            raise ValueError(f"{HEADS} heads do not divide over {self.tp} cards")
+        dense = sum(i &lt; DENSE for i in layers)
+        moe = len(layers) - dense
+        split = len(layers) * ATTENTION_SPLIT + dense * DENSE_MLP + moe * EXPERT
+        split += TABLE * ((0 in layers) + (LAYERS - 1 in layers))
+        routed = moe * EXPERTS * EXPERT / (self.tp * self.dp)
+        return split / self.tp + routed + len(layers) * ATTENTION_COPIED + moe * ROUTER
+
+    def sequences(self) -&gt; int:
+        """Requests that fit the cache. With MLA every card stores the whole row."""
+        tokens = -(-REQUEST // 64) * 64                 # whole blocks of vLLM
+        room = [(ROOM - self.weights(s)) // (tokens * CACHE_ROW * len(s)) for s in self.stages()]
+        return self.dp * int(min(room))
+
+
+if __name__ == "__main__":
+    whole = Layout(1).weights(range(LAYERS))
+    print(f"weights without the MTP module: {whole / GB:.1f} GB, one expert: {EXPERT / 1e6:.1f} MB")
+    print(f"memory of a card for weights and cache: {ROOM / GIB:.1f} GiB")
+    try:
+        Layout(5).weights(range(LAYERS))
+    except ValueError as error:
+        print(error)
+    for layout in (Layout(8), Layout(4, pp=2), Layout(2, dp=4), Layout(1, dp=8)):
+        assert layout.cards == 8
+        size = [layout.weights(s) / GIB for s in layout.stages()]
+        text = " and ".join(f"{x:.1f}" for x in size)
+        print(f"TP {layout.tp} PP {layout.pp} DP {layout.dp}: weights {text} GiB, for the cache "
+              f"{ROOM / GIB - max(size):.1f} GiB, requests {layout.sequences()}")
+    row = CACHE_ROW * LAYERS / 1024
+    print(f"cache per token: {row:.1f} KiB, per request of {REQUEST} tokens: {row * REQUEST / 1024**2:.2f} GiB")</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="ATTENTION_COPIED = HIDDEN">line 10</span><p>vLLM does not divide the matrices that compress the input into the latent vector, nor the matrices of the index. Every card of the group holds a copy.</p></div>
+        <div><span class="at" data-anchor="if HEADS % self.tp">line 37</span><p>The test repeats the one in the server. For five cards it ends the calculation with an error.</p></div>
+        <div><span class="at" data-anchor="routed = moe * EXPERTS * EXPERT">line 43</span><p>All cards of a stage share the experts, both those of the tensor group and those of data parallelism.</p></div>
+        <div><span class="at" data-anchor="CACHE_ROW * len(s)">line 49</span><p>The cache covers the layers of the stage, and the number of cards does not enter the formula. This is the effect of MLA.</p></div>
+        <div><span class="at" data-anchor="return self.dp * int(min(room))">line 50</span><p>Copies of the attention store different requests, so their capacities add up. Stages store parts of the same requests, so the smaller one sets the limit.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The naive calculation compares only the weight files with the memory of a card. It misses that a model with 128 heads cannot be split over five cards, that some matrices are repeated on every card, and that the cache needs memory too.</p>
+    <p>For eight cards it promises <data data-kind="computed" data-ref="naive_split">54.8 GB</data> of free memory on each. The considered calculation subtracts the reserve and the buffers and leaves between <data data-kind="computed" data-ref="parallel_memory">24.6 GiB</data> and <data data-kind="computed" data-ref="parallel_memory">39.2 GiB</data> for the cache, depending on the scheme. Neither of them includes the time of the exchanges, which <a href="#s-10-6" data-secref="10.6">Section 10.6</a> calculates.</p>
+  </div>
+</div>
+
+<p>In the table TP, PP and DP stand for the number of cards in the tensor group, the number of stages and the number of attention copies. Weights and cache are given for one card. The number of requests covers all eight cards and requests of 6,300 tokens including the answer.</p>
+
+<div class="tw" data-kind="computed" data-ref="parallel_memory">
+<table>
+<thead><tr><th>Scheme</th><th>Weights</th><th>For the cache</th><th>Requests</th></tr></thead>
+<tbody>
+<tr><th scope="row">TP 8</th><td>80.1 GiB</td><td>39.2 GiB</td><td>138</td></tr>
+<tr><th scope="row">TP 4, PP 2</th><td>76.7 and 81.6 GiB</td><td>37.7 GiB</td><td>270</td></tr>
+<tr><th scope="row">TP 2, DP 4</th><td>86.3 GiB</td><td>33.0 GiB</td><td>464</td></tr>
+<tr><th scope="row">DP 8</th><td>94.7 GiB</td><td>24.6 GiB</td><td>688</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>TP 8 leaves the most free memory and holds the fewest requests. Every request takes space in the cache of all eight cards. Two stages store half of the layers each, and the number of requests almost doubles. Copies of the attention spend more memory on weights, but each request is stored in one group only. For an ordinary model whose cache is divided by heads the first two rows would be almost equal.</p>
+
+<h3 id="s-10-5"><span class="num">10.5</span>The network within a node and between nodes</h3>
+
+<dl class="def">
+<dt>NVLink</dt>
+<dd>Direct links between NVIDIA cards that bypass the processor and the bus of the node. In a node with H200 NVL cards a bridge joins two or four of them.</dd>
+<dt>NVLink Switch</dt>
+<dd>A switch that connects more cards over NVLink than a bridge can: eight in one server or 72 in an NVL72 rack.</dd>
+<dt>InfiniBand</dt>
+<dd>A network for compute clusters with adapters and switches of its own. Its adapters transfer data without involving the processor.</dd>
+<dt>Remote direct memory access <span class="en">(RDMA)</span></dt>
+<dd>A transfer from the memory of one node into the memory of another without copying by the operating system.</dd>
+<dt>RDMA over Converged Ethernet <span class="en">(RoCE)</span></dt>
+<dd>The same way of transferring data in an Ethernet network.</dd>
+<dt>GPUDirect RDMA</dt>
+<dd>The network adapter reads and writes the memory of a card directly, without an intermediate copy in the memory of the node.</dd>
+</dl>
+
+<p>The links between cards inside a node are much faster than the network between nodes. The NVLink bridge gives an H200 NVL card <data data-kind="cited" data-ref="nvidia-h200">900 GB/s</data>, and the PCIe bus of the fifth generation gives it <data data-kind="cited" data-ref="nvidia-h200">128 GB/s</data>.<a class="src" data-source="nvidia-h200" href="https://www.nvidia.com/en-us/data-center/h200/" target="_blank" rel="noreferrer">NVIDIA H200</a> The bridge for four cards is sold separately, so check for it in the specification of the node.<a class="src" data-source="lenovo-h200-nvl" href="https://lenovopress.lenovo.com/lp1944-nvidia-h200-141gb-gpu" target="_blank" rel="noreferrer">Lenovo, H200 NVL</a> Both figures add up two directions. In an exchange a card sends and receives at the same time, so the speed of one direction, half of the figure, determines the duration.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="collective_cost">
+<svg viewBox="0 0 880 412" role="img" aria-label="Two nodes of four cards. Inside a node an NVLink bridge connects the cards, 450 GB/s in one direction. The cards reach the network adapter over PCIe, 64 GB/s, and a network connects the nodes: 50 GB/s at 400 Gbit/s, 25 GB/s at 200 Gbit/s, 12.5 GB/s at 100 Gbit/s" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10c" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <rect x="24" y="40" width="376" height="176" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="38" y="62" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">node 1</text>
+  <rect x="130" y="78" width="56" height="116" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="158" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">bridge</text>
+  <text x="158" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">NVLink</text>
+  <path d="M116 98 H130 M116 174 H130 M186 98 H196 M186 174 H196" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="44" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="80" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 1</text>
+  <rect x="196" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="232" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 2</text>
+  <rect x="44" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="80" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 3</text>
+  <rect x="196" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="232" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 4</text>
+  <rect x="302" y="112" width="88" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/>
+  <text x="346" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">network</text>
+  <text x="346" y="147" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">adapter</text>
+  <rect x="34" y="70" width="244" height="132" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <path d="M278 135 H302" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="288" y="104" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">PCIe 5.0</text>
+  <rect x="480" y="40" width="376" height="176" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="494" y="62" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">node 2</text>
+  <rect x="586" y="78" width="56" height="116" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="614" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">bridge</text>
+  <text x="614" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">NVLink</text>
+  <path d="M572 98 H586 M572 174 H586 M642 98 H652 M642 174 H652" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="500" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="536" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 5</text>
+  <rect x="652" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="688" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 6</text>
+  <rect x="500" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="536" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 7</text>
+  <rect x="652" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="688" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">card 8</text>
+  <rect x="758" y="112" width="88" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/>
+  <text x="802" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">network</text>
+  <text x="802" y="147" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">adapter</text>
+  <rect x="490" y="70" width="244" height="132" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <path d="M734 135 H758" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="744" y="104" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">PCIe 5.0</text>
+  <path d="M346 158 V236 H802 V158" fill="none" stroke="var(--sE)" stroke-width="1.6" marker-end="url(#ar10c)" marker-start="url(#ar10c)"/>
+  <text x="574" y="231" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">network between nodes</text>
+  <text x="24" y="272" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Speed in one direction, bars to scale</text>
+  <text x="24" y="302" font-family="Inter,sans-serif" font-size="12" fill="currentColor">NVLink, per card</text>
+  <rect x="250" y="290" width="517.5" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="775.5" y="302.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">450 GB/s</text>
+  <text x="24" y="326" font-family="Inter,sans-serif" font-size="12" fill="currentColor">PCIe 5.0 x16, per card</text>
+  <rect x="250" y="314" width="73.6" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="331.6" y="326.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">64 GB/s</text>
+  <text x="24" y="350" font-family="Inter,sans-serif" font-size="12" fill="currentColor">network 400 Gbit/s, per node</text>
+  <rect x="250" y="338" width="57.5" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="315.5" y="350.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">50 GB/s</text>
+  <text x="24" y="374" font-family="Inter,sans-serif" font-size="12" fill="currentColor">network 200 Gbit/s, per node</text>
+  <rect x="250" y="362" width="28.75" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="286.75" y="374.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">25 GB/s</text>
+  <text x="24" y="398" font-family="Inter,sans-serif" font-size="12" fill="currentColor">network 100 Gbit/s, per node</text>
+  <rect x="250" y="386" width="14.375" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="272.375" y="398.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">12.5 GB/s</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Even at <data data-kind="computed" data-ref="collective_cost">400 Gbit/s</data> data moves between the nodes nine times more slowly than over NVLink, and four cards share that connection. Frequent exchanges are therefore kept inside the node.</figcaption>
+</figure>
+
+<p>Network speed is quoted in gigabits per second and card speed in gigabytes, so the first is divided by eight. An adapter of <data data-kind="cited" data-ref="nvidia-connectx7">400 Gbit/s</data> transfers <data data-kind="cited" data-ref="nvidia-connectx7">50 GB/s</data>.<a class="src" data-source="nvidia-connectx7" href="https://docs.nvidia.com/networking/display/connectx7vpi/introduction" target="_blank" rel="noreferrer">NVIDIA ConnectX-7</a> We assume one such adapter in every Orion node and look at other configurations in <a href="#s-10-6" data-secref="10.6">Section 10.6</a>.</p>
+
+<p>New generations of NVLink widen the gap. The vendor states <data data-kind="cited" data-ref="nvidia-nvlink">1,800 GB/s</data> per card for the Blackwell generation and, as a preliminary figure, <data data-kind="cited" data-ref="nvidia-nvlink">3,000 GB/s</data> for Vera Rubin.<a class="src" data-source="nvidia-nvlink" href="https://www.nvidia.com/en-us/data-center/nvlink/" target="_blank" rel="noreferrer">NVIDIA NVLink</a> In an NVL72 rack NVLink connects all 72 cards, and a model of this size can be split without using the ordinary network.</p>
+
+<p>Direct access of the adapter to the memory of a card requires both devices to be attached to the same PCIe root complex, that is, to one processor.<a class="src" data-source="nvidia-gpudirect-rdma" href="https://docs.nvidia.com/cuda/gpudirect-rdma/" target="_blank" rel="noreferrer">NVIDIA GPUDirect RDMA</a> If the path crosses the link between two processors, direct access may be very slow or unreliable, and the NVIDIA Collective Communications Library (NCCL) may then send the data through the memory of the node. When ordering a node, ask which slots the cards and the adapter occupy.</p>
+
+<h3 id="s-10-6"><span class="num">10.6</span>The cost of collective operations</h3>
+
+<dl class="def">
+<dt>Collective operation <span class="en">(between all cards of a group)</span></dt>
+<dd>An exchange in which all cards of a group take part. It ends when the last of them has done its share.</dd>
+<dt>All-gather <span class="en">(everyone obtains the whole)</span></dt>
+<dd>Every card sends its part of a vector and receives the complete vector.</dd>
+<dt>Reduce-scatter <span class="en">(a sum in parts)</span></dt>
+<dd>The vectors of all cards are added up, and each card receives its part of the sum. Followed by an all-gather, this operation gives an all-reduce.</dd>
+<dt>All-to-all <span class="en">(separate data for everyone)</span></dt>
+<dd>Every card sends every other card a portion of its own. This is how tokens reach the experts.</dd>
+</dl>
+
+<p>On NVIDIA cards the NCCL library performs these operations.<a class="src" data-source="nccl-collectives" href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html" target="_blank" rel="noreferrer">NCCL, collective operations</a> The time of an operation is the sum of latency and data transfer. The latency hardly depends on the volume, and the transfer time is the volume divided by the speed of the slowest link. In an all-reduce over a ring of <i>n</i> cards each card sends 2(<i>n</i> − 1) portions, and a portion is one <i>n</i>-th of the vector.</p>
+
+<p>Decode and prefill create exchanges of different sizes. A decode step for 64 requests adds up <data data-kind="computed" data-ref="collective_cost">0.92 MB</data>, one hidden state per request. Prefill of a 6,000-token prompt adds up <data data-kind="computed" data-ref="collective_cost">86 MB</data>, and as much again in every following exchange.</p>
+
+<p>The calculation below compares two schemes for Orion. The computing time comes from the bounds of <a href="#s-1-4" data-secref="1.4">Section 1.4</a>, the latencies come from the model by which NCCL itself picks an algorithm, and the speeds are the nominal ones.<a class="src" data-source="nccl-cost-model" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/src/tuning/cost_model.cc" target="_blank" rel="noreferrer">NCCL 2.32.7, cost_model.cc</a> We assume that in both schemes 128 requests are being answered at the same time. With TP 8 they form one batch, and with 4 × 2 they form two micro-batches of 64.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">collective_cost.py</span></figcaption>
+  <pre><code>"""How long the exchanges between cards take in one step of DeepSeek V3.2."""
+from dataclasses import dataclass
+
+STATE = 7168 * 2                        # bytes per token: the hidden state of a layer in BF16
+REDUCTIONS = 2 * 61                     # two all-reduces in every layer
+ALWAYS_READ, EXPERTS = 19.8e9, 653.9e9  # bytes of weights without experts, and of experts
+ACTIVE = 37e9                           # parameters take part in computing one token
+MEMORY, FP8 = 4_800e9, 1_670.5e12       # the H200 NVL card of Chapter 4
+BASE = 6.6e-6                           # start of an operation, NCCL 2.32.7 cost model
+
+
+@dataclass(frozen=True)
+class Link:
+    name: str
+    speed: float                        # bytes per second in one direction
+    hop: float                          # latency of one transfer, s
+
+
+NVLINK = Link("NVLink", 450e9, 0.6e-6)
+PCIE = Link("PCIe 5.0 x16", 64e9, 1.0e-6)
+NETWORKS = [Link(f"{ports} x {rate} Gbit/s", ports * rate / 8 * 1e9, 2.7e-6)
+            for ports, rate in ((1, 100), (1, 200), (1, 400), (4, 400))]
+
+
+def all_reduce(size: float, cards: int, inside: Link, between: Link | None = None) -&gt; float:
+    """A ring: 2(n - 1) transfers of size / n bytes. The slowest link sets the speed."""
+    hops = 2 * (cards - 1)
+    latency = BASE + hops * inside.hop
+    if between:                         # two nodes: two transfers use the network
+        latency += 2 * (between.hop - inside.hop)
+    return latency + hops * size / cards / (between or inside).speed
+
+
+def decode_read(batch: int) -&gt; float:
+    """Bytes of weights read by a step: some experts are chosen by no token."""
+    return ALWAYS_READ + EXPERTS * (1 - (1 - 8 / 256) ** batch)
+
+
+def wide(tokens: int, work: float, net: Link) -&gt; tuple[float, float]:
+    """TP 8: computation and exchanges, s."""
+    return work / 8, REDUCTIONS * all_reduce(tokens * STATE, 8, NVLINK, net)
+
+
+def staged(tokens: int, work: float, net: Link, inside: Link = NVLINK) -&gt; tuple[float, float]:
+    """TP 4 PP 2: the stages take turns, the state crosses the network once."""
+    hand_over = BASE + net.hop + tokens * STATE / net.speed
+    return work / 4, REDUCTIONS * all_reduce(tokens * STATE, 4, inside) + hand_over
+
+
+if __name__ == "__main__":
+    ACTIVE_ANSWERS, PROMPT, ANSWER = 128, 6_000, 300
+    prompt_work = 2 * ACTIVE * PROMPT / FP8
+    print("; ".join(f"{link.name}: {link.speed / 1e9:g} GB/s" for link in (NVLINK, PCIE, *NETWORKS)))
+    for net in NETWORKS:
+        print(net.name)
+        for name, layout, batches in (("TP 8", wide, 1), ("TP 4 PP 2", staged, 2)):
+            batch = ACTIVE_ANSWERS // batches
+            step, talk = layout(batch, decode_read(batch) / MEMORY, net)
+            prefill, prefill_talk = layout(PROMPT, prompt_work, net)
+            total, first = step + talk, prefill + prefill_talk
+            request = (first + ANSWER * total / batch) / batches
+            print(f"  {name}: decode {step * 1e3:.1f} + {talk * 1e3:.1f} = {total * 1e3:.1f} ms, exchanges take {talk / total:.0%}; "
+                  f"prefill {prefill * 1e3:.0f} + {prefill_talk * 1e3:.0f} = {first * 1e3:.0f} ms, exchanges take {prefill_talk / first:.0%}; "
+                  f"per request {request * 1e3:.0f} ms")
+    seen = "; ".join(f"{batch}: {(decode_read(batch) - ALWAYS_READ) / EXPERTS:.0%}" for batch in (1, 64, 128))
+    print(f"share of the experts read by a step with a batch of {seen}")
+    for inside in (NVLINK, PCIE):
+        one = all_reduce(64 * STATE, 4, inside), all_reduce(PROMPT * STATE, 4, inside)
+        print(f"{inside.name}: one all-reduce on four cards {one[0] * 1e6:.1f} µs in decode, "
+              f"{one[1] * 1e3:.2f} ms in prefill; per pass {REDUCTIONS * one[0] * 1e3:.1f} and {REDUCTIONS * one[1] * 1e3:.0f} ms")
+    net = NETWORKS[2]
+    one = all_reduce(128 * STATE, 8, NVLINK, net), all_reduce(PROMPT * STATE, 8, NVLINK, net)
+    print(f"{net.name}: one all-reduce on eight cards {one[0] * 1e6:.1f} µs in decode, {one[1] * 1e3:.2f} ms in prefill")
+    print(f"state of a prompt: {PROMPT * STATE / 1e6:.0f} MB; of a batch of 64: {64 * STATE / 1e6:.2f} MB")
+    assert all_reduce(PROMPT * STATE, 4, NVLINK) &lt; all_reduce(PROMPT * STATE, 4, PCIE)</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def all_reduce(size">line 25</span><p>If the group spans two nodes, the whole ring runs at the speed of the network between them. The fast links inside a node do not raise it.</p></div>
+    <div><span class="at" data-anchor="return ALWAYS_READ + EXPERTS">line 36</span><p>Attention, shared experts and the output matrix are read in full. The share of the other experts grows with the batch, as <a href="#s-10-4" data-secref="10.4">Section 10.4</a> explains.</p></div>
+    <div><span class="at" data-anchor="return work / 8, REDUCTIONS">line 41</span><p>The work is divided by eight cards, but all all-reduces cross the network.</p></div>
+    <div><span class="at" data-anchor="hand_over = BASE + net.hop">line 46</span><p>With 4 × 2 one state crosses the network per pass. A request goes through two stages in turn, so the work is divided by four cards only.</p></div>
+    <div><span class="at" data-anchor="request = (first + ANSWER * total">line 61</span><p>Server time per request. The pipeline works on two micro-batches at once, so the result is divided by their number.</p></div>
+  </div>
+</figure>
+
+<p>With a <data data-kind="computed" data-ref="collective_cost">400 Gbit/s</data> network the decode step is shorter under TP 8: <data data-kind="computed" data-ref="collective_cost">27.4 ms</data> against <data data-kind="computed" data-ref="collective_cost">32.3 ms</data> for 4 × 2. For the prefill of a 6,000-token prompt the order is reversed. TP 8 takes <data data-kind="computed" data-ref="collective_cost">403 ms</data>, of which exchanges make up <data data-kind="computed" data-ref="collective_cost">92%</data>, and 4 × 2 takes <data data-kind="computed" data-ref="collective_cost">104 ms</data>. The engineer waits almost four times as long for the first token.</p>
+
+<p>The table shows how the result depends on the network. The first two columns describe TP 8 and give the duration of a decode step and of prefill. The last two compare the server time for a whole request, that is, for prefill and an answer of 300 tokens.</p>
+
+<div class="tw" data-kind="computed" data-ref="collective_cost">
+<table>
+<thead><tr><th>Network of a node</th><th>Decode, TP 8</th><th>Prefill, TP 8</th><th>Request, TP 8</th><th>Request, 4 × 2</th></tr></thead>
+<tbody>
+<tr><th scope="row">100 Gbit/s</th><td>50.9 ms</td><td>1,505 ms</td><td>1,624 ms</td><td>131 ms</td></tr>
+<tr><th scope="row">200 Gbit/s</th><td>35.3 ms</td><td>770 ms</td><td>853 ms</td><td>129 ms</td></tr>
+<tr><th scope="row">400 Gbit/s</th><td>27.4 ms</td><td>403 ms</td><td>467 ms</td><td>128 ms</td></tr>
+<tr><th scope="row">4 × 400 Gbit/s</th><td>21.6 ms</td><td>127 ms</td><td>178 ms</td><td>127 ms</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The 4 × 2 scheme hardly depends on the speed of the network, because most of the exchanged volume stays inside the node. TP 8 comes close to it only when every card has a <data data-kind="computed" data-ref="collective_cost">400 Gbit/s</data> adapter of its own. For Orion we choose 4 × 2: it holds twice as many requests and, with a <data data-kind="computed" data-ref="collective_cost">400 Gbit/s</data> network, spends 3.6 times less server time on a request. If the prompts were short and the speed of the text were the main requirement, TP 8 on such a network would deserve a test.</p>
+
+<p>The NVLink bridge inside the node is needed as well. Without it the all-reduces of prefill would use the PCIe bus and take <data data-kind="computed" data-ref="collective_cost">247 ms</data> where NVLink takes <data data-kind="computed" data-ref="collective_cost">36 ms</data>. For decode the difference would be <data data-kind="computed" data-ref="collective_cost">4.2 ms</data> against <data data-kind="computed" data-ref="collective_cost">1.6 ms</data>.</p>
+
+<p>All these figures are lower bounds. Real exchanges are slower: NCCL itself plans with <data data-kind="cited" data-ref="nccl-topo">370.8 GB/s</data> per card of this generation where the nominal value is <data data-kind="computed" data-ref="collective_cost">450 GB/s</data>.<a class="src" data-source="nccl-topo" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/src/graph/topo.h" target="_blank" rel="noreferrer">NCCL 2.32.7, topo.h</a> The calculation also assumes fully occupied stages and a prefill done in one step, and it ignores the reuse of the cache, which shortens prefill (<a href="#ch-7" data-secref="7">Chapter 7</a>). The orders of magnitude are enough to choose a scheme, and the speed of the finished system is measured as in <a href="#ch-3" data-secref="3">Chapter 3</a>.</p>
+
+<p>The schemes with data parallelism hold more requests, but we keep them for the case that the load grows. They need an exchange over the network in each of the 58 MoE layers and a way to distribute requests among the copies. The duration of a step also depends in them on how the router has distributed the tokens.</p>
+
+<p>The groups of two cards that the recipe prefers can also be combined with four stages. The attention routine then loses less, and the cache holds even more requests. A request, however, passes four stages in turn with only two cards working on it at each, so its text appears noticeably more slowly. Our calculation leaves out the losses of the attention routine, so the load test compares 4 × 2 with this scheme.</p>
+
+<p>An exchange starts when the last card is ready for it. If the popular experts share one card, the others wait for it in every layer. DeepSeek also reports that one overloaded card slows the whole system.<a class="src" data-source="deepseek-infra-day6" href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md" target="_blank" rel="noreferrer">DeepSeek, inference system</a> The listing estimates this wait. It assumes an uneven choice of experts and compares placement by number with placement that takes the past load into account. Balancedness is the mean load of the cards divided by the maximum.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">expert_balance.py</span></figcaption>
+  <pre><code>"""Expert load imbalance: a step ends together with the busiest card."""
+import random
+from statistics import mean
+
+EXPERTS, CHOSEN, LAYERS = 256, 8, 58
+TOKENS = 4_096                              # tokens in one step
+SKEW = 0.5                                  # assumption: the share of an expert falls as 1 / place^0.5
+EXPERT_GIB = 3 * 7168 * 2048 / 1024**3
+
+
+def step_load(rng: random.Random, popularity: list[float]) -&gt; list[int]:
+    """How often the tokens of a step chose each expert."""
+    load = [0] * EXPERTS
+    for expert in rng.choices(range(EXPERTS), popularity, k=TOKENS * CHOSEN):
+        load[expert] += 1
+    return load
+
+
+def in_order(_: list[int], cards: int, copies: int) -&gt; list[list[int]]:
+    """Placement by number: with eight cards the first holds experts 0-31, the second 32-63."""
+    size = EXPERTS // cards
+    return [list(range(c * size, (c + 1) * size)) for c in range(cards)]
+
+
+def balanced(seen: list[int], cards: int, copies: int) -&gt; list[list[int]]:
+    """The busiest experts get copies, then every copy goes to the least loaded card."""
+    count = [1] * EXPERTS
+    for _ in range(copies):
+        count[max(range(EXPERTS), key=lambda e: seen[e] / count[e])] += 1
+    slots = (EXPERTS + copies) // cards
+    held: list[list[int]] = [[] for _ in range(cards)]
+    filled = [0.0] * cards
+    replicas = [e for e in range(EXPERTS) for _ in range(count[e])]
+    for e in sorted(replicas, key=lambda e: -seen[e] / count[e]):
+        card = min((c for c in range(cards) if len(held[c]) &lt; slots), key=lambda c: filled[c])
+        held[card].append(e)
+        filled[card] += seen[e] / count[e]
+    return held
+
+
+def balancedness(held: list[list[int]], load: list[int]) -&gt; float:
+    """Mean load of a card over the maximum. Copies share the load equally."""
+    count = [sum(card.count(e) for card in held) for e in range(EXPERTS)]
+    work = [sum(load[e] / count[e] for e in card) for card in held]
+    return mean(work) / max(work)
+
+
+if __name__ == "__main__":
+    print("cards; placement; copies; balancedness; waiting, %; memory per card, GiB")
+    results = {}
+    for cards, name, place, copies in ((8, "by number", in_order, 0), (8, "by load", balanced, 0),
+                                       (8, "by load", balanced, 32), (64, "by number", in_order, 0),
+                                       (64, "by load", balanced, 0), (64, "by load", balanced, 64)):
+        rng, ratios = random.Random(10), []
+        for _ in range(LAYERS):
+            popularity = [1 / place_number ** SKEW for place_number in range(1, EXPERTS + 1)]
+            rng.shuffle(popularity)
+            seen, now = step_load(rng, popularity), step_load(rng, popularity)
+            # The placement follows the past load and works on a new one.
+            ratios.append(balancedness(place(seen, cards, copies), now))
+        # Layers run in turn, so the waits of all layers add up.
+        slowdown = results[cards, place, copies] = mean(1 / r for r in ratios)
+        print(f"{cards}; {name}; {copies}; {1 / slowdown:.2f}; {(slowdown - 1) * 100:.0f}; {copies / cards * LAYERS * EXPERT_GIB:.1f}")
+    top = 1 / sum(1 / n ** SKEW for n in range(1, EXPERTS + 1))
+    print(f"the busiest expert takes {top:.1%} of the choices, a card of 64 takes on average {1 / 64:.1%}")
+    assert results[8, balanced, 0] &lt; results[8, in_order, 0] &lt; results[64, in_order, 0]
+    assert results[64, balanced, 64] &lt; results[64, balanced, 0]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="SKEW = 0.5">line 7</span><p>How uneven the choice is depends on the model and the requests. A production value comes from the log of the server. The value here is made up.</p></div>
+    <div><span class="at" data-anchor="count[max(range(EXPERTS)">line 29</span><p>The next copy goes to the expert with the most tokens per existing copy.</p></div>
+    <div><span class="at" data-anchor="if len(held[c]) &lt; slots">line 35</span><p>Every card has the same number of places, because the memory for weights is reserved at start-up.</p></div>
+    <div><span class="at" data-anchor="seen, now = step_load">line 58</span><p>The placement is built on one step and tested on another. A production balancer also relies on the past load.</p></div>
+  </div>
+</figure>
+
+<p>On eight cards with placement by number a step lasts <data data-kind="computed" data-ref="expert_balance">24%</data> longer than under equal load. Rearranging the experts cuts this loss to <data data-kind="computed" data-ref="expert_balance">4%</data> and costs no memory. With TP 4 × PP 2 and no expert parallelism there is no such loss, because every card holds a share of every expert.</p>
+
+<h3 id="s-10-7"><span class="num">10.7</span>Launching across nodes</h3>
+
+<p>vLLM is started on every node with the same command and a different node number. The node with number 0 is the head node. It accepts the requests and schedules the steps, while the other node runs with <code>--headless</code> and starts only the processes of its cards. The server version, the path to the model and the revision of the weights must be the same on both nodes.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, parallelism</a> Copy the weights to both nodes in advance, otherwise the start-up waits for 689.5 GB from external storage. The vLLM recipe for this model installs the DeepGEMM library separately, because it also covers earlier versions of the server.<a class="src" data-source="vllm-deepseek-v32-recipe" href="https://github.com/vllm-project/recipes/blob/main/models/deepseek-ai/DeepSeek-V3.2.yaml" target="_blank" rel="noreferrer">vLLM, DeepSeek V3.2 recipe</a> The vLLM 0.36.0 package already contains it.<a class="src" data-source="vllm-deepgemm-bundled" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/utils/deep_gemm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, deep_gemm.py</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">distributed_serve.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# One script for both Orion nodes: NODE_RANK=0 on the head node, NODE_RANK=1 on the other.
+set -eu
+
+# Exchanges use a dedicated network. ip addr and ibstat show the names of the interface and the adapter.
+export NCCL_SOCKET_IFNAME=eth1
+export NCCL_IB_HCA=mlx5_0
+# For the check only: the library logs the transport it has chosen.
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT,NET
+
+# The head node accepts requests. The other node only runs the processes of its cards.
+if [ "$NODE_RANK" = 0 ]; then
+  set -- --host 127.0.0.1 --port 8000
+else
+  set -- --headless
+fi
+
+vllm serve deepseek-ai/DeepSeek-V3.2 \
+  --revision a7e62ac04ecb2c0a54d736dc46601c5606cf10a6 \
+  --tokenizer-mode deepseek_v32 \
+  --distributed-executor-backend mp \
+  --nnodes 2 \
+  --node-rank "$NODE_RANK" \
+  --master-addr 192.0.2.10 \
+  --master-port 29501 \
+  --tensor-parallel-size 4 \
+  --pipeline-parallel-size 2 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --kv-cache-dtype fp8 \
+  "$@"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="NCCL_SOCKET_IFNAME=eth1">line 6</span><p>If a node has several interfaces, NCCL may pick one from which the other node cannot be reached, and the start-up hangs.</p></div>
+    <div><span class="at" data-anchor="--distributed-executor-backend mp">line 22</span><p>vLLM starts the processes itself, without a Ray cluster. With <code>--nnodes 2</code> on NVIDIA cards this is also the default, and the option states it explicitly.</p></div>
+    <div><span class="at" data-anchor="--master-addr 192.0.2.10">line 25</span><p>The address of the head node in the dedicated network. This one comes from the range reserved for documentation.</p></div>
+    <div><span class="at" data-anchor="--tensor-parallel-size 4">line 27</span><p>The number of cards in a node. Multiplied by the number of stages it must give the number of cards in both nodes.</p></div>
+    <div><span class="at" data-anchor="--max-num-seqs 128">line 30</span><p>The memory holds 270 requests of typical size. The limit matches the calculation of time and is raised after a load test.</p></div>
+  </div>
+</figure>
+
+<div class="warn"><b>Common mistake</b>Opening the ports used between the nodes to a shared network. vLLM sends the data between nodes without encryption, and its documentation requires an isolated network.<a class="src" data-source="vllm-multi-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, security</a> The API key does not protect these ports. Even on the port that accepts requests it covers only some paths, such as <code>/v1</code>.</div>
+
+<p>The network is checked before the server is started. The command <code>ibstat</code> shows the state and the rate of the adapter port, and <code>ib_write_bw</code> measures the speed between two nodes.<a class="src" data-source="nccl-net-troubleshooting" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/docs/userguide/source/troubleshooting/networking_troubleshooting.rst" target="_blank" rel="noreferrer">NCCL, network troubleshooting</a> Then a short script from the vLLM documentation, started on both nodes with <code>torchrun</code>, performs a single all-reduce. If it hangs, look for the cause in the drivers and the network.<a class="src" data-source="vllm-troubleshooting" href="https://docs.vllm.ai/en/v0.36.0/usage/troubleshooting/" target="_blank" rel="noreferrer">vLLM 0.36.0, troubleshooting</a></p>
+
+<p>After the start-up the log shows the transport. A line such as <code>via NET/IB/0/GDRDMA</code>, where 0 is the number of the adapter, means that the adapter accesses the memory of the cards directly. Without the ending <code>GDRDMA</code> the data passes through the memory of the node. A line with <code>via NET/Socket</code> means an ordinary TCP connection. The server works over it, but the exchanges are slower, and this is hard to notice without the log. Remove the debugging variables after the check, because the NCCL documentation advises against keeping them in production.<a class="src" data-source="nccl-env" href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html" target="_blank" rel="noreferrer">NCCL, environment variables</a> A server in a container needs the <code>IPC_LOCK</code> capability and access to <code>/dev/shm</code> for RDMA.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, parallelism</a></p>
+
+<p>Then compare the memory. The line <code>GPU KV cache size</code> reports how many tokens the cache holds, and the line <code>Maximum concurrency</code> converts them into requests of the maximum length. For Orion this maximum is 8,192 tokens, so the server will name a number below 270.</p>
+
+<p>The table lists three common failures and the first action for each.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>Symptom</th><th>Likely cause</th><th>First action</th></tr></thead>
+<tbody>
+<tr><th scope="row">The start-up hangs</th><td>the wrong interface is chosen or ports are closed</td><td>set <code>NCCL_SOCKET_IFNAME</code>, check the ports between the nodes</td></tr>
+<tr><th scope="row">Prefill takes far longer than calculated</th><td>the exchanges run over TCP</td><td>look for <code>NET/Socket</code> in the log, check the adapter port</td></tr>
+<tr><th scope="row">The server has stopped on both nodes</th><td>the process of one card has ended</td><td>find the first failure in the logs, restart both nodes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The two nodes form one replica and fail together. If the process of any card ends, vLLM stops the whole server. Uninterrupted operation needs a second replica of this kind, which means two more nodes. <a href="#s-12-5" data-secref="12.5">Section 12.5</a> describes how to start and replace a group of nodes in Kubernetes.</p>
+
+<h3 id="s-10-8" data-level="3"><span class="num">10.8</span>In depth: expert load imbalance</h3>
+
+<h4 data-level="3">When a new placement helps and when copies are needed</h4>
+
+<p data-level="3">An expert needs a copy when it alone loads a card above the average. In our example the most popular expert of a layer takes <data data-kind="computed" data-ref="expert_balance">3.3%</data> of the choices. With eight cards the average card receives an eighth of the load, and this expert fits into it. With 64 cards the average card receives <data data-kind="computed" data-ref="expert_balance">1.6%</data>, so the card with this expert is overloaded under any arrangement. The last column of the table shows how much memory the copies take on each card.</p>
+
+<div class="tw" data-kind="computed" data-ref="expert_balance" data-level="3">
+<table>
+<thead><tr><th>Cards</th><th>Placement</th><th>Copies per layer</th><th>Time lost</th><th>Memory</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>by number</td><td>0</td><td>24%</td><td>0.0 GiB</td></tr>
+<tr><th scope="row">8</th><td>by load</td><td>0</td><td>4%</td><td>0.0 GiB</td></tr>
+<tr><th scope="row">8</th><td>by load</td><td>32</td><td>3%</td><td>9.5 GiB</td></tr>
+<tr><th scope="row">64</th><td>by number</td><td>0</td><td>184%</td><td>0.0 GiB</td></tr>
+<tr><th scope="row">64</th><td>by load</td><td>0</td><td>151%</td><td>0.0 GiB</td></tr>
+<tr><th scope="row">64</th><td>by load</td><td>64</td><td>13%</td><td>2.4 GiB</td></tr>
+</tbody>
+</table>
+</div>
+
+<p data-level="3">On eight cards 32 copies reduce the loss by one percentage point and take more than a third of the memory that DP 8 leaves for the cache. On 64 cards one copy per card reduces the loss more than tenfold. Copies are therefore meant for large groups, and a small one starts with a new placement.</p>
+
+<h4 data-level="3">The load balancer in vLLM</h4>
+
+<p data-level="3">DeepSeek has published the algorithm of its expert parallelism load balancer (EPLB). It creates copies of the busiest experts and assigns them to cards, the heaviest first.<a class="src" data-source="deepseek-eplb" href="https://github.com/deepseek-ai/EPLB" target="_blank" rel="noreferrer">DeepSeek, EPLB</a> If the number of expert groups is divisible by the number of nodes, the algorithm first assigns the groups to nodes in order to reduce the traffic over the network.</p>
+
+<p data-level="3">vLLM turns it on with <code>--enable-eplb</code> together with <code>--enable-expert-parallel</code> and takes its settings in <code>--eplb-config</code>. By default the server considers the load of the last 1,000 steps and revises the placement every 3,000 steps.<a class="src" data-source="vllm-parallel-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/parallel.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/parallel.py</a> The field <code>num_redundant_experts</code> sets the number of copies per layer, and <code>log_balancedness</code> writes the balancedness to the log. This is the value to look at first: if it is close to one, copies will not pay off. The documentation puts one copy per card at <data data-kind="cited" data-ref="vllm-expert-parallel">2.4 GB</data> for DeepSeek V3, which agrees with our calculation.<a class="src" data-source="vllm-expert-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/expert_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, expert parallelism</a></p>
+
+<h4 data-level="3">What the publications report</h4>
+
+<p data-level="3">DeepSeek runs prefill in groups of four nodes. Each of the 32 cards holds eight experts of a layer and one copy, and the placement is renewed about every <data data-kind="cited" data-ref="deepseek-v3-report-deploy">10 minutes</data>. For decode the report describes 320 cards, where one expert occupies a whole card.<a class="src" data-source="deepseek-v3-report-deploy" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3, technical report</a> The fewer experts a card holds, the more easily one popular topic overloads single cards.</p>
+
+<p data-level="3">The authors of SGLang measured the effect of the balancer on a cluster of 96 H100 cards. The experts were spread over 32 cards for prefill and over 72 cards for decode. Prefill became <data data-kind="cited" data-ref="lmsys-large-scale-ep">1.49 times</data> faster and decode <data data-kind="cited" data-ref="lmsys-large-scale-ep">2.54 times</data> faster.<a class="src" data-source="lmsys-large-scale-ep" href="https://lmsys.org/blog/2025-05-05-large-scale-ep/" target="_blank" rel="noreferrer">LMSYS, 2025</a> These groups are four and nine times the size of Orion's, and the figures do not carry over to two nodes.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>Why does the cache hold half as many DeepSeek V3.2 requests under TP 8 as under TP 4 with two stages, although the number of cards is the same?</summary>
+<div class="ans"><p>The latent vector of MLA is not divided by heads, and every card of the tensor group stores it whole. Under TP 8 each card stores the cache of all 61 layers for every request. With two stages a card stores the cache of its own 30 or 31 layers only, so a request takes half the space on it.</p></div>
+</details>
+<details>
+<summary>A model fits one card, but the throughput is too low. Should it be split over two cards?</summary>
+<div class="ans"><p>Two replicas are the better choice. They double the throughput, spend no time on exchanges and fail independently. Splitting is justified when a single request needs a shorter step than one card can give, or when no memory is left for the cache.</p></div>
+</details>
+<details>
+<summary>After a move to new nodes the prefill of long prompts has become several times slower, and decode has hardly changed. What should be checked first?</summary>
+<div class="ans"><p>The transport of the exchanges between cards. In prefill every exchange carries tens of megabytes, so it is the first to suffer from a slow link. Look for <code>NET/Socket</code> in the NCCL log, then check the adapter port and the NVLink bridge inside the node.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>A model is split when it does not fit a smaller number of cards together with its cache. In all other cases replicas increase the throughput.</li>
+<li>Tensor parallelism shortens the step and needs two exchanges in every layer, so its group is kept inside a node with NVLink.</li>
+<li>Pipeline parallelism passes on one state per pass and suits the network between nodes. It does not speed up the answer to a single request.</li>
+<li>A MoE model occupies memory in full and reads a small part of it for one token. Experts can be split over the cards or placed whole, and in the second case the load of the cards may be uneven.</li>
+<li>On the two Orion nodes the 4 × 2 scheme holds 270 requests against 138 under TP 8 and, with a <data data-kind="computed" data-ref="collective_cost">400 Gbit/s</data> network, spends 3.6 times less time on a request.</li>
+<li>After the start-up, check the NCCL transport and the size of the cache in the log, and isolate the network between the nodes.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-2" data-secref="2">Chapter 2: calculating the weights and the cache</a>
+<a href="#ch-4" data-secref="4">Chapter 4: accelerator specifications</a>
+<a href="#ch-11" data-secref="11">Chapter 11: distributing requests and transferring the cache</a>
+<a href="#s-12-5" data-secref="12.5">Section 12.5: groups of nodes in Kubernetes</a>
+</p>
+</div>
+</section>

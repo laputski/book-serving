@@ -1,0 +1,907 @@
+<!-- ────────────────────────── CHAPTER 7 ────────────────────────── -->
+<section class="chapter" id="ch-7">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter seven</p>
+    <span class="strata" role="img" aria-label="Layers C and D: the model server and its scheduler, the KV cache and memory">
+      <i></i><i></i><i data-s="C"></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-7"><span class="num">7</span>Reusing the KV cache</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>estimate how much prefill a server repeats and how long that takes;</li>
+<li>explain how a server finds the common beginning of prompts by block hashes and by a tree;</li>
+<li>compose a prompt so that its beginning matches earlier ones, and check this in the metrics;</li>
+<li>calculate the link speed at which loading the cache is faster than recomputing it;</li>
+<li>separate the cache between tenants and estimate how many hits this costs.</li>
+</ul>
+</div>
+
+<h3 id="s-7-1"><span class="num">7.1</span>The task: a shared system prompt at Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Case CF4 · Orion Telecom</a></span>
+  <span class="tag">five business units</span>
+  <span class="tag">one fleet of models</span>
+  <span class="tag">costs by consumption</span>
+  <span>a telecom operator</span>
+</div>
+
+<p>Each business unit of Orion begins all its prompts in the same way. The company rules come first, followed by the instructions of the unit and the descriptions of the tools that the model may call. Only the end of the prompt differs, where a customer's question, an incident log or the history of a dialogue stands. A server that keeps nothing from earlier requests computes the same beginning every time.</p>
+
+<p>The case file does not say how much of a prompt the shared beginning takes, so we assume it. The prompt sizes come from <a href="#s-6-1" data-secref="6.1">Section 6.1</a>. The company rules take 320 tokens and are part of the shared beginning of every unit. The table gives the size of the prompt, the size of the shared beginning, its share, and the prefill time spent on it.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_prefix"><table>
+<thead><tr><th>Business unit</th><th>Prompt</th><th>Beginning</th><th>Share</th><th>Time</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>600</td><td>450</td><td>75%</td><td>27.6 ms</td></tr>
+<tr><th scope="row">enterprise</th><td>1,500</td><td>1,100</td><td>73%</td><td>67.4 ms</td></tr>
+<tr><th scope="row">home internet</th><td>900</td><td>650</td><td>72%</td><td>39.8 ms</td></tr>
+<tr><th scope="row">wholesale</th><td>2,500</td><td>1,700</td><td>68%</td><td>104.2 ms</td></tr>
+<tr><th scope="row">network operations</th><td>6,000</td><td>1,800</td><td>30%</td><td>110.3 ms</td></tr>
+</tbody></table></div>
+
+<p>If the units send equal numbers of requests, the shared beginnings make up <data data-kind="computed" data-ref="naive_prefix">49.6%</data> of all tokens. The times follow the step model of <a href="#s-6-1" data-secref="6.1">Section 6.1</a> for Qwen3 8B in FP8 (eight-bit floating point) on an NVIDIA L4. A step takes <data data-kind="computed" data-ref="ch-6/naive_static_batching">27.3 ms</data>, plus <data data-kind="computed" data-ref="ch-6/naive_static_batching">1.65 ms</data> for each sequence and <data data-kind="computed" data-ref="ch-6/naive_static_batching">61.3 ms</data> for every 1,000 tokens of prefill. An average request needs <data data-kind="computed" data-ref="naive_prefix">141 ms</data> of prefill, and the server spends <data data-kind="computed" data-ref="naive_prefix">70 ms</data> of that on a beginning it has already computed.</p>
+
+<p>This work delays more than the new request. Prefill runs in the same steps that generate the answers already under way, so less prefill shortens both the time to first token (TTFT) and the pauses in those answers. The number of decode steps does not change when the cache is reused.<a class="src" data-source="vllm-prefix-guide" href="https://docs.vllm.ai/en/v0.36.0/features/automatic_prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a></p>
+
+<h3 id="s-7-2"><span class="num">7.2</span>A block-based prefix cache</h3>
+
+<p>The computed beginning of a prompt can be used again because the keys and values of a token depend only on that token and on the tokens before it. If the first 450 tokens of two prompts are equal, the KV cache (key-value cache) of those tokens is equal too. The same fragment in the middle of two different prompts has no such property, since different tokens stand before it.</p>
+
+<dl class="def">
+<dt>Prefix</dt>
+<dd>A contiguous part of a prompt that starts with its first token.</dd>
+<dt>Prefix cache</dt>
+<dd>The KV cache of finished and running sequences in which the server looks up the beginning of a new prompt.</dd>
+<dt>Hit rate</dt>
+<dd>The number of prompt tokens taken from the cache divided by the number of all prompt tokens.</dd>
+</dl>
+
+<p>The simplest cache stores a result under a key that is the whole prompt. On the load of Orion it never hits. One hundred prompts with different questions contain 230,000 tokens, and each prompt differs from the others at least at its end. Meanwhile the equal beginnings are stored many times over. The entries take <data data-kind="computed" data-ref="naive_prefix">31.6 GiB</data>, while <data data-kind="computed" data-ref="naive_prefix">16.5 GiB</data> would be enough without the repeats.</p>
+
+<p>vLLM looks for matches in the blocks into which the KV cache is already divided (<a href="#s-6-5" data-secref="6.5">Section 6.5</a>). In version 0.36.0 a block holds 64 tokens by default.<a class="src" data-source="vllm-cache-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/cache.py</a> For every full block the server computes a hash of three parts: the hash of the previous block, the tokens of the block itself, and additional keys. The additional keys include the identifier of a LoRA adapter (low-rank adaptation, a small addition to the weights), the hashes of images, and a salt that a request may supply.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a></p>
+
+<dl class="def">
+<dt>Block hash</dt>
+<dd>The value by which the server finds a block. It includes the hash of the previous block and therefore describes all tokens from the start of the prompt to the end of this block.</dd>
+</dl>
+
+<p>The chain of hashes turns the search for a prefix into a series of table lookups. The server checks the hash of the first block, then the second, and stops at the first one that is missing. If two prompts differ in a single token, the block with that token and all blocks after it fail to match. The last block is not cached when it is only partly filled, so seven blocks, or 448 tokens, of the 450-token consumer beginning are reused.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to store the result of prefill">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">naive_prefix.py</span></figcaption>
+      <pre><code>"""A cache keyed by the whole prompt hits only when the prompt is repeated word for word."""
+PER_TOKEN = 0.0613                    # ms per prefill token, as in chapter 6
+KIB_PER_TOKEN = 144                   # KV cache of Qwen3 8B, chapter 2
+COMPANY = 320                         # rules shared by the whole company, tokens
+
+# Assumed load of Orion: the whole prompt and its beginning, which is the same in all
+# prompts of a business unit (company rules, instructions, tool descriptions).
+PROFILE = {"consumer": (600, 450), "enterprise": (1_500, 1_100),
+           "home internet": (900, 650), "wholesale": (2_500, 1_700),
+           "network operations": (6_000, 1_800)}
+
+
+def piece(name: str, length: int) -&gt; tuple[str, ...]:
+    """A fragment of a prompt: the same name means the same tokens."""
+    return tuple(f"{name}/{i}" for i in range(length))
+
+
+def prompt(unit: str, question: str) -&gt; tuple[str, ...]:
+    total, shared = PROFILE[unit]
+    return piece("company", COMPANY) + piece(unit, shared - COMPANY) + piece(f"{unit}, {question}", total - shared)
+
+
+class WholePromptCache:
+    def __init__(self) -&gt; None:
+        self.entries: dict[tuple[str, ...], str] = {}
+
+    def cached_tokens(self, tokens: tuple[str, ...]) -&gt; int:
+        if tokens in self.entries:
+            return len(tokens)
+        self.entries[tokens] = "KV cache of the whole prompt"
+        return 0
+
+
+if __name__ == "__main__":
+    for unit, (total, shared) in PROFILE.items():
+        print(f"{unit}: prompt {total:,}, shared beginning {shared:,}, own {total - shared:,}, "
+              f"repeated {shared / total:.0%}, prefill {total * PER_TOKEN:.1f} ms, "
+              f"of which repeated {shared * PER_TOKEN:.1f} ms")
+    cache = WholePromptCache()
+    requests = [prompt(unit, f"question {i}") for i in range(20) for unit in PROFILE]
+    hits = sum(cache.cached_tokens(tokens) for tokens in requests)
+    tokens = sum(map(len, requests))
+    repeated = 20 * sum(shared for _, shared in PROFILE.values())
+    distinct = len({token for request in requests for token in request})
+    print(f"{len(requests)} prompts, {tokens:,} tokens: hits {hits / tokens:.0%}, "
+          f"shared beginnings {repeated / tokens:.1%}")
+    print(f"prefill {tokens * PER_TOKEN / 1_000:.1f} s, repeated part {repeated * PER_TOKEN / 1_000:.1f} s, "
+          f"per prompt {repeated * PER_TOKEN / len(requests):.0f} ms of {tokens * PER_TOKEN / len(requests):.0f} ms")
+    print(f"the entries take {tokens * KIB_PER_TOKEN / 2**20:.1f} GiB, "
+          f"without repeats {distinct * KIB_PER_TOKEN / 2**20:.1f} GiB would do")
+    print(f"a prompt repeated word for word: {cache.cached_tokens(requests[0])} tokens from the cache")
+    assert hits == 0 and cache.cached_tokens(requests[0]) == 600</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="if tokens in self.entries">line 28</span><p>The key is the whole prompt. A different question at the end gives a different key, and nothing is found.</p></div>
+        <div><span class="at" data-anchor="distinct = len(">line 44</span><p>The number of distinct tokens shows how much memory the entries would need if each shared beginning were stored once.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">block_hash_cache.py</span></figcaption>
+      <pre><code>"""Prefix cache on blocks: a chain of hashes, reference counts, eviction of the least recently used."""
+import hashlib
+import random
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+
+BLOCK = 64                            # tokens, the default block size of vLLM 0.36.0
+CAPACITY = 1_341                      # cache blocks on an L4, chapter 6
+PER_TOKEN = 0.0613                    # ms per prefill token, chapter 6
+type Tokens = list[str]
+
+
+@dataclass
+class Block:
+    digest: bytes | None = None       # None: the block is not full and cannot be looked up
+    refs: int = 0
+
+
+class BlockCache:
+    def __init__(self, capacity: int = CAPACITY) -&gt; None:
+        self.blocks = [Block() for _ in range(capacity)]
+        self.by_hash: dict[bytes, int] = {}
+        self.free = OrderedDict.fromkeys(range(capacity))      # the head of the queue is evicted first
+
+    @staticmethod
+    def chain(tokens: Tokens, salt: str) -&gt; list[bytes]:
+        """The hash of a block includes the hash of the block before it, so it covers the whole prefix."""
+        parent, hashes = b"", []
+        for start in range(0, len(tokens) - BLOCK + 1, BLOCK):
+            extra = salt if start == 0 else ""
+            parent = hashlib.sha256(repr((parent, tokens[start:start + BLOCK], extra)).encode()).digest()
+            hashes.append(parent)
+        return hashes
+
+    def allocate(self, prompt: Tokens, answer: int, salt: str = "") -&gt; tuple[list[int], int] | None:
+        """The blocks of a sequence and the number of prompt tokens taken from the cache."""
+        tokens = prompt + [f"{prompt[-1]}, answer/{i}" for i in range(answer)]
+        hashes = self.chain(tokens, salt)
+        hit: list[int] = []
+        for digest in hashes[:(len(prompt) - 1) // BLOCK]:     # the last token is always computed
+            if digest not in self.by_hash:
+                break
+            hit.append(self.by_hash[digest])
+        new = -(-len(tokens) // BLOCK) - len(hit)
+        if new &gt; len(self.free) - sum(self.blocks[i].refs == 0 for i in hit):
+            return None
+        for i in hit:
+            self.blocks[i].refs += 1
+            self.free.pop(i, None)                             # in use again, must not be evicted
+        held = list(hit)
+        for key in [*hashes, None][len(hit):][:new]:
+            i, _ = self.free.popitem(last=False)
+            if (old := self.blocks[i].digest) is not None and self.by_hash.get(old) == i:
+                del self.by_hash[old]                          # eviction
+            self.blocks[i] = Block(key, refs=1)
+            if key is not None:
+                self.by_hash.setdefault(key, i)
+            held.append(i)
+        return held, len(hit) * BLOCK
+
+    def release(self, held: list[int]) -&gt; None:
+        for i in reversed(held):                               # the tail of a prefix is queued before its head
+            self.blocks[i].refs -= 1
+            if self.blocks[i].refs == 0:
+                self.free[i] = None
+                if self.blocks[i].digest is None:
+                    self.free.move_to_end(i, last=False)       # nothing to look up, reuse it first
+
+
+@dataclass
+class Request:
+    prompt: Tokens
+    answer: int
+    salt: str = ""
+
+
+def hit_rate(requests: list[Request], capacity: int = CAPACITY, replicas: int = 1, running: int = 8) -&gt; float:
+    """Share of prompt tokens taken from the cache; each replica holds `running` sequences."""
+    rng = random.Random(7)
+    copies = [(BlockCache(capacity), deque[list[int]]()) for _ in range(replicas)]
+    cached = 0
+    for r in requests:
+        cache, active = rng.choice(copies)
+        if len(active) == running:
+            cache.release(active.popleft())
+        while (got := cache.allocate(r.prompt, r.answer, r.salt)) is None:
+            cache.release(active.popleft())
+        active.append(got[0])
+        cached += got[1]
+    return cached / sum(len(r.prompt) for r in requests)
+
+
+def piece(name: str, length: int) -&gt; Tokens:
+    return [f"{name}/{i}" for i in range(length)]
+
+
+# Assumed load of Orion, as in naive_prefix: the whole prompt, its shared beginning, the answer.
+COMPANY = 320
+PROFILE = {"consumer": (600, 450, 80), "enterprise": (1_500, 1_100, 250),
+           "home internet": (900, 650, 120), "wholesale": (2_500, 1_700, 400),
+           "network operations": (6_000, 1_800, 300)}
+
+
+def questions(count: int = 400, first: str = "", shuffle: bool = False, salt: str = "") -&gt; list[Request]:
+    """Single questions: company rules, instructions, four tools, a part of their own."""
+    rng, result = random.Random(1), []
+    for n in range(count):
+        unit = list(PROFILE)[n % 5]
+        total, shared, answer = PROFILE[unit]
+        user = f"{unit}, employee {rng.randrange(20)}"
+        opening = {"": [], "time": piece(f"time {n}", 16), "name": piece(user, 16)}[first]
+        tool = (shared - COMPANY) // 8                         # tools take half of the instructions
+        order = rng.sample(range(4), 4) if shuffle else range(4)
+        tools = [token for k in order for token in piece(f"{unit}, tool {k}", tool)]
+        prompt = (opening + piece("company", COMPANY) + piece(unit, shared - COMPANY - 4 * tool) + tools
+                  + piece(f"question {n}", total - shared))
+        result.append(Request(prompt, answer, {"": "", "unit": unit, "employee": user}[salt]))
+    return result
+
+
+def dialogues(count: int, turns: int = 10, limit: int = 10**6, keep: float = 1.0) -&gt; list[Request]:
+    """Enterprise dialogues in turn; when the limit is exceeded, the oldest questions and answers are dropped."""
+    total, shared, answer = PROFILE["enterprise"]
+    history: list[list[Tokens]] = [[] for _ in range(count)]
+    result = []
+    for turn in range(turns):
+        for d, past in enumerate(history):
+            question = piece(f"dialogue {d}, question {turn}", total - shared)
+            size = shared + sum(map(len, past)) + len(question)
+            if size &gt; limit:
+                while past and shared + sum(map(len, past)) + len(question) &gt; keep * limit:
+                    past.pop(0)
+            prompt = piece("instructions", shared) + [t for p in past for t in p] + question
+            result.append(Request(prompt, answer))
+            past.append(question + [f"{question[-1]}, answer/{i}" for i in range(answer)])
+    return result
+
+
+def report(title: str, load: list[Request], capacity: int = CAPACITY, replicas: int = 1) -&gt; float:
+    rate = hit_rate(load, capacity, replicas)
+    prefill = sum(len(r.prompt) for r in load) * (1 - rate) / len(load)
+    print(f"{title}: hits {rate:.1%}, prefill per prompt {prefill:,.0f} tokens, {prefill * PER_TOKEN:.0f} ms")
+    return rate
+
+
+if __name__ == "__main__":
+    print(f"one block: {BLOCK * PER_TOKEN:.1f} ms of prefill, company rules: {COMPANY // BLOCK} blocks")
+    base = report("single questions", questions())
+    clock = report("  time of the request on the first line", questions(first="time"))
+    report("  name of the employee on the first line", questions(first="name"))
+    report("  tools in random order", questions(shuffle=True))
+    report("  a salt per business unit", questions(salt="unit"))
+    report("  a salt per employee", questions(salt="employee"))
+    report("  four replicas, random choice", questions(), replicas=4)
+    for count in (8, 16, 32, 64):
+        load = dialogues(count)
+        need = len({digest for r in load for digest in BlockCache.chain(r.prompt, "")})
+        print(f"dialogues {count}, blocks needed {need:,}, available {CAPACITY:,}")
+        small = report("  memory of the L4", load)
+        large = report("  ten times the memory", load, 10 * CAPACITY)
+    report("8 dialogues, four replicas, random choice", dialogues(8), replicas=4)
+    for title, limit, keep in (("no limit", 10**6, 1.0), ("limit 4,096, one question at a time", 4_096, 1.0),
+                               ("limit 4,096, down to half at once", 4_096, 0.5)):
+        report(f"8 dialogues of 20 questions, {title}", dialogues(8, 20, limit, keep), 10 * CAPACITY)
+    assert clock == 0 and base &gt; 0.48 and small &lt; large / 3</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="extra = salt if start == 0">line 30</span><p>The salt enters only the hash of the first block. Through the chain it changes the hashes of all later blocks.</p></div>
+        <div><span class="at" data-anchor="(len(prompt) - 1) // BLOCK">line 40</span><p>The last token of a prompt is always computed, so a prompt of exactly 640 tokens takes at most nine blocks from the cache.</p></div>
+        <div><span class="at" data-anchor="self.free.pop(i, None)">line 49</span><p>A block without references stays in the free queue and keeps its contents. A hit takes it out of the queue.</p></div>
+        <div><span class="at" data-anchor="for i in reversed(held)">line 62</span><p>Blocks are released from the end. The end of a long prefix is evicted before its beginning, which more requests need.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>Both caches store the same keys and values and differ in what they treat as the unit of lookup. The first compares whole prompts, the second compares them block by block from the start. The second therefore finds the common part of prompts with different endings and stores it once. Its price is the computation of hashes and the loss of the partial block. If prompts are repeated word for word, both caches save the server almost all of the prefill.</p>
+  </div>
+</div>
+
+<p>On 400 single questions with the same mix, the block cache reaches a hit rate of <data data-kind="computed" data-ref="block_hash_cache">48.5%</data>. The shared beginnings make up <data data-kind="computed" data-ref="naive_prefix">49.6%</data> of the tokens, and the gap consists of partial blocks and of the first computation of each beginning. The mean prefill of a request falls from <data data-kind="computed" data-ref="naive_prefix">141 ms</data> to <data data-kind="computed" data-ref="block_hash_cache">73 ms</data>.</p>
+
+<p>One block can belong to several sequences at once. The server keeps a reference count for it, which rises with every hit and falls when a sequence finishes. A block whose count reaches zero moves to the end of the queue of free blocks, but its contents and its hash stay in place. If a new request finds the block by its hash, the server takes it back from the queue and computes nothing.<a class="src" data-source="vllm-block-pool" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/block_pool.py" target="_blank" rel="noreferrer">vLLM 0.36.0, block_pool.py</a></p>
+
+<p>Eviction happens when a free block is needed. The server takes one from the head of the queue, where the blocks that have been unused for longest stand. This order is called LRU (least recently used). The blocks of one sequence join the queue from the end, so the last block of a prefix is evicted before the first.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a> Eviction concerns only blocks without references. When none are left, the server preempts a sequence, as described in <a href="#s-6-6" data-secref="6.6">Section 6.6</a>.</p>
+
+<p>The server computes the last token of a prompt even when everything matches. The first token of the answer is chosen from the output of the model for the last prompt token, and the cache does not contain that output. A hit is therefore limited to the length of the prompt minus one token. When a prompt consists entirely of cached blocks, vLLM recomputes the whole last block.<a class="src" data-source="vllm-kv-manager" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_manager.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_manager.py</a></p>
+
+<p>Prefix caching is on by default in vLLM 0.36.0 and corresponds to the option <code>--enable-prefix-caching</code>.<a class="src" data-source="vllm-cache-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/cache.py</a> The hash function is set by <code>--prefix-caching-hash-algo</code>, whose default is sha256. The alternative xxhash is not cryptographic. The documentation warns that with it the hashes of different blocks can coincide, which would expose another tenant's data on a shared server.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a> A shared server should stay with sha256.</p>
+
+<p>The hit rate is calculated from two counters. The increase of <code>vllm:prefix_cache_hits_total</code> over an interval is divided by the increase of <code>vllm:prefix_cache_queries_total</code>, and both count tokens. To see the hit of a single request, start the server with <code>--enable-prompt-tokens-details</code>. The field <code>usage.prompt_tokens_details.cached_tokens</code> of the response then holds the number of tokens taken from the cache.<a class="src" data-source="vllm-prefix-guide" href="https://docs.vllm.ai/en/v0.36.0/features/automatic_prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a></p>
+
+<div class="warn"><b>Common mistake</b>Judging the room for prefixes by the metric <code>vllm:kv_cache_usage_perc</code>. It counts cached blocks without references as free, so a low value does not mean that the prefixes fit in memory. A shortage shows in the hit rate, which falls as the number of simultaneous dialogues grows.</div>
+
+<h3 id="s-7-3"><span class="num">7.3</span>The prefix tree</h3>
+
+<p>SGLang keeps the same prefixes in a tree. The method is called RadixAttention, and its authors describe a cache in which the path from the root to a node corresponds to the beginning of a prompt.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> Prompts with a common beginning follow one path and part where the first different token appears.</p>
+
+<dl class="def">
+<dt>Prefix tree (radix tree)</dt>
+<dd>A tree in which each node corresponds to a fragment of one or many tokens. The common beginning of several prompts is stored in one node.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="radix_tree">
+<svg viewBox="0 0 880 372" role="img" aria-label="Four requests in two kinds of cache: on the left each request is cut into blocks of 64 tokens and the common first blocks come from the cache, on the right the same requests form a tree in which the company rules and the instructions of two business units are stored once" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Blocks of 64 tokens</text>
+  <text x="455" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Tree, edge length in tokens</text>
+  <path d="M428 12V344" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <text x="20" y="56" font-family="Inter,sans-serif" font-size="11" fill="currentColor">A: consumer, 600, from the cache 0</text>
+  <rect x="20" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="36" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="52" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="68" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="84" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="100" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="116" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="132" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="124" font-family="Inter,sans-serif" font-size="11" fill="currentColor">B: consumer, 600, from the cache 448</text>
+  <rect x="20" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="116" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="132" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="192" font-family="Inter,sans-serif" font-size="11" fill="currentColor">C: enterprise, 1,500, from the cache 320</text>
+  <rect x="20" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="116" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="132" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="180" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="196" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="212" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="228" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="244" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="260" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="276" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="292" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="308" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="324" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="340" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="356" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="372" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="388" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="260" font-family="Inter,sans-serif" font-size="11" fill="currentColor">D: enterprise, 1,500, from the cache 1,088</text>
+  <rect x="20" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="116" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="132" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="148" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="164" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="180" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="196" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="212" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="228" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="244" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="260" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="276" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="292" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="308" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="324" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="340" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="356" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="372" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="388" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <rect x="455" y="170" width="80" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="555" y="96" width="32.5" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="555" y="236" width="195" height="24" fill="var(--sD)" opacity=".85"/>
+  <path d="M535 182H545V108H555" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M545 182V248H555" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="607.5" y="56" width="37.5" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M587.5 108H597.5V68H607.5" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="607.5" y="50" font-family="Inter,sans-serif" font-size="11" fill="currentColor">A, 150</text>
+  <rect x="607.5" y="136" width="37.5" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M587.5 108H597.5V148H607.5" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="607.5" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor">B, 150</text>
+  <rect x="770" y="196" width="100" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M750 248H760V208H770" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="770" y="190" font-family="Inter,sans-serif" font-size="11" fill="currentColor">C, 400</text>
+  <rect x="770" y="276" width="100" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M750 248H760V288H770" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="770" y="270" font-family="Inter,sans-serif" font-size="11" fill="currentColor">D, 400</text>
+  <text x="455" y="209" font-family="Inter,sans-serif" font-size="11" fill="currentColor">company</text>
+  <text x="455" y="223" font-family="Inter,sans-serif" font-size="11" fill="currentColor">rules, 320</text>
+  <text x="591.5" y="89" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">consumer, 130</text>
+  <text x="555" y="229" font-family="Inter,sans-serif" font-size="11" fill="currentColor">enterprise, 780</text>
+  <text x="20" y="330" font-family="Inter,sans-serif" font-size="12" fill="currentColor">1,856 of 4,200 tokens come from the cache</text>
+  <text x="455" y="330" font-family="Inter,sans-serif" font-size="12" fill="currentColor">1,870 of 4,200 tokens come from the cache</text>
+  <rect x="20" y="350" width="13" height="13" fill="var(--sD)" opacity=".85"/>
+  <text x="40" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">from the cache or shared</text>
+  <rect x="220" y="350" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="240" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">computed for this request</text>
+  <rect x="440" y="350" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="460" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">partial block, never reused</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Four prompts arrive in the order A, B, C, D. On the left each cell is a block of 64 tokens. On the right the length of a rectangle is proportional to the number of tokens, and the filled nodes belong to several prompts. Prompt C reuses only the company rules, prompt D also reuses the instructions of its business unit.</figcaption>
+</figure>
+
+<p>The tree finds slightly more because a match may end between any two tokens. In the example it yields 1,870 of 4,200 tokens, while blocks of 64 tokens yield 1,856. The difference of 14 tokens is small, since the shared beginnings are longer than a block. The shorter the shared beginning, the more the partial block matters.</p>
+
+<p>The search starts at the root. The server picks a child by the first tokens of the remainder and compares the fragment of that node with the prompt. If the match ends inside the fragment, the node is split in two. The common beginning becomes the parent, and the rest becomes its child.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> In this way prompt B separated the consumer instructions from question A, although one node had held both until then.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">radix_tree.py</span></figcaption>
+  <pre><code>"""Prefix tree: an edge holds several tokens, nodes are split, only leaves are evicted."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from itertools import count
+
+BLOCK = 64                            # for comparison with the cache on blocks
+type Tokens = list[str]
+
+
+@dataclass
+class Node:
+    tokens: Tokens                    # the fragment between the parent and this node
+    parent: Node | None = None
+    children: dict[str, Node] = field(default_factory=dict)    # key: the first token of the fragment
+    refs: int = 0                     # how many running sequences hold the node
+    used: int = 0                     # when the node was last needed
+
+
+def common(a: Tokens, b: Tokens) -&gt; int:
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+class RadixTree:
+    def __init__(self, capacity: int) -&gt; None:
+        self.root, self.capacity, self.size, self.clock = Node([]), capacity, 0, count(1)
+
+    def match(self, tokens: Tokens) -&gt; tuple[Node, int]:
+        """The deepest node of the common prefix; a match that ends inside an edge splits the node."""
+        node, done, now = self.root, 0, next(self.clock)
+        while done &lt; len(tokens) and (child := node.children.get(tokens[done])):
+            length = common(child.tokens, tokens[done:])
+            if length &lt; len(child.tokens):
+                child = self.split(child, length)
+            child.used, node, done = now, child, done + length
+        return node, done
+
+    def split(self, node: Node, length: int) -&gt; Node:
+        """The common beginning becomes a new parent, the rest stays in the old node."""
+        assert node.parent is not None
+        top = Node(node.tokens[:length], node.parent, refs=node.refs, used=node.used)
+        node.parent.children[top.tokens[0]] = top
+        node.tokens, node.parent = node.tokens[length:], top
+        top.children[node.tokens[0]] = node
+        return top
+
+    def insert(self, tokens: Tokens) -&gt; int:
+        """Adds the missing remainder and returns the number of tokens found."""
+        node, done = self.match(tokens[:-1])                   # the last token is always computed
+        self.hold(node, +1)
+        self.evict(len(tokens) - done)
+        self.hold(node, -1)
+        rest = tokens[done:]
+        if rest[0] in node.children:                           # all but the last token was found
+            return done
+        node.children[rest[0]] = Node(rest, node, used=next(self.clock))
+        self.size += len(rest)
+        return done
+
+    def hold(self, node: Node | None, change: int) -&gt; None:
+        while node is not None:
+            node.refs, node = node.refs + change, node.parent
+
+    def nodes(self) -&gt; list[Node]:
+        found = [self.root]
+        for node in found:
+            found.extend(node.children.values())
+        return found[1:]
+
+    def evict(self, need: int) -&gt; None:
+        while self.size + need &gt; self.capacity:
+            leaves = [n for n in self.nodes() if not n.children and n.refs == 0]
+            victim = min(leaves, key=lambda n: n.used)
+            assert victim.parent is not None
+            del victim.parent.children[victim.tokens[0]]       # a parent left empty becomes a leaf itself
+            self.size -= len(victim.tokens)
+
+
+def piece(name: str, length: int) -&gt; Tokens:
+    return [f"{name}/{i}" for i in range(length)]
+
+
+def run(requests: list[Tokens], capacity: int, longest_first: bool = False) -&gt; float:
+    """Hit rate when the prompts wait in a queue and run one at a time."""
+    tree, queue, cached = RadixTree(capacity), list(requests), 0
+    while queue:
+        if longest_first:                                      # the longest cached prefix goes first
+            queue.sort(key=lambda r: -tree.match(r)[1])
+        cached += tree.insert(queue.pop(0))
+    return cached / sum(map(len, requests))
+
+
+if __name__ == "__main__":
+    company = piece("company", 320)
+    consumer, enterprise = company + piece("consumer", 130), company + piece("enterprise", 780)
+    four = {"A": consumer + piece("A", 150), "B": consumer + piece("B", 150),
+            "C": enterprise + piece("C", 400), "D": enterprise + piece("D", 400)}
+    tree = RadixTree(100_000)
+    found = {name: tree.insert(tokens) for name, tokens in four.items()}
+    blocks = {name: n // BLOCK * BLOCK for name, n in found.items()}
+    print(f"tokens in total {sum(map(len, four.values())):,}")
+    print("the tree found", found, "in total", f"{sum(found.values()):,}")
+    print("blocks found", blocks, "in total", f"{sum(blocks.values()):,}")
+    print("nodes of the tree", [len(n.tokens) for n in tree.nodes()], "tokens in memory", f"{tree.size:,}")
+
+    # Assumption: 12 incidents, 4 questions from engineers about the log of each, arriving interleaved.
+    rules = piece("network operations", 1_800)
+    incidents = [rules + piece(f"log {k}", 4_100) + piece(f"incident {k}, question {q}", 100)
+                 for q in range(4) for k in range(12)]
+    working_set = 1_800 + 12 * 4_100 + 48 * 100
+    print(f"48 questions about 12 incidents, {working_set:,} tokens without repeats")
+    for capacity in (24_000, 85_824):
+        fcfs, lpm = run(incidents, capacity), run(incidents, capacity, longest_first=True)
+        print(f"memory {capacity:,}: in order of arrival {fcfs:.1%}, longest prefix first {lpm:.1%}")
+
+    print("exercise: a question of 64 tokens; a miss processes prefix and question, a hit only the question")
+    for prefix in (512, 1_024, 2_048, 4_096, 8_192):
+        print(f"  prefix {prefix:,}: miss {prefix + 64:,}, hit 64, ratio {(prefix + 64) / 64:.0f}")
+    assert found == {"A": 0, "B": 450, "C": 320, "D": 1_100}</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="child = self.split(child, length)">line 34</span><p>The match ended inside a fragment, so the node is split at that point.</p></div>
+    <div><span class="at" data-anchor="top = Node(node.tokens[:length]">line 41</span><p>The new parent inherits the reference count of the old node. A sequence that holds the rest also holds the common beginning.</p></div>
+    <div><span class="at" data-anchor="leaves = [n for n in self.nodes()">line 72</span><p>Only leaves without references are candidates for eviction. A node with children cannot be removed, or their prefix would be broken.</p></div>
+    <div><span class="at" data-anchor="queue.sort(key=lambda r">line 88</span><p>The order is revised before every prompt, because the contents of the tree have changed.</p></div>
+  </div>
+</figure>
+
+<p>Only leaves are evicted from the tree. When memory runs out, the server picks the leaf without references that has been unused for longest, and a parent that loses its last child becomes a leaf itself.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> Shared beginnings therefore survive longer than the questions of single requests. Releasing blocks in reverse order gives vLLM the same result.</p>
+
+<p>The order of the queue also affects the hit rate. Suppose that engineers have asked 48 questions about 12 incidents, four about the log of each, and the questions arrived interleaved. The cache has room for 24,000 tokens, while all the prompts need 55,800 without repeats. In order of arrival, a log is evicted before the next question about it comes up, and the hit rate is <data data-kind="computed" data-ref="radix_tree">29.4%</data>. If the prompt with the longest cached prefix always goes first, the questions about one incident run one after another, and the rate rises to <data data-kind="computed" data-ref="radix_tree">80.6%</data>. When the whole cache memory of the L4 is available, both orders give the same result.</p>
+
+<p>SGLang calls this order lpm (longest prefix match) and enables it with <code>--schedule-policy lpm</code>. The default is fcfs (first come, first served).<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> The server does not sort a queue of more than 128 requests as a whole. It orders a batch of the first 64, or serves the queue in order of arrival if its estimate promises no gain.<a class="src" data-source="sglang-policy" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/schedule_policies/bounded_lpm.py" target="_blank" rel="noreferrer">SGLang 1.0.1, bounded_lpm.py</a> The authors of the method note that when requests are ordered by prefix length, one without matches may wait indefinitely.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> The lpm policy therefore suits batch processing, and for dialogue its worst TTFT should be checked first.</p>
+
+<p>The server of llama.cpp, build b13793, works differently. It compares a prompt with the contents of every idle slot and picks the slot whose common beginning covers the largest share of the prompt. That share must exceed the threshold <code>--slot-prompt-similarity</code> of 0.10. Otherwise the request gets an empty slot or, if there is none, the idle slot that has been unused for longest.<a class="src" data-source="llama-slot-sched" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-slot-sched.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-slot-sched.cpp</a> If the request would overwrite another dialogue or most of the slot, the server first saves the previous contents in host memory. The option <code>--cache-ram</code> limits this storage to 8,192 MiB by default.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>The table sums up the unit of lookup and the order of eviction in the three servers.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Server</th><th>Unit</th><th>Evicted first</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td>block, 64 tokens</td><td>the block without references that has been unused for longest</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td>page, 1 token</td><td>the leaf without references that has been unused for longest</td></tr>
+<tr><th scope="row">llama.cpp b13793</th><td>token within a slot</td><td>the oldest entry in host memory</td></tr>
+</tbody></table></div>
+
+<p>In practice the hits come from system prompts and dialogue history. During a month in Chatbot Arena the authors of SGLang observed a hit rate of <data data-kind="cited" data-ref="sglang-paper">52.4%</data> for one model and <data data-kind="cited" data-ref="sglang-paper">74.1%</data> for another, whose first-token latency fell by a factor of 1.7 on average.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> These values describe a public chat, and Orion has to measure the hit rate on its own requests.</p>
+
+<h3 id="s-7-4"><span class="num">7.4</span>What lowers the hit rate</h3>
+
+<p>The hit rate depends above all on how the application composes the prompt. Any change at the beginning makes everything after it useless to the cache. We repeated the calculation with 400 questions and changed one condition at a time. The table gives the hit rate and the mean prefill of a request.</p>
+
+<div class="tw" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Condition</th><th>Hit rate</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">same beginning</th><td>48.5%</td><td>73 ms</td></tr>
+<tr><th scope="row">time of the request on the first line</th><td>0.0%</td><td>142 ms</td></tr>
+<tr><th scope="row">employee's name on the first line</th><td>15.4%</td><td>120 ms</td></tr>
+<tr><th scope="row">tools in random order</th><td>40.3%</td><td>84 ms</td></tr>
+<tr><th scope="row">four replicas, random choice</th><td>47.1%</td><td>75 ms</td></tr>
+</tbody></table></div>
+
+<p>The exact time on the first line switches reuse off completely, because the first block of every prompt is unique. A date without the time changes once a day and costs one recomputation of the beginning per day. An employee's name leaves hits only between the requests of one person. The calculation assumes 20 employees in each unit.</p>
+
+<p>A random order of tools keeps the hits up to the first description that has moved. Such an order arises when the application builds the list from a set or from the replies of several services. The same happens when the order of keys in JSON changes. Tool descriptions should therefore be sorted and always serialised in the same way.</p>
+
+<p>The chat template determines where each part of the prompt ends up. The template of Qwen3 8B places the tool descriptions after the text of the system message, inside the same block. A time in the system message therefore invalidates the tools as well. The same template removes the reasoning of the model from all answers before the user's last question.<a class="src" data-source="qwen3-chat-template" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json" target="_blank" rel="noreferrer">Qwen3 8B, tokenizer_config.json</a> In the next prompt the cache of an answer with reasoning matches only up to where the reasoning started, and the answer has to be processed again.</p>
+
+<p>The ordering rule follows from how the cache works. Arrange the parts of a prompt from the most stable to the most variable:</p>
+
+<ol>
+<li>the company rules, common to all;</li>
+<li>the instructions of the business unit;</li>
+<li>the tool descriptions in a fixed order;</li>
+<li>the documents that the whole dialogue refers to;</li>
+<li>the history of the dialogue, which only grows at its end;</li>
+<li>the time, the user's name and the new question.</li>
+</ol>
+
+<p>The history of a dialogue helps the cache as long as its beginning stays the same. Each new prompt contains the previous prompt and answer, so only the last question is computed. When the history exceeds its limit, applications often drop the oldest question and its answer. From then on, everything after the system prompt shifts with each new question. In the traces of one company such truncation lowered the hit rate from roughly <data data-kind="cited" data-ref="lmcache-paper">85%</data> to <data data-kind="cited" data-ref="lmcache-paper">45%</data>.<a class="src" data-source="lmcache-paper" href="https://arxiv.org/abs/2510.09665" target="_blank" rel="noreferrer">LMCache, 2025</a></p>
+
+<p>It is better to truncate the history rarely and in large pieces. In our calculation eight enterprise dialogues of 20 questions run with a limit of 4,096 tokens and enough memory for all of them. If one question is removed at a time, the hit rate is <data data-kind="computed" data-ref="block_hash_cache">39.1%</data> and a request needs <data data-kind="computed" data-ref="block_hash_cache">121 ms</data> of prefill. If the prompt is cut to half the limit whenever it exceeds the limit, the rate is <data data-kind="computed" data-ref="block_hash_cache">82.5%</data> and prefill takes <data data-kind="computed" data-ref="block_hash_cache">27 ms</data>. In exchange, the model sees a shorter history on average. Without a limit the hit rate is higher still, <data data-kind="computed" data-ref="block_hash_cache">94.3%</data>, but the prompt grows with every question.</p>
+
+<p>The cache also loses its value when the working set does not fit in memory. The working set is all the blocks that will be needed again. On an L4 there are 1,341 blocks for the cache (<a href="#s-6-5" data-secref="6.5">Section 6.5</a>). In the table, enterprise dialogues of ten questions are served in turn. The columns give the number of simultaneous dialogues, the size of the working set in blocks, the hit rate and the mean prefill of a request.</p>
+
+<div class="tw" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Dialogues</th><th>Blocks</th><th>Hit rate</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>793</td><td>89.9%</td><td>27 ms</td></tr>
+<tr><th scope="row">16</th><td>1,569</td><td>70.0%</td><td>81 ms</td></tr>
+<tr><th scope="row">32</th><td>3,121</td><td>34.3%</td><td>178 ms</td></tr>
+<tr><th scope="row">64</th><td>6,225</td><td>26.2%</td><td>200 ms</td></tr>
+</tbody></table></div>
+
+<p>With 64 dialogues the history is evicted before the user asks the next question, and hardly anything but the shared beginning stays in the cache. With ten times the memory, the hit rate for the same number of dialogues is <data data-kind="computed" data-ref="block_hash_cache">90.2%</data>. The missing memory can be found outside the card, as <a href="#s-7-5" data-secref="7.5">Section 7.5</a> shows.</p>
+
+<p>Several replicas of a server keep separate caches. For short questions this hardly matters, because the shared beginnings of the five units soon appear on every replica. For dialogues a random choice of replica is expensive. The hit rate of eight dialogues falls from <data data-kind="computed" data-ref="block_hash_cache">89.9%</data> to <data data-kind="computed" data-ref="block_hash_cache">60.5%</data> on four replicas, since only one of them holds the last answer of a dialogue. Choosing a replica by the contents of its cache is the subject of <a href="#s-11-2" data-secref="11.2">Section 11.2</a>.</p>
+
+<h3 id="s-7-5"><span class="num">7.5</span>Offloading the cache beyond the accelerator</h3>
+
+<p>A block that is evicted from the memory of the card can be kept elsewhere and loaded at the next hit. Host memory, a local drive and the memory of other nodes hold more than the card but transfer data more slowly. The working set of 64 dialogues from the previous section takes <data data-kind="computed" data-ref="offload_tiers">58.7 GB</data>. It does not fit on an L4, whereas the memory of a server usually has room for it.</p>
+
+<dl class="def">
+<dt>Offloading</dt>
+<dd>Moving blocks of the KV cache from the memory of the card to a slower storage tier, from which they can be loaded back.</dd>
+</dl>
+
+<p>Loading pays off when it is faster than recomputing. A token takes 147,456 bytes in the cache (<a href="#ch-2" data-secref="2">Chapter 2</a>), and 1,000 tokens of prefill on an L4 take <data data-kind="computed" data-ref="ch-6/naive_static_batching">61.3 ms</data>. Dividing the size of the cache by the time to compute it gives a break-even point of <data data-kind="computed" data-ref="offload_tiers">2.4 GB/s</data>, or <data data-kind="computed" data-ref="offload_tiers">19 Gbit/s</data>. Over a faster link the prefix is loaded, over a slower one it is recomputed. The length of the prefix does not enter this threshold, because both times are proportional to it.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="offload_tiers">
+<svg viewBox="0 0 880 330" role="img" aria-label="Time to load a prefix of 4,096 tokens from each storage tier on the same scale as the time to recompute it: on an L4 computing takes longer than loading from host memory, over a 100 Gbit/s network and from the drive, on an H200 NVL it takes longer only than loading from host memory" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="69" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">card memory</text>
+  <text x="20" y="84" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">cache already there</text>
+  <path d="M260 60V82" fill="none" stroke="var(--sD)" stroke-width="1.8"/>
+  <text x="304.4" y="75" font-family="Inter,sans-serif" font-size="12" fill="currentColor">nothing to load</text>
+  <text x="20" y="113" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">host memory</text>
+  <text x="20" y="128" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">32 GB/s</text>
+  <rect x="260" y="104" width="18.9" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="304.4" y="119" font-family="Inter,sans-serif" font-size="12" fill="currentColor">18.9 ms</text>
+  <text x="20" y="157" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">network, 100 Gbit/s</text>
+  <text x="20" y="172" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12.5 GB/s</text>
+  <rect x="260" y="148" width="48.3" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="316.3" y="163" font-family="Inter,sans-serif" font-size="12" fill="currentColor">48.3 ms</text>
+  <text x="20" y="201" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">local drive</text>
+  <text x="20" y="216" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6.8 GB/s</text>
+  <rect x="260" y="192" width="88.8" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="356.8" y="207" font-family="Inter,sans-serif" font-size="12" fill="currentColor">88.8 ms</text>
+  <text x="20" y="245" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">network, 10 Gbit/s</text>
+  <text x="20" y="260" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1.25 GB/s</text>
+  <rect x="260" y="236" width="483.2" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="751.2" y="251" font-family="Inter,sans-serif" font-size="12" fill="currentColor">483.2 ms</text>
+  <path d="M296.4 22V272" fill="none" stroke="var(--sE)" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <text x="302.4" y="32" font-family="Inter,sans-serif" font-size="12" fill="currentColor">H200 NVL: compute, 36.4 ms</text>
+  <path d="M511.1 22V272" fill="none" stroke="var(--sE)" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <text x="517.1" y="32" font-family="Inter,sans-serif" font-size="12" fill="currentColor">L4: compute, 251.1 ms</text>
+  <path d="M260 272H780" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <path d="M260 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="260" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <path d="M360 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="360" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <path d="M460 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="460" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <path d="M560 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="560" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">300</text>
+  <path d="M660 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="660" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">400</text>
+  <path d="M760 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="760" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">500</text>
+  <text x="260" y="316" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">time to load a prefix of 4,096 tokens, ms</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Time to load a prefix of 4,096 tokens, which is <data data-kind="computed" data-ref="offload_tiers">604 MB</data>. The dashed lines show how long recomputing takes on two cards. Loading pays off if the bar ends to the left of the line. The speed of host memory is given for the L4. The bus of the H200 NVL is twice as fast, and loading takes <data data-kind="computed" data-ref="offload_tiers">9.4 ms</data>.</figcaption>
+</figure>
+
+<p>The link speeds come from hardware specifications. For the bus of the L4 NVIDIA states <data data-kind="cited" data-ref="nvidia-l4-page">64 GB/s</data>.<a class="src" data-source="nvidia-l4-page" href="https://www.nvidia.com/en-us/data-center/l4/" target="_blank" rel="noreferrer">NVIDIA L4</a> This is the sum of both directions, so half of it is available for loading. The Samsung PM9A3 drive reads sequentially at up to <data data-kind="cited" data-ref="samsung-pm9a3">6.8 GB/s</data>.<a class="src" data-source="samsung-pm9a3" href="https://semiconductor.samsung.com/ssd/datacenter-ssd/pm9a3/" target="_blank" rel="noreferrer">Samsung PM9A3</a> The speed of the network is converted from gigabits a second. These are upper bounds, and real loading takes longer.</p>
+
+<p>On an L4, loading beats computing from every tier except the <data data-kind="computed" data-ref="offload_tiers">10 Gbit/s</data> network. The prefix arrives from host memory in <data data-kind="computed" data-ref="offload_tiers">18.9 ms</data> and is computed in <data data-kind="computed" data-ref="offload_tiers">251.1 ms</data>. A faster card leads to a different conclusion. The H200 NVL performs almost seven times as many FP8 operations a second, and its break-even point is <data data-kind="computed" data-ref="offload_tiers">16.6 GB/s</data>. Of the tiers considered here, only host memory is faster than computing on that card. The more powerful the card, the faster the link that offloading needs.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">offload_tiers.py</span></figcaption>
+  <pre><code>"""Load a prefix or recompute it: a comparison by the speed of the link."""
+from dataclasses import dataclass
+
+BYTES_PER_TOKEN = 147_456             # KV cache of Qwen3 8B, 16 bits, chapter 2
+L4_PREFILL = 0.0613                   # ms per token, chapter 6
+START_DELAY = 10.0                    # assumption: lookup, opening a file, queueing, ms
+
+
+@dataclass(frozen=True)
+class Card:
+    name: str
+    prefill: float                    # ms per token
+    host: float                       # GB/s from host memory to the card, one direction
+
+
+@dataclass(frozen=True)
+class Tier:
+    name: str
+    bandwidth: float                  # GB/s = 10^9 bytes a second
+
+
+# Prefill is bound by compute, so its time is inverse to the FP8 rate (242 and 1,670.5 trillion ops a second).
+CARDS = (Card("L4", L4_PREFILL, 64 / 2), Card("H200 NVL", L4_PREFILL * 242 / 1_670.5, 128 / 2))
+OTHERS = (Tier("network 100 Gbit/s", 100 / 8), Tier("drive", 6.8), Tier("network 10 Gbit/s", 10 / 8))
+
+
+def load_ms(tokens: int, tier: Tier) -&gt; float:
+    return tokens * BYTES_PER_TOKEN / (tier.bandwidth * 1e9) * 1e3
+
+
+def break_even(card: Card) -&gt; float:
+    """The link speed in GB/s at which loading and computing take the same time."""
+    return BYTES_PER_TOKEN / (card.prefill * 1e-3) / 1e9
+
+
+def shortest(card: Card, tier: Tier) -&gt; float:
+    """The prefix from which loading pays off when it has a fixed delay."""
+    gain = card.prefill - load_ms(1, tier)
+    return START_DELAY / gain if gain &gt; 0 else float("inf")
+
+
+if __name__ == "__main__":
+    prefix = 4_096
+    print(f"prefix {prefix:,} tokens, {prefix * BYTES_PER_TOKEN / 1e6:.0f} MB")
+    for card in CARDS:
+        tiers = (Tier("host memory", card.host), *OTHERS)
+        speed = break_even(card)
+        print(f"{card.name}: compute {prefix * card.prefill:.1f} ms, "
+              f"break-even {speed:.1f} GB/s or {speed * 8:.0f} Gbit/s")
+        for tier in tiers:
+            loaded = load_ms(prefix, tier)
+            pays = shortest(card, tier)
+            print(f"  {tier.name}, {tier.bandwidth:.4g} GB/s: load {loaded:.1f} ms, "
+                  + ("never pays off" if pays == float("inf") else f"pays off from {pays:,.0f} tokens"))
+            assert (loaded &lt; prefix * card.prefill) == (tier.bandwidth &gt; speed)
+
+    # 64 dialogues of block_hash_cache: blocks of the working set, prefill tokens per prompt.
+    needed, recomputed, unavoidable = 6_225, 3_264, 433
+    host = Tier("host memory", CARDS[0].host)
+    moved = load_ms(recomputed - unavoidable, host)
+    print(f"the working set of 64 dialogues is {needed * 64 * BYTES_PER_TOKEN / 1e9:.1f} GB, "
+          f"1 GB holds {1e9 / BYTES_PER_TOKEN:,.0f} tokens")
+    print(f"a prompt without offloading {recomputed * L4_PREFILL:.0f} ms, with host memory "
+          f"{unavoidable * L4_PREFILL:.0f} + {moved:.0f} = {unavoidable * L4_PREFILL + moved:.0f} ms")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="L4_PREFILL * 242 / 1_670.5">line 23</span><p>The prefill speed of the H200 NVL is scaled from its compute rate. This is an assumption, and we have no measurement on that card.</p></div>
+    <div><span class="at" data-anchor="return BYTES_PER_TOKEN / (card.prefill">line 33</span><p>The break-even point depends on the model through the cache size per token and on the card through its prefill speed.</p></div>
+    <div><span class="at" data-anchor="return START_DELAY / gain">line 39</span><p>A fixed delay is recovered only by a prefix that is long enough. On a link slower than the break-even point it is never recovered.</p></div>
+  </div>
+</figure>
+
+<p>Short prefixes are not worth loading, because every load has a fixed delay for the lookup and the start of the transfer. If we assume a delay of <data data-kind="computed" data-ref="offload_tiers">10 ms</data>, loading from the drive to an L4 pays off from 252 tokens. SGLang applies a similar rule and starts loading from external storage when more than 256 tokens are found there.<a class="src" data-source="sglang-hicache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hicache_design.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, HiCache</a></p>
+
+<p>For the 64 dialogues of Orion on one L4, host memory recovers almost the whole gain. Without offloading a request needs <data data-kind="computed" data-ref="offload_tiers">200 ms</data> of prefill. With offloading only the new tokens are computed, in <data data-kind="computed" data-ref="offload_tiers">27 ms</data>, and the rest of the history is loaded in <data data-kind="computed" data-ref="offload_tiers">13 ms</data>. The accelerator can also serve other sequences during loading, which disturbs their answers less than prefill does.</p>
+
+<p>The table lists the offloading tools available for the pinned versions of the servers. For each it states where the blocks are kept and what enables the tool.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Tool</th><th>Where it stores</th><th>Enabled by</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM, built-in offloading</th><td>host memory, files, object storage</td><td><code>--kv-offloading-size</code>, files and storage through <code>--kv-transfer-config</code></td></tr>
+<tr><th scope="row">LMCache</th><td>a separate LMCache server</td><td><code>--kv-offloading-backend lmcache</code></td></tr>
+<tr><th scope="row">Mooncake Store</th><td>shared memory and disks of the nodes</td><td><code>MooncakeStoreConnector</code></td></tr>
+<tr><th scope="row">SGLang HiCache</th><td>host memory, external storage</td><td><code>--enable-hierarchical-cache</code></td></tr>
+</tbody></table></div>
+
+<p>Offloading is off by default in vLLM 0.36.0. The option <code>--kv-offloading-size</code> sets the amount of host memory in gibibytes and enables the built-in mechanism.<a class="src" data-source="vllm-config-offload" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> Blocks are copied asynchronously. Files and object storage are attached through <code>--kv-transfer-config</code> as a second tier behind host memory, and an NVIDIA card can also exchange blocks with files directly through GPUDirect Storage.<a class="src" data-source="vllm-kv-offloading" href="https://docs.vllm.ai/en/v0.36.0/features/kv_offloading_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, KV Offloading</a> With LMCache the same option merely switches offloading on. A separate process owns the cache, and its size is set in the configuration of that process.<a class="src" data-source="vllm-config-offload" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a></p>
+
+<p>Mooncake Store joins the memory and disks of several nodes into a shared cache, so a prefix computed on one replica is available to the others. It needs a separate service, mooncake_master.<a class="src" data-source="vllm-mooncake-store" href="https://docs.vllm.ai/en/v0.36.0/features/mooncake_store_connector_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, MooncakeStoreConnector</a> The method comes from the system that serves the Kimi chat.<a class="src" data-source="mooncake-paper" href="https://arxiv.org/abs/2407.00079" target="_blank" rel="noreferrer">Mooncake, 2024</a> A shared cache is subject to the same break-even point, and for an L4 the network has to be faster than <data data-kind="computed" data-ref="offload_tiers">19 Gbit/s</data>.</p>
+
+<p>HiCache in SGLang 1.0.1 has three tiers. The first is the memory of the card, the second is host memory, and the third is external storage that several replicas can share. While the model computes one layer, the server loads the cache of the next, so the loading time partly overlaps with computation.<a class="src" data-source="sglang-hicache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hicache_design.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, HiCache</a> HiCache is off by default. The size of the second tier is set by <code>--hicache-ratio</code> relative to the memory set aside for the KV cache on the card, or by <code>--hicache-size</code> in gigabytes for the process of each card, and <code>--hicache-storage-backend</code> selects the storage.<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a></p>
+
+<p>NIXL (NVIDIA Inference Xfer Library) does not store a cache itself. It is a library that transfers data between the memory of cards, the memory of nodes and storage.<a class="src" data-source="nixl-readme" href="https://github.com/ai-dynamo/nixl/blob/v1.5.2/README.md" target="_blank" rel="noreferrer">NIXL 1.5.2</a> The built-in offloading of vLLM uses it to reach other nodes and object storage.<a class="src" data-source="vllm-kv-offloading" href="https://docs.vllm.ai/en/v0.36.0/features/kv_offloading_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, KV Offloading</a> Transferring the cache between replicas when prefill and decode are separated is covered in <a href="#s-11-5" data-secref="11.5">Section 11.5</a>.</p>
+
+<p>Dynamo's own block manager no longer serves this purpose. Version 1.8.0 removed its integrations with vLLM and TensorRT LLM.<a class="src" data-source="dynamo-180" href="https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0" target="_blank" rel="noreferrer">Dynamo 1.8.0, Release Notes</a> The documentation of that version tells users to enable offloading in the model server itself and names LMCache, the built-in mechanism of vLLM, FlexKV and HiCache.<a class="src" data-source="dynamo-offloading" href="https://github.com/ai-dynamo/dynamo/blob/v1.8.0/docs/fern/pages/kubernetes/kv-cache-offloading/overview.mdx" target="_blank" rel="noreferrer">Dynamo 1.8.0, KV Cache Offloading</a> Guides written for earlier versions may describe options that have been removed.</p>
+
+<p>Host memory is the place to start, since it needs no additional services. First compare the working set with the memory of the card. If the hit rate is close to what the composition of the prompts allows, offloading will add nothing. If it falls as the number of dialogues grows, enable host memory and watch the metrics <code>vllm:external_prefix_cache_queries_total</code> and <code>vllm:external_prefix_cache_hits_total</code>.<a class="src" data-source="vllm-loggers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> Shared storage is needed when the same prefix arrives at different replicas and routing does not correct this.</p>
+
+<h3 id="s-7-6"><span class="num">7.6</span>Exercise: hit and miss</h3>
+
+<p>The test shows how TTFT depends on the length of the prefix when the prefix is in the cache and when it is not. We have not run it, so only the calculation is given below. A laptop and Qwen3 8B with Q4_K_M weights are enough. Start llama-server with one slot and with <code>--cache-ram 0</code>, which disables storage in host memory. Reuse of the prefix within a slot is on by default.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>Build each prompt from a prefix and a question of 64 tokens, and limit the answer to one token. Send the prompt as an array of tokens so that its length is exact. For a miss, begin the prefix with a different token from the previous one. For a hit, send one prefix twice with different questions and measure the second request. Alternate five prefix lengths and both cases in random order, and repeat each combination several times. The field <code>timings.cache_n</code> of the response reports how many tokens came from the cache, and <code>timings.prompt_n</code> how many were processed.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>The table gives the number of tokens that the server has to process in each case and the ratio of the two.</p>
+
+<div class="tw" data-kind="computed" data-ref="radix_tree"><table>
+<thead><tr><th>Prefix</th><th>Miss</th><th>Hit</th><th>Ratio</th></tr></thead>
+<tbody>
+<tr><th scope="row">512</th><td>576</td><td>64</td><td>9</td></tr>
+<tr><th scope="row">1,024</th><td>1,088</td><td>64</td><td>17</td></tr>
+<tr><th scope="row">2,048</th><td>2,112</td><td>64</td><td>33</td></tr>
+<tr><th scope="row">4,096</th><td>4,160</td><td>64</td><td>65</td></tr>
+<tr><th scope="row">8,192</th><td>8,256</td><td>64</td><td>129</td></tr>
+</tbody></table></div>
+
+<p>The calculation predicts that TTFT grows linearly with the length of the prompt on a miss and hardly depends on the prefix on a hit. The ratio of the two TTFT values will be smaller than in the table, because every request has a constant part. The model reads all its weights at least once, and the server parses the request and sends the answer. The prefill speed depends on your hardware, so we predict no values in milliseconds.</p>
+
+<p>Read the result in this order. First check that <code>timings.cache_n</code> equals the length of the prefix on a hit and zero on a miss. Then draw a straight line through the points of the misses. Its slope is the prefill time of one token, and its intercept is the constant part. If TTFT on a hit grows noticeably with the length of the prefix, look for the cause in the reading of a long cache during the step and in the preparation of the request. The slope also gives the break-even link speed for your hardware, as in <a href="#s-7-5" data-secref="7.5">Section 7.5</a>.</p>
+
+<h3 id="s-7-7" data-level="3"><span class="num">7.7</span>In depth: tenant isolation and the hash salt</h3>
+
+<h4 data-level="3">What a shared cache reveals</h4>
+<p data-level="3">A shared prefix cache discloses other people's prompts through the response time. A request whose beginning is cached receives its first token sooner, and a client can measure the difference. By sending guesses and comparing TTFT, the client learns whether the server has processed a prompt with that beginning. This is called a timing side channel.</p>
+<p data-level="3">The attack has been tested on real servers. On a local network with SGLang 0.3.0, researchers recognised a hit of a single token with a true positive rate of 0.99 and a false positive rate of 0.003, taking ten samples each time. They recovered parts of other people's system prompts token by token and needed 111 requests per token on average.<a class="src" data-source="early-bird" href="https://arxiv.org/abs/2409.20002" target="_blank" rel="noreferrer">Song et al., The Early Bird Catches the Leak, 2024</a> Another paper showed that blocks of 16 tokens can be recognised in vLLM 0.6.2.<a class="src" data-source="inputsnatch" href="https://arxiv.org/abs/2411.18191" target="_blank" rel="noreferrer">Zheng et al., InputSnatch, 2024</a> The developers of vLLM described this vulnerability in a security advisory in 2025 and rated its severity as low.<a class="src" data-source="vllm-cve-timing" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-4qjh-9fv9-r85r" target="_blank" rel="noreferrer">vLLM, GHSA-4qjh-9fv9-r85r</a></p>
+<p data-level="3">The size of a block changes the difficulty of the attack. When matches are found token by token, a guess can be extended by one token at a time. With blocks of 64 tokens the difference appears only if the whole block has been guessed. On an L4 one block shortens prefill by <data data-kind="computed" data-ref="block_hash_cache">3.9 ms</data>. A large block does not protect text that follows a known template in which only a name or a contract number is unknown.</p>
+
+<h4 data-level="3">The hash salt</h4>
+<p data-level="3">A cache salt separates the cache without separating the server. In vLLM 0.36.0 a request may contain the field <code>cache_salt</code>, a string of 1 to 1,024 characters.<a class="src" data-source="vllm-chat-protocol" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/openai/chat_completion/protocol.py" target="_blank" rel="noreferrer">vLLM 0.36.0, chat_completion/protocol.py</a> The server adds it to the additional keys of the first block.<a class="src" data-source="vllm-kv-utils" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_utils.py</a> The hashes of later blocks depend on the first, so requests with different salts do not find each other's blocks.</p>
+<p data-level="3">The salt must remain a secret. Anyone who knows another tenant's salt can test guesses again, so a random string is used in place of a name or number, for example 43 base64 characters, which is 256 bits. The vLLM documentation advises placing a gateway in front of the server that authenticates clients and binds the salt they send to their tenant. It warns that a process with a shared queue and cache does not isolate tenants fully.<a class="src" data-source="vllm-cache-salting" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> We recommend setting the salt at the gateway itself, so that a client cannot choose somebody else's. The trust boundaries of the server are covered in <a href="#s-16-2" data-secref="16.2">Section 16.2</a>.</p>
+<p data-level="3">SGLang 1.0.1 accepts a field of the same name.<a class="src" data-source="sglang-protocol" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/entrypoints/openai/protocol.py" target="_blank" rel="noreferrer">SGLang 1.0.1, openai/protocol.py</a> The salt is part of the key of a node, and requests with different salts go to different branches of the tree.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> The description of the llama.cpp server b13793 has no such field.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a> Tenants that must not share a cache are given separate processes there.</p>
+
+<h4 data-level="3">The price of separating the cache</h4>
+<p data-level="3">The price depends on where the boundary is drawn. The table repeats the calculation of <a href="#s-7-4" data-secref="7.4">Section 7.4</a> with a salt per business unit and per employee.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Salt</th><th>Hit rate</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">none</th><td>48.5%</td><td>73 ms</td></tr>
+<tr><th scope="row">per business unit</th><td>48.4%</td><td>73 ms</td></tr>
+<tr><th scope="row">per employee</th><td>15.5%</td><td>119 ms</td></tr>
+</tbody></table></div>
+
+<p data-level="3">A salt per business unit costs almost nothing. The units had only the company rules in common, five blocks, and these are now stored five times. A salt per employee costs two thirds of the hits, since the instructions of the unit are computed separately for each person. The loss is smaller when an employee holds long dialogues that repeat their own history.</p>
+<p data-level="3">The measured price depends on the model and the load. The authors of SafeKV separated the cache by user, and the TTFT of Llama 2 70B rose by <data data-kind="cited" data-ref="safekv">8.3%</data> to <data data-kind="cited" data-ref="safekv">38.9%</data>.<a class="src" data-source="safekv" href="https://arxiv.org/abs/2508.08438" target="_blank" rel="noreferrer">SafeKV, 2025</a> For Orion it is reasonable to start with a salt per business unit. A salt per employee is needed where prompts contain data that colleagues must not see. Fair sharing of capacity and quotas are not solved by a salt and are described in <a href="#ch-15" data-secref="15">Chapter 15</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>An application has added the user's name to the start of the system prompt. The hit rate fell from 48 to 15 per cent, although the name takes only a few tokens. Why, and how can this be fixed?</summary>
+<div class="ans"><p>The name entered the first block and changed its hash. The hash of each later block includes the hash of the previous one, so the instructions and tool descriptions stopped matching too, although their text is the same. Move the name to the end of the prompt, after the instructions, the tools and the history.</p></div>
+</details>
+<details>
+<summary>A server on an L4 handles eight dialogues with a high hit rate, which falls by more than a factor of three at 64. The cache usage metric stays low. What do you check, and what do you do?</summary>
+<div class="ans"><p>Compare the working set with the cache memory. The usage metric counts cached blocks without references as free and does not show the shortage. If the history of a dialogue is evicted before the next question, enable offloading to host memory. On an L4 this is faster than recomputing, because the bus exceeds the break-even point of <data data-kind="computed" data-ref="offload_tiers">2.4 GB/s</data>.</p></div>
+</details>
+<details>
+<summary>A team moves a server from an L4 to an H200 NVL and keeps offloading the cache to a local drive. What changes?</summary>
+<div class="ans"><p>Recomputing becomes almost seven times faster, while the drive stays the same. The break-even point rises to <data data-kind="computed" data-ref="offload_tiers">16.6 GB/s</data>, and reading at <data data-kind="computed" data-ref="offload_tiers">6.8 GB/s</data> becomes slower than computing. Move the offloaded cache to host memory, or disable offloading to the drive.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>Only the beginning of a prompt is reused. With the prompt sizes assumed for Orion it makes up about half of the prefill tokens.</li>
+<li>vLLM finds a prefix by a chain of hashes of full blocks, SGLang by a tree with the precision of one token. Both evict first what is not in use and has been idle for longest.</li>
+<li>Compose a prompt from the stable to the variable. The exact time on the first line brings the hit rate to zero, and truncating the history by one question at a time more than halves it.</li>
+<li>Offloading pays off if the link is faster than the cache size per token divided by its prefill time. For Qwen3 8B the break-even point is <data data-kind="computed" data-ref="offload_tiers">2.4 GB/s</data> on an L4 and <data data-kind="computed" data-ref="offload_tiers">16.6 GB/s</data> on an H200 NVL.</li>
+<li>When the hit rate falls as dialogues are added, compare the working set with the memory of the card and add host memory first.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-2" data-secref="2">Chapter 2: memory for the KV cache</a>
+<a href="#ch-6" data-secref="6">Chapter 6: cache blocks and preemption</a>
+<a href="#ch-11" data-secref="11">Chapter 11: cache-aware routing</a>
+<a href="#ch-15" data-secref="15">Chapter 15: multi-tenancy</a>
+</p>
+</div>
+
+</section>

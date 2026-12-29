@@ -1,0 +1,674 @@
+<!-- ────────────────────────── CHAPTER 17 ────────────────────────── -->
+<section class="chapter" id="ch-17">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Chapter seventeen</p><span class="strata" role="img" aria-label="Layers of the chapter: workload and service levels, security, tenants, cost"><i data-s="A"></i><i></i><i></i><i></i><i></i><i></i><i data-s="G"></i></span></div>
+  <h2 id="s-17"><span class="num">17</span>The cost of a token and the case for your own server</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>calculate the cost of a document and of a million tokens at the real utilisation;</li>
+<li>tell which costs fall when replicas are scaled down and which stay;</li>
+<li>compare your own cards, rented cards and a managed service on equal terms;</li>
+<li>find the volume from which your own cards become the cheaper option, or show that there is none;</li>
+<li>write a sizing report in which a manager can check every number.</li>
+</ul>
+</div>
+
+<h3 id="s-17-1"><span class="num">17.1</span>The task: a two-cent ceiling</h3>
+<div class="rec">
+  <span class="name"><a href="#s-g-2" data-secref="G.2">Case CF3 · Transkontinent Logistics</a></span>
+  <span class="tag">two cents per document</span>
+  <span class="tag">159,840 documents a day</span>
+  <span class="tag">Qwen3 8B on L4 cards</span>
+  <span>a freight carrier working in six countries</span>
+</div>
+
+<p>Processing one document at Transkontinent must cost no more than two cents. The limit applies to a document and not to a shipment. Under the assumption of <a href="#s-13-1" data-secref="13.1">Section 13.1</a> a shipment has four documents, so up to eight cents may be spent on it. The case does not name the currency, and we calculate in US cents.</p>
+
+<p>The load and the fleet come from Chapter 13. The model reads <b>159,840</b> documents a day, each with 1,500 tokens on input and 120 in the answer. One replica of Qwen3 8B occupies one L4 card and handles at most <data data-kind="computed" data-ref="ch-13/naive_autoscaler">1.62</data> documents per second within the time limit. With autoscaling the service uses <data data-kind="computed" data-ref="ch-13/scaling_signal">72.5</data> replica-hours a day. The ceiling then allows <data data-kind="computed" data-ref="token_cost">3,197</data> dollars a day, or about 1.17 million dollars a year.</p>
+
+<p>The company has three options: buy cards, rent machines with cards by the hour, or pay a managed service for tokens. Management wants to know which of them fits under the ceiling and which costs least. A useful answer shows where each number comes from, so we follow four rules.</p>
+<ul>
+<li>A price has a source and a date. We read all prices of this chapter on 29 December 2026.</li>
+<li>All amounts are in US dollars. Amounts in euros are converted at the reference rate of the European Central Bank for 28 December 2026, <data data-kind="cited" data-ref="ecb-reference-rate">1.0677</data> dollars per euro.<a class="src" data-source="ecb-reference-rate" href="https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml" target="_blank" rel="noreferrer">European Central Bank, euro reference rates</a></li>
+<li>A quantity without a source is called an assumption and is a named input of the listing. Replace it with your own value.</li>
+<li>We rented no cards for this book. The hourly prices are list prices, and the speeds are calculated by the model of <a href="#s-6-1" data-secref="6.1">Section 6.1</a>. That model gives an upper bound, so a real card is slower and a document on it costs more. <a href="#s-17-6" data-secref="17.6">Section 17.6</a> shows by how much.</li>
+</ul>
+
+<h3 id="s-17-2"><span class="num">17.2</span>What makes up the cost of a token</h3>
+
+<dl class="def">
+<dt>Depreciation</dt>
+<dd>The purchase price of equipment spread over the years of its use. We divide it into equal annual parts.</dd>
+<dt>Power usage effectiveness (PUE)</dt>
+<dd>The energy that a data centre draws divided by the energy that reaches its servers. The difference goes into cooling and electrical losses.</dd>
+<dt>Utilisation</dt>
+<dd>In this chapter, the documents actually processed divided by the number the paid replicas could process at their highest rate. The GPU utilisation of <a href="#s-13-2" data-secref="13.2">Section 13.2</a> is a different quantity and does not suit a cost calculation.</dd>
+</dl>
+
+<p>A cost calculation needs prices of equipment, energy and work. The table lists the cited ones.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Item</th><th>Price</th><th>Source</th></tr></thead>
+<tbody>
+<tr><th scope="row">L4 card, first shop</th><td data-kind="cited" data-ref="l4-price-sabrepc">$4,367</td><td>out of stock<a class="src" data-source="l4-price-sabrepc" href="https://www.sabrepc.com/900-2G193-0000-000-NVIDIA-S5891322" target="_blank" rel="noreferrer">SabrePC, 900-2G193-0000-000</a></td></tr>
+<tr><th scope="row">L4 card, second shop</th><td data-kind="cited" data-ref="l4-price-harddiskdirect">$5,560</td><td>in stock, from ten cards<a class="src" data-source="l4-price-harddiskdirect" href="https://harddiskdirect.com/900-2g193-0000-000-1705218.html" target="_blank" rel="noreferrer">Hard Disk Direct, 900-2G193-0000-000</a></td></tr>
+<tr><th scope="row">Server for four cards, without cards</th><td data-kind="cited" data-ref="puget-2u">$14,404</td><td>starting price<a class="src" data-source="puget-2u" href="https://www.pugetsystems.com/products/rackmount-servers/2u/" target="_blank" rel="noreferrer">Puget Systems, 2U servers</a></td></tr>
+<tr><th scope="row">Hour of a machine with one L4</th><td data-kind="cited" data-ref="aws-ec2-g6">$1.0064</td><td>Frankfurt, on demand<a class="src" data-source="aws-ec2-g6" href="https://aws.amazon.com/ec2/pricing/on-demand/" target="_blank" rel="noreferrer">AWS, EC2 on-demand pricing</a></td></tr>
+<tr><th scope="row">The same, another provider</th><td data-kind="cited" data-ref="gcp-g2-pricing">$0.7068</td><td>Iowa, on demand<a class="src" data-source="gcp-g2-pricing" href="https://cloud.google.com/products/compute/pricing/accelerator-optimized" target="_blank" rel="noreferrer">Google Cloud, accelerator-optimised machine pricing</a></td></tr>
+<tr><th scope="row">Electricity, kWh</th><td data-kind="cited" data-ref="eurostat-electricity">€0.18</td><td>EU average, first half of 2026<a class="src" data-source="eurostat-electricity" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/nrg_pc_205?format=JSON&amp;lang=en&amp;siec=E7000&amp;unit=KWH&amp;currency=EUR&amp;nrg_cons=MWH500-1999&amp;tax=X_VAT&amp;time=2026-S1" target="_blank" rel="noreferrer">Eurostat, nrg_pc_205</a></td></tr>
+<tr><th scope="row">Hour of work, information and communication</th><td data-kind="cited" data-ref="eurostat-labour-cost">€48.2</td><td>EU average, 2025<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Eurostat, lc_lci_lev</a></td></tr>
+</tbody></table></div>
+
+<p>These prices have limits of their own. The electricity price is for companies that use between 500 and 1,999 MWh a year and excludes recoverable taxes. The configurator of the server does not offer the L4, so its price only stands in for a suitable model. Ask your supplier for a server on which the L4 is approved. Our servers use far less electricity than the lower bound of the tariff, so the price applies only if they stand in a larger site. Where the table gives two prices of a card, the calculation takes the lower one, and the report in <a href="#s-17-6" data-secref="17.6">Section 17.6</a> shows the effect of the higher.</p>
+
+<p>The rest is assumed. The equipment serves four years. Repairs cost 5% of the purchase price a year. A place of one rack unit costs 100 dollars a month, and a server takes two. As in <a href="#s-4-5" data-secref="4.5">Section 4.5</a>, the server without its cards draws 300 W, and its power supply delivers 90% of what it takes in. A card always draws its full <data data-kind="cited" data-ref="nvidia-l4-brief">72 W</data>, which overstates the bill for the quiet hours. The PUE is <data data-kind="cited" data-ref="uptime-pue-2026">1.52</data>, the average of an industry survey.<a class="src" data-source="uptime-pue-2026" href="https://intelligence.uptimeinstitute.com/resource/growing-pue-advantage-larger-data-centers" target="_blank" rel="noreferrer">Uptime Institute, survey of 2026</a> Operating the servers takes 40 hours a month, of which 36 do not depend on the size of the fleet and two go to each server. We count only the work that a managed service would remove. Checking quality and integrating the model are needed with every option.</p>
+
+<p>Your own fleet has a constant number of cards, so the peak decides how many to buy. At 6.6 documents per second five cards are loaded to 81%, and the sixth is the spare. Chapter 13 needed up to eight replicas because its scaler adds them ahead of time and in steps. A fleet that is always switched on does not need that margin. You can check this with the simulator of <a href="#s-13-2" data-secref="13.2">Section 13.2</a>. If <code>simulate</code> is called with both <code>LEAST</code> and <code>MOST</code> set to five, the 95th percentile stays within the limit in every hour.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to calculate the cost of a token">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="0">
+      <figcaption><span class="file">naive_token_price.py</span></figcaption>
+      <pre><code>HOUR = 1.0064                                   # dollars per hour of a machine with one L4
+INPUT, OUTPUT = 1_500, 120                      # tokens in a document and in its answer
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * INPUT / 1000    # seconds, chapter 6
+DOCUMENTS, REPLICA_HOURS = 159_840, 72.5        # a day, chapter 13
+
+
+def seconds(places: int) -&gt; float:
+    return OUTPUT * (STEP + PER_SEQUENCE * places) + places * PREFILL
+
+
+if __name__ == "__main__":
+    peak = 24 / seconds(24)                     # as many documents as the card has memory for
+    naive = 100 * HOUR / 3600 / peak
+    print(f"peak: {peak:.2f} documents/s, {peak * (INPUT + OUTPUT):,.0f} tokens/s")
+    print(f"naive: ${HOUR / 3600 / peak / (INPUT + OUTPUT) * 1e6:.3f} per million tokens, "
+          f"{naive:.3f} cents per document")
+    allowed = 10 / seconds(10)
+    share = DOCUMENTS / REPLICA_HOURS / 3600 / allowed
+    real = 100 * HOUR * REPLICA_HOURS / DOCUMENTS
+    print(f"time per document: {seconds(24):.1f} s, {seconds(10):.1f} s")
+    print(f"limit of 8 s: {peak / allowed:.2f} times, utilisation {share:.0%}: "
+          f"{1 / share:.2f} times")
+    print(f"in fact: {real:.3f} cents per document, more by a factor of {real / naive:.1f}")
+    assert abs(real / naive - peak / allowed / share) &lt; 1e-9 and seconds(24) &gt; 8 &gt; seconds(10)</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">token_cost.py</span></figcaption>
+      <pre><code>CARD, SERVER = 4_367, 14_404                    # dollars, prices from the table
+WORKING, SPARE, SLOTS, YEARS = 5, 1, 4, 4       # cards, spare card, slots per server, years of depreciation
+CARD_WATTS, HOST_WATTS, SUPPLY = 72, 300, 0.9   # card, rest of the server, efficiency of the power supply
+PUE, EURO = 1.52, 1.0677                        # overhead of the site, dollars per euro
+KWH, STAFF_HOUR = 0.18 * EURO, 48.2 * EURO      # dollars
+RACK_UNIT, UNITS = 100, 2                       # dollars a month per rack unit, rack units per server
+MAINTENANCE = 0.05                              # share of the purchase price a year
+STAFF_BASE, STAFF_PER_SERVER = 36, 2            # hours a month
+INPUT, OUTPUT, DOCUMENTS = 1_500, 120, 159_840  # tokens of a document and its answer, documents a day
+STEP, PER_SEQUENCE, PREFILL, PLACES = 0.0273, 0.00165, 0.0613 * INPUT / 1000, 10    # chapter 6
+
+
+def yearly_cost(working: int, spare: int) -&gt; dict[str, float]:
+    servers = -(-(working + spare) // SLOTS)
+    watts = (servers * HOST_WATTS + (working + spare) * CARD_WATTS) / SUPPLY
+    energy = watts / 1000 * 8760 * KWH
+    return {
+        "cards": working * CARD / YEARS,
+        "spare card": spare * CARD / YEARS,
+        "servers": servers * SERVER / YEARS,
+        "maintenance": MAINTENANCE * ((working + spare) * CARD + servers * SERVER),
+        "rack space": 12 * RACK_UNIT * UNITS * servers,
+        "electricity": energy,
+        "cooling and losses": energy * (PUE - 1),
+        "people": 12 * STAFF_HOUR * (STAFF_BASE + STAFF_PER_SERVER * servers),
+    }
+
+
+if __name__ == "__main__":
+    parts, documents = yearly_cost(WORKING, SPARE), 365 * DOCUMENTS
+    total = sum(parts.values())
+    for name, dollars in parts.items():
+        print(f"{name}: ${dollars:,.0f}, {dollars / total:.0%}, {100 * dollars / documents:.4f} cents")
+    document = total / documents
+    print(f"total: ${total:,.0f}, {100 * document:.3f} cents per document, {document / 0.02:.1%} of the ceiling")
+    prefill, decode = PREFILL, OUTPUT * (STEP + PER_SEQUENCE * PLACES) / PLACES
+    on_input = prefill / (prefill + decode)
+    print(f"card time per document: {prefill:.3f} + {decode:.3f} s, input {on_input:.0%}, output {1 - on_input:.0%}")
+    used = documents * (prefill + decode) / ((WORKING + SPARE) * 365 * 86400)
+    print(f"utilisation {used:.0%}: work {100 * document * used:.3f}, idle {100 * document * (1 - used):.3f} cents")
+    token = document * on_input / INPUT * 1e6, document * (1 - on_input) / OUTPUT * 1e6
+    print(f"per million tokens: input ${token[0]:.3f}, output ${token[1]:.2f}, "
+          f"together ${document / (INPUT + OUTPUT) * 1e6:.2f}, ratio {token[1] / token[0]:.0f}")
+    watts = (parts["electricity"] + parts["cooling and losses"]) / KWH / 8.76
+    print(f"power {watts:,.0f} W, {watts * 24 / DOCUMENTS:.2f} Wh per document")
+    print(f"ceiling per day: ${0.02 * DOCUMENTS:,.0f}, a year: ${0.02 * documents:,.0f}")
+    minute = 100 * 30.6 * EURO / 60             # cents per minute of a depot clerk
+    print(f"a minute of checking: {minute:.0f} cents, the remainder pays for "
+          f"{(2 - 100 * document) / minute:.1%} of documents")
+    assert document &lt; 0.02 and WORKING * PLACES / (PLACES * (prefill + decode)) &gt; 6.6</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="servers = -(-(working + spare)">line 14</span><p>Rounds up to whole servers. The double minus turns floor division into ceiling division.</p></div>
+        <div><span class="at" data-anchor="on_input = prefill /">line 37</span><p>The step model of Chapter 6 gives the card time of a document. Prefill belongs to the input, and a tenth of each decode step belongs to the answer, because ten documents share the step.</p></div>
+        <div><span class="at" data-anchor="used = documents * (prefill">line 39</span><p>Useful card time divided by the card time that has been paid for, the spare card included.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The naive calculation divides the price of an hour by the peak throughput of a benchmark. It arrives at <data data-kind="computed" data-ref="naive_token_price">0.012</data> cents per document. The rented machines in fact cost <data data-kind="computed" data-ref="naive_token_price">0.046</data> cents, which is <data data-kind="computed" data-ref="naive_token_price">3.8</data> times as much.</p>
+    <p>Two causes multiply. The benchmark fills the memory of the card with 24 documents, and each then takes <data data-kind="computed" data-ref="naive_token_price">10.2 s</data>. The limit is <data data-kind="required" data-ref="CF3">8 seconds</data>, and part of it goes on waiting. Chapter 13 therefore allows only ten documents at once, which take <data data-kind="computed" data-ref="naive_token_price">6.2 s</data>, and this divides the rate by <data data-kind="computed" data-ref="naive_token_price">1.45</data>. The remaining factor of <data data-kind="computed" data-ref="naive_token_price">2.64</data> is the utilisation of 38%. People and the spare card are missing from the naive figure altogether.</p>
+  </div>
+</div>
+
+<p>Six cards in two servers cost <data data-kind="computed" data-ref="token_cost">48,940</data> dollars a year, or <data data-kind="computed" data-ref="token_cost">0.084</data> cents per document.</p>
+
+<div class="tw" data-kind="computed" data-ref="token_cost"><table>
+<thead><tr><th>Component</th><th>Dollars a year</th><th>Share</th><th>Cents per document</th></tr></thead>
+<tbody>
+<tr><th scope="row">Cards</th><td>5,459</td><td>11%</td><td>0.0094</td></tr>
+<tr><th scope="row">Spare card</th><td>1,092</td><td>2%</td><td>0.0019</td></tr>
+<tr><th scope="row">Servers</th><td>7,202</td><td>15%</td><td>0.0123</td></tr>
+<tr><th scope="row">Maintenance</th><td>2,750</td><td>6%</td><td>0.0047</td></tr>
+<tr><th scope="row">Rack space</th><td>4,800</td><td>10%</td><td>0.0082</td></tr>
+<tr><th scope="row">Electricity</th><td>1,930</td><td>4%</td><td>0.0033</td></tr>
+<tr><th scope="row">Cooling and losses</th><td>1,004</td><td>2%</td><td>0.0017</td></tr>
+<tr><th scope="row">People</th><td>24,702</td><td>50%</td><td>0.0423</td></tr>
+</tbody></table></div>
+
+<p>Half of the cost is the work of people, and the cards with the spare one make up 13%. A small fleet needs almost as many hours as a large one, so under our assumption the share of people falls as the fleet grows. Electricity with cooling takes 6%. The servers draw <data data-kind="computed" data-ref="token_cost">1,743 W</data> with the losses of the site, which is <data data-kind="computed" data-ref="token_cost">0.26</data> Wh per document.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="token_cost">
+<svg viewBox="0 0 880 350" role="img" aria-label="Three bars to scale: people make up half of 48,940 dollars a year, idle time takes 0.068 of the 0.084 cents per document, and 85% of the work of a card is generating the answer" xmlns="http://www.w3.org/2000/svg">
+  <text x="40.0" y="20.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">costs of a year, 48,940 dollars</text>
+  <rect x="40.0" y="70" width="89.2" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="129.2" y="70" width="17.8" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="147.1" y="70" width="117.7" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="264.8" y="70" width="45.0" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="309.8" y="70" width="78.5" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="388.2" y="70" width="31.6" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="419.8" y="70" width="16.4" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="436.2" y="70" width="403.8" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="84.6" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">cards</text>
+  <text x="84.6" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5,459</text>
+  <text x="205.9" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">servers</text>
+  <text x="205.9" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">7,202</text>
+  <text x="349.0" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">rack space</text>
+  <text x="349.0" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4,800</text>
+  <text x="638.1" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">people</text>
+  <text x="638.1" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">24,702</text>
+  <line x1="138.2" y1="62" x2="138.2" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="138.2" y="58.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">spare card 1,092</text>
+  <line x1="287.3" y1="62" x2="287.3" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="287.3" y="58.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">maintenance 2,750</text>
+  <line x1="404.0" y1="44" x2="404.0" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="404.0" y="40.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">electricity 1,930</text>
+  <line x1="428.0" y1="50" x2="428.0" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="434.0" y="58.0" text-anchor="start" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">cooling and losses 1,004</text>
+  <line x1="40" y1="112" x2="40" y2="164" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="840" y1="112" x2="840" y2="164" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <text x="52.0" y="146.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">one document at 159,840 a day, 0.084 cents</text>
+  <rect x="40" y="164" width="152.3" height="42" rx="2" fill="var(--sG)" opacity="0.85"/>
+  <rect x="192.3" y="164" width="647.7" height="42" rx="2" fill="none" stroke="var(--sG)" stroke-width="1.8" stroke-dasharray="5 4"/>
+  <text x="516.2" y="190.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">idle cards, 0.068 cents</text>
+  <line x1="40" y1="206" x2="40" y2="262" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="192.3" y1="206" x2="840" y2="262" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <text x="52.0" y="244.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">work, 0.016 cents</text>
+  <rect x="40" y="262" width="119.1" height="42" rx="2" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <rect x="159.1" y="262" width="680.9" height="42" rx="2" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="99.6" y="280.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">document 15%</text>
+  <text x="99.6" y="296.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1,500 tokens</text>
+  <text x="499.6" y="280.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">answer 85%</text>
+  <text x="499.6" y="296.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">120 tokens</text>
+  <text x="40.0" y="336.0" font-family="Inter,sans-serif" font-size="12" fill="currentColor">A million tokens, idle time included: 0.083 dollars on input, 5.95 dollars on output</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The cards work for a fifth of the time that has been paid for. Idle time therefore costs four times as much as the processing itself, and the answer takes most of the working time although it is twelve times shorter than the document.</figcaption>
+</figure>
+
+<p>A token on input and a token of the answer occupy the card for different times. The prefill of a document takes <data data-kind="computed" data-ref="token_cost">0.092 s</data> of card time, and its answer takes <data data-kind="computed" data-ref="token_cost">0.526 s</data>, although the answer has far fewer tokens. If the cost is divided by this time, a million input tokens costs <data data-kind="computed" data-ref="token_cost">0.083</data> dollars and a million output tokens <data data-kind="computed" data-ref="token_cost">5.95</data> dollars, which is <data data-kind="computed" data-ref="token_cost">71</data> times as much. The ratio belongs to this card with ten documents at once. A larger batch spreads each decode step over more answers and brings the two costs closer.</p>
+
+<p>A single price per million tokens hides this difference. Our average is <data data-kind="computed" data-ref="token_cost">0.52</data> dollars, and it holds only for documents of this shape. An answer twice as long would change it at once. We therefore compare the options by the cost of a document.</p>
+
+<div class="warn"><b>Common mistake</b>Dividing the price of an hour by the throughput from an offline benchmark. Such a benchmark has no time limit and no idle hours. For Transkontinent the result is almost four times too low even before the work of people is added.</div>
+
+<h3 id="s-17-3"><span class="num">17.3</span>Card utilisation as the main multiplier of cost</h3>
+
+<p>The cost of a document is the cost of an hour divided by the documents processed in that hour. Most of the costs do not depend on the load, so halving the utilisation doubles the cost of a document. The listing compares five ways to pay for the same replicas.</p>
+
+<figure class="code" data-fold="22"><figcaption><span class="file">utilisation.py</span></figcaption><pre><code>DOCUMENTS, HIGHEST = 159_840, 1.62              # documents a day, documents/s of a replica, chapter 13
+HOUR = 1.0064                                   # dollars per hour of a rented machine
+PEOPLE = 24_702 / 365                           # dollars a day, from token_cost.py
+OWN_CARDS, OWN_FLEET = 6, (48_940 - 24_702) / 365   # cards and dollars a day without people
+CARD_HOUR = 0.072 / 0.9 * 1.52 * 0.18 * 1.0677  # dollars for an hour of power for one card
+BATCH_PRICE = 0.0162                            # cents per document in batch mode, Section 17.4
+
+
+def used(documents: float, replica_hours: float) -&gt; float:
+    return documents / (replica_hours * 3600 * HIGHEST)
+
+
+def row(name: str, documents: float, replica_hours: float, dollars: float) -&gt; float:
+    fleet, everything = (100 * x / documents for x in (dollars, dollars + PEOPLE))
+    print(f"{name}: {replica_hours:g} h, {used(documents, replica_hours):.0%}, {fleet:.3f}, {everything:.3f} cents")
+    return everything
+
+
+if __name__ == "__main__":
+    print("option: replica-hours, utilisation, document without people, document with people")
+    row("rented, eight replicas", DOCUMENTS, 192, 192 * HOUR)
+    row("rented, scaled", DOCUMENTS, 72.5, 72.5 * HOUR)
+    own_hours = 24 * OWN_CARDS
+    whole = row("own cards", DOCUMENTS, own_hours, OWN_FLEET)
+    saved = (own_hours - 72.5) * CARD_HOUR
+    scaled = row("own cards, spare ones off", DOCUMENTS, 72.5, OWN_FLEET - saved)
+    assert 0 &lt; whole - scaled &lt; 0.002           # only electricity is saved
+    room = 0.8 * own_hours * 3600 * HIGHEST - DOCUMENTS
+    row("own cards and batch work", DOCUMENTS + room, own_hours, OWN_FLEET)
+    print(f"batch documents {room:,.0f}, a service would charge ${room * BATCH_PRICE / 100:.0f}, "
+          f"all own costs ${OWN_FLEET + PEOPLE:.0f} a day")
+    print("utilisation: a rented hour, own cards with people")
+    for share in (0.1, 0.2, 0.4, 0.6, 0.8):
+        rented = 100 * HOUR / 3600 / HIGHEST / share
+        own = 100 * (OWN_FLEET + PEOPLE) / (own_hours * 3600 * HIGHEST * share)
+        print(f"{share:.0%}: {rented:.3f}, {own:.3f} cents per document")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="saved = (own_hours - 72.5)">line 25</span><p>Switching off your own card saves its electricity and cooling. Depreciation, the rack and the people remain.</p></div>
+<div><span class="at" data-anchor="room = 0.8 * own_hours">line 28</span><p>The number of documents without a deadline that would raise the utilisation of the six cards to 80%.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="utilisation"><table>
+<thead><tr><th>Option</th><th>Hours a day</th><th>Utilisation</th><th>Without people</th><th>With people</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rented, eight replicas</th><td>192</td><td>14%</td><td>0.121</td><td>0.163</td></tr>
+<tr><th scope="row">Rented, scaled</th><td>72.5</td><td>38%</td><td>0.046</td><td>0.088</td></tr>
+<tr><th scope="row">Own cards</th><td>144</td><td>19%</td><td>0.042</td><td>0.084</td></tr>
+<tr><th scope="row">Own, idle ones off</th><td>72.5</td><td>38%</td><td>0.040</td><td>0.083</td></tr>
+<tr><th scope="row">Own with batch work</th><td>144</td><td>80%</td><td>0.010</td><td>0.020</td></tr>
+</tbody></table></div>
+
+<p>The last two columns give cents per document. Rented machines are charged at the Frankfurt price, without disks, traffic and a load balancer. We count the same 40 hours of work a month for rented machines. Work on the hardware disappears there, while work on scaling and on the images of the nodes takes its place.</p>
+
+<p><b>Scaling lowers the bill for rented cards.</b> The provider stops charging when a machine is returned. Autoscaling cuts the cost without people from <data data-kind="computed" data-ref="utilisation">0.121</data> to <data data-kind="computed" data-ref="utilisation">0.046</data> cents, in the same proportion as the replica-hours.</p>
+
+<p><b>Scaling hardly changes the cost of your own cards.</b> They have been bought, and the rack and the people are paid for. If the idle ones are switched off, only electricity is saved, and the cost falls by about a thousandth of a cent. The utilisation of the remaining cards looks twice as high in the report, yet almost the same money has been spent. For your own hardware count all installed cards, including those that are switched off.</p>
+
+<p><b>Your own cards become cheaper per document when they do other work.</b> At Transkontinent the peak is at night, and the cards are almost free from 2:45 to 21:00. Work without a deadline fits there, for example processing an archive or repeating documents after a change of the prompt. At a utilisation of 80% a document costs <data data-kind="computed" data-ref="utilisation">0.020</data> cents. That takes <data data-kind="computed" data-ref="utilisation">512,006</data> additional documents a day, three times the main flow, and it helps only if somebody needs them processed. Value this work at the price you would otherwise pay for it. In the batch mode of a managed service it would cost <data data-kind="computed" data-ref="utilisation">83</data> dollars a day, while the whole fleet costs <data data-kind="computed" data-ref="utilisation">134</data>.</p>
+
+<p>The dependence on utilisation is the same for any fleet. The second column is the hour of a rented machine without people, the third is our six cards with people.</p>
+
+<div class="tw" data-kind="computed" data-ref="utilisation"><table>
+<thead><tr><th>Utilisation</th><th>Rented hour, cents</th><th>Own cards, cents</th></tr></thead>
+<tbody>
+<tr><th scope="row">10%</th><td>0.173</td><td>0.160</td></tr>
+<tr><th scope="row">20%</th><td>0.086</td><td>0.080</td></tr>
+<tr><th scope="row">40%</th><td>0.043</td><td>0.040</td></tr>
+<tr><th scope="row">60%</th><td>0.029</td><td>0.027</td></tr>
+<tr><th scope="row">80%</th><td>0.022</td><td>0.020</td></tr>
+</tbody></table></div>
+
+<p>A utilisation of 100% cannot be planned for interactive work, because places must stay free for bursts and for the failure of a card. <a href="#s-3-5" data-secref="3.5">Section 3.5</a> shows how far the sustainable rate lies below the highest one.</p>
+
+<p><b>A commitment lowers the price of an hour and removes the freedom to return the machine.</b> The provider gives a discount if the customer pays for a machine for one or three years whether it is used or not. In the price list for Iowa an hour costs <data data-kind="cited" data-ref="gcp-g2-pricing">0.7068</data> dollars on demand, <data data-kind="cited" data-ref="gcp-g2-pricing">0.4453</data> with a commitment for one year and <data data-kind="cited" data-ref="gcp-g2-pricing">0.3181</data> for three.<a class="src" data-source="gcp-g2-pricing" href="https://cloud.google.com/products/compute/pricing/accelerator-optimized" target="_blank" rel="noreferrer">Google Cloud, accelerator-optimised machine pricing</a> The commitment pays off if the machine is needed for more than <data data-kind="computed" data-ref="break_even">63%</data> or <data data-kind="computed" data-ref="break_even">45%</data> of the hours. The two replicas that serve the quiet hours at Transkontinent run all day, so they qualify. The replicas of the night peak are needed for about a quarter of the day and stay on demand.</p>
+
+<h3 id="s-17-4"><span class="num">17.4</span>Comparison with a managed service</h3>
+
+<dl class="def"><dt>Managed service</dt><dd>A model that a provider runs on its own cards and makes available through an API. The customer pays for the tokens of the requests and answers.</dd></dl>
+
+<p>None of the three price lists we checked offers Qwen3 8B itself. The closest entries are Qwen3.5 9B, Qwen3 14B and a common rate for models with 4 to 16 billion parameters.<a class="src" data-source="together-pricing" href="https://www.together.ai/pricing" target="_blank" rel="noreferrer">Together AI, pricing</a><a class="src" data-source="deepinfra-qwen3-14b" href="https://deepinfra.com/Qwen/Qwen3-14B" target="_blank" rel="noreferrer">DeepInfra, Qwen3-14B</a><a class="src" data-source="fireworks-pricing" href="https://docs.fireworks.ai/serverless/pricing" target="_blank" rel="noreferrer">Fireworks AI, serverless pricing</a> We chose them because their prices are public, and this is no recommendation. The prices are in dollars per million tokens, the cost of a document is in cents.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Model or rate</th><th>Input</th><th>Output</th><th>Document</th><th>No deadline</th></tr></thead>
+<tbody>
+<tr><th scope="row">Qwen3 14B</th><td data-kind="cited" data-ref="deepinfra-qwen3-14b">0.12</td><td data-kind="cited" data-ref="deepinfra-qwen3-14b">0.24</td><td data-kind="computed" data-ref="break_even">0.0209</td><td data-kind="computed" data-ref="break_even">0.0167</td></tr>
+<tr><th scope="row">Qwen3.5 9B</th><td data-kind="cited" data-ref="together-pricing">0.17</td><td data-kind="cited" data-ref="together-pricing">0.25</td><td data-kind="computed" data-ref="break_even">0.0285</td><td data-kind="computed" data-ref="break_even">0.0285</td></tr>
+<tr><th scope="row">4–16 billion parameters</th><td data-kind="cited" data-ref="fireworks-pricing">0.20</td><td data-kind="cited" data-ref="fireworks-pricing">0.20</td><td data-kind="computed" data-ref="break_even">0.0324</td><td data-kind="computed" data-ref="break_even">0.0162</td></tr>
+</tbody></table></div>
+
+<p>A document costs between <data data-kind="computed" data-ref="break_even">0.0209</data> and <data data-kind="computed" data-ref="break_even">0.0324</data> cents, which is 2.6 to 4 times less than on our own cards. A likely reason is that the provider serves many customers at once. Their peaks fall at different times, its cards are idle less often, and the work of its staff is spread over a large fleet.</p>
+
+<p><b>Work without a deadline is cheaper.</b> The last column applies the discount for such work. One provider takes 50% off in its batch API, where a job may take up to <data data-kind="cited" data-ref="fireworks-batch">24 hours</data> by default.<a class="src" data-source="fireworks-batch" href="https://docs.fireworks.ai/guides/batch-inference" target="_blank" rel="noreferrer">Fireworks AI, Batch API</a> Another charges 0.8 of the price for requests that may wait or be refused under load. The third gives no batch discount for this model. The night flow of Transkontinent has a limit of <data data-kind="required" data-ref="CF3">8 seconds</data>, so none of these discounts applies to it.</p>
+
+<p><b>A repeated beginning of a request may be cheaper.</b> Providers that keep a prefix cache charge less for the tokens found there. For a larger model in one of the lists the price drops from <data data-kind="cited" data-ref="fireworks-pricing">0.35</data> to <data data-kind="cited" data-ref="fireworks-pricing">0.04</data> dollars per million. None of our three rows quotes such a price. At Transkontinent the instruction is the same in every request, but most of the tokens are the document itself, so the saving would be small. <a href="#ch-7" data-secref="7">Chapter 7</a> explains how prefixes are reused.</p>
+
+<p>The options can be compared only on equal terms. Check seven conditions.</p>
+<ul>
+<li><b>Quality.</b> The model of the service is a different one. It passes the same quality gate as a quantised model in <a href="#s-9-5" data-secref="9.5">Section 9.5</a>, on the documents of the customer and in every language separately.</li>
+<li><b>Latency.</b> The 95th percentile is measured with the open-loop test of <a href="#ch-3" data-secref="3">Chapter 3</a> from your own network, at night and at the peak rate. A price list promises no latency.</li>
+<li><b>Limits.</b> At the peak the flow is 6.6 documents per second, or about 640,000 tokens a minute, input and output together. The account must be allowed that rate.</li>
+<li><b>Number of tokens.</b> Each model has its own tokeniser. The length of the same text in different languages may differ by up to <data data-kind="cited" data-ref="tokenizer-unfairness">15 times</data>.<a class="src" data-source="tokenizer-unfairness" href="https://arxiv.org/abs/2305.15425" target="_blank" rel="noreferrer">Petrov et al., 2023</a> Our documents come in the languages of six countries. Count the tokens of the same sample with every tokeniser.</li>
+<li><b>Reasoning.</b> The Qwen3 models think before answering unless this is switched off.<a class="src" data-source="vllm-reasoning" href="https://docs.vllm.ai/en/v0.36.0/features/reasoning_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Reasoning Outputs</a> The thinking is generated token by token like the answer. If a service bills it as output, 1,000 such tokens raise the cost for Qwen3.5 9B from <data data-kind="computed" data-ref="break_even">0.0285</data> to <data data-kind="computed" data-ref="break_even">0.0535</data> cents. On your own card they would also break the time limit.</li>
+<li><b>Place of processing.</b> Freight documents name people and companies. Find out in which country the requests are processed, whether they are stored and whether this can be fixed in the contract. A suitable region may have a different price.</li>
+<li><b>Period.</b> The price of a purchased card is known for four years ahead. A service may change its price or withdraw the model, and then the quality check has to be repeated.</li>
+</ul>
+
+<p>A managed service removes idle time, spare cards, on-call duty for the servers and the updates of the driver and of vLLM. The rest stays with the customer: the prompt and the check of the answers, the quality gate, monitoring of latency and errors, the keys, the limits on spending and a plan for the day when the service is unavailable. The choice between a cloud and your own site as a whole, including the cost of leaving, is the subject of <a href="https://fde.ragworld.org/#s-17-5" target="_blank" rel="noreferrer">Section 17.5 of Forward Deployed Engineering</a>.</p>
+
+<h3 id="s-17-5"><span class="num">17.5</span>The break-even point</h3>
+
+<dl class="def"><dt>Break-even point</dt><dd>The volume from which your own cards cost less than a managed service.</dd></dl>
+
+<p>The cost of a managed service is proportional to the volume, so a document always costs the same. Your own fleet has a fixed part, which is the basic work of people and the spare card, and a part that grows in steps with every card and every server. The fixed part is spread over more documents as the volume grows. A break-even point exists only if one more card costs less than the service charges for the documents that this card can take.</p>
+
+<p>The listing calculates both sides for two profiles. The first is the night peak of Transkontinent, enlarged in proportion. In the second the same documents arrive evenly around the clock.</p>
+
+<figure class="code" data-fold="22"><figcaption><span class="file">break_even.py</span></figcaption><pre><code>import math
+
+INPUT, OUTPUT, TODAY = 1_500, 120, 159_840      # tokens, documents a day
+# Dollars per million tokens in and out, share of the price for work without a deadline.
+PRICES = {
+    "Qwen3 14B": (0.12, 0.24, 0.8),
+    "Qwen3.5 9B": (0.17, 0.25, 1.0),
+    "4B to 16B parameters": (0.20, 0.20, 0.5),
+}
+HIGHEST, PEAK_SHARE = 1.62, 0.85                # documents/s of a card, utilisation allowed at the peak
+NIGHT, EVEN = 6.6 / TODAY, 1 / 86400            # peak rate per daily document
+KWH, STAFF_HOUR = 0.18 * 1.0677, 48.2 * 1.0677  # dollars
+RENTED_HOUR, REPLICA_HOURS = 1.0064, 72.5
+ON_DEMAND, ONE_YEAR, THREE_YEARS = 0.7068, 0.4453, 0.3181   # dollars per hour with a commitment
+
+
+def managed(price: tuple[float, float, float], thinking: int = 0) -&gt; float:
+    return (INPUT * price[0] + (OUTPUT + thinking) * price[1]) / 1e4        # cents per document
+
+
+def cards(documents: float, peak: float) -&gt; int:
+    return math.ceil(documents * peak / HIGHEST / PEAK_SHARE) + 1           # and one spare
+
+
+def own(documents: float, peak: float) -&gt; float:
+    n = cards(documents, peak)
+    servers = math.ceil(n / 4)
+    purchase = n * 4_367 + servers * 14_404
+    energy = (servers * 300 + n * 72) / 0.9 * 1.52 * 8.76 * KWH
+    year = purchase * (1 / 4 + 0.05) + energy + servers * 2_400 + 12 * STAFF_HOUR * (36 + 2 * servers)
+    return 100 * year / 365 / documents
+
+
+def break_even(price: float, peak: float, most: int = 3_200_000) -&gt; int | None:
+    dear = [v for v in range(1_000, most + 1, 1_000) if own(v, peak) &gt;= price]
+    return None if dear[-1] == most else dear[-1] + 1_000
+
+
+if __name__ == "__main__":
+    for name, price in PRICES.items():
+        print(f"{name}: {managed(price):.4f}, without a deadline {managed(price) * price[2]:.4f}, "
+              f"with thinking {managed(price, 1_000):.4f} cents")
+    people = 100 * 12 * STAFF_HOUR * 40 / 365
+    print("documents a day: cards and cents at night, cards and cents with an even load, rented")
+    for volume in (40_000, TODAY, 640_000, 2_560_000):
+        rented = 100 * RENTED_HOUR * REPLICA_HOURS / TODAY + people / volume
+        print(f"{volume:,}: {cards(volume, NIGHT)}, {own(volume, NIGHT):.3f}; "
+              f"{cards(volume, EVEN)}, {own(volume, EVEN):.3f}; {rented:.3f}")
+    for name, price in PRICES.items():
+        points = [break_even(managed(price), peak) for peak in (NIGHT, EVEN)]
+        print(f"break-even, {name}: " + ", ".join(f"{p:,}" if p else "none up to 3,200,000" for p in points))
+    print(f"limit at a large volume: {own(1e9, NIGHT):.3f}, {own(1e9, EVEN):.3f}")
+    print("service a year: " + ", ".join(f"${365 * TODAY * managed(p) / 100:,.0f}" for p in PRICES.values()))
+    print(f"a commitment pays off from {ONE_YEAR / ON_DEMAND:.0%} and {THREE_YEARS / ON_DEMAND:.0%} of the hours")
+    assert cards(TODAY, NIGHT) == 6 and abs(own(TODAY, NIGHT) - 0.0839) &lt; 1e-4</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="NIGHT, EVEN = 6.6 / TODAY">line 11</span><p>The peak rate caused by one daily document. In the night profile it is three and a half times as high as with an even load.</p></div>
+<div><span class="at" data-anchor="return math.ceil(documents * peak">line 22</span><p>At the peak the cards run at no more than 85% of the highest rate. One spare card is added.</p></div>
+<div><span class="at" data-anchor="dear = [v for v in">line 35</span><p>The cost moves in steps and can cross the price several times. The last volume at which your own cards are dearer decides.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="break_even"><table>
+<thead><tr><th>Documents a day</th><th>Cards, night peak</th><th>Cents</th><th>Cards, even load</th><th>Cents</th></tr></thead>
+<tbody>
+<tr><th scope="row">40,000</th><td>3</td><td>0.244</td><td>2</td><td>0.233</td></tr>
+<tr><th scope="row">159,840</th><td>6</td><td>0.084</td><td>3</td><td>0.061</td></tr>
+<tr><th scope="row">640,000</th><td>21</td><td>0.046</td><td>7</td><td>0.022</td></tr>
+<tr><th scope="row">2,560,000</th><td>78</td><td>0.034</td><td>23</td><td>0.012</td></tr>
+</tbody></table></div>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="break_even">
+<svg viewBox="0 0 880 382" role="img" aria-label="Two curves of own cards and two straight lines of a managed service: with the night peak the curve stays above both lines up to 2,560,000 documents a day, with an even load it crosses them at 402,000 and 663,000 documents" xmlns="http://www.w3.org/2000/svg">
+  <text x="80.0" y="20.0" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">cents per document</text>
+  <line x1="80" y1="330" x2="820" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="80" y1="36" x2="80" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="75" y1="330.0" x2="80" y2="330.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="334.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.01</text>
+  <line x1="75" y1="270.1" x2="80" y2="270.1" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="274.1" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.02</text>
+  <line x1="75" y1="190.9" x2="80" y2="190.9" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="194.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.05</text>
+  <line x1="75" y1="131.0" x2="80" y2="131.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="135.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.10</text>
+  <line x1="75" y1="71.0" x2="80" y2="71.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="75.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.20</text>
+  <line x1="80.0" y1="330" x2="80.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="80.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">40,000</text>
+  <line x1="203.3" y1="330" x2="203.3" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="203.3" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">80,000</text>
+  <line x1="326.7" y1="330" x2="326.7" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="326.7" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">160,000</text>
+  <line x1="450.0" y1="330" x2="450.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="450.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">320,000</text>
+  <line x1="573.3" y1="330" x2="573.3" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="573.3" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">640,000</text>
+  <line x1="696.7" y1="330" x2="696.7" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="696.7" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1,280,000</text>
+  <line x1="820.0" y1="330" x2="820.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="820.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2,560,000</text>
+  <text x="450.0" y="370.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">documents a day, logarithmic scales</text>
+  <line x1="80" y1="228.4" x2="820" y2="228.4" stroke="var(--sC)" stroke-width="1.8"/>
+  <line x1="80" y1="266.3" x2="820" y2="266.3" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="92.0" y="221.4" font-family="Inter,sans-serif" font-size="12" fill="currentColor">service, highest rate 0.032</text>
+  <text x="92.0" y="282.3" font-family="Inter,sans-serif" font-size="12" fill="currentColor">service, lowest rate 0.021</text>
+  <path d="M80.0,54.0 L171.0,98.1 L171.0,94.5 L243.1,129.6 L243.1,108.4 L294.3,133.2 L294.3,130.5 L334.0,149.8 L334.0,147.2 L366.5,162.9 L366.5,160.4 L393.9,173.7 L393.9,158.0 L417.6,169.6 L417.6,167.5 L438.6,177.7 L438.6,175.7 L457.3,184.8 L457.3,182.8 L474.3,191.0 L474.3,178.6 L489.8,186.1 L489.8,184.4 L504.0,191.4 L504.0,189.7 L517.2,196.1 L517.2,194.5 L529.5,200.5 L529.5,190.2 L541.0,195.8 L541.0,194.4 L551.8,199.6 L551.8,198.2 L561.9,203.1 L561.9,201.8 L571.6,206.4 L571.6,197.7 L580.7,202.1 L580.7,200.9 L589.4,205.1 L589.4,203.9 L597.6,207.9 L597.6,206.7 L605.5,210.6 L605.5,202.9 L613.1,206.6 L613.1,205.5 L620.4,209.1 L620.4,208.0 L627.4,211.4 L627.4,210.4 L634.1,213.6 L634.1,206.8 L640.5,210.0 L640.5,209.0 L646.8,212.1 L646.8,211.1 L652.8,214.0 L652.8,213.1 L658.7,215.9 L658.7,209.8 L664.3,212.6 L664.3,211.7 L669.8,214.4 L669.8,213.5 L675.1,216.1 L675.1,215.3 L680.3,217.8 L680.3,212.2 L685.3,214.7 L685.3,213.9 L690.1,216.3 L690.1,215.5 L694.9,217.8 L694.9,217.0 L699.5,219.3 L699.5,214.2 L704.0,216.4 L704.0,215.7 L708.4,217.8 L708.4,217.1 L712.7,219.2 L712.7,218.5 L716.9,220.5 L716.9,215.8 L721.0,217.8 L721.0,217.1 L725.0,219.1 L725.0,218.4 L728.9,220.3 L728.9,219.7 L732.7,221.5 L732.7,217.2 L736.5,219.0 L736.5,218.4 L740.1,220.2 L740.1,219.6 L743.7,221.3 L743.7,220.7 L747.2,222.4 L747.2,218.4 L750.7,220.0 L750.7,219.5 L754.1,221.1 L754.1,220.5 L757.4,222.2 L757.4,221.6 L760.7,223.2 L760.7,219.4 L763.9,220.9 L763.9,220.4 L767.0,221.9 L767.0,221.4 L770.1,222.9 L770.1,222.4 L773.2,223.8 L773.2,220.3 L776.2,221.7 L776.2,221.2 L779.1,222.6 L779.1,222.1 L782.0,223.5 L782.0,223.0 L784.8,224.4 L784.8,221.1 L787.6,222.4 L787.6,221.9 L790.4,223.3 L790.4,222.8 L793.1,224.1 L793.1,223.6 L795.8,224.9 L795.8,221.7 L798.4,223.0 L798.4,222.6 L801.0,223.8 L801.0,223.4 L803.6,224.6 L803.6,224.2 L806.1,225.4 L806.1,222.4 L808.6,223.6 L808.6,223.1 L811.1,224.3 L811.1,223.9 L813.5,225.1 L813.5,224.6 L815.9,225.8 L815.9,222.9 L818.2,224.1 L818.2,223.7 L820.0,224.5" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <path d="M80.0,57.7 L273.9,151.9 L273.9,148.2 L397.3,208.1 L397.3,204.5 L469.4,239.5 L469.4,218.3 L520.6,243.2 L520.6,240.5 L560.3,259.8 L560.3,257.1 L592.8,272.9 L592.8,270.3 L620.2,283.6 L620.2,268.0 L643.9,279.5 L643.9,277.4 L664.9,287.6 L664.9,285.6 L683.7,294.7 L683.7,292.7 L700.6,301.0 L700.6,288.5 L716.1,296.1 L716.1,294.4 L730.3,301.3 L730.3,299.7 L743.5,306.1 L743.5,304.4 L755.8,310.4 L755.8,300.1 L767.3,305.7 L767.3,304.3 L778.1,309.5 L778.1,308.1 L788.2,313.1 L788.2,311.7 L797.9,316.4 L797.9,307.6 L807.0,312.0 L807.0,310.8 L815.7,315.0 L815.7,313.8 L820.0,316.0" fill="none" stroke="var(--sE)" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="514.6" y="152.4" font-family="Inter,sans-serif" font-size="12" fill="currentColor">own cards, night peak</text>
+  <text x="567.7" y="302.8" text-anchor="end" font-family="Inter,sans-serif" font-size="12" fill="currentColor">own cards, even load</text>
+  <line x1="326.5" y1="146.2" x2="326.5" y2="330" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <circle cx="326.5" cy="146.2" r="4.5" fill="var(--sG)" opacity="0.85"/>
+  <text x="336.5" y="124.2" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Transkontinent, 0.084</text>
+  <circle cx="490.6" cy="228.4" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <circle cx="579.6" cy="266.3" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="500.4" y="219.4" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">402,000</text>
+  <text x="588.6" y="258.3" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">663,000</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> A small tooth of a curve is one more card, a large one is a card together with a new server. With the night peak own cards do not reach the price of the service even at sixteen times the volume of Transkontinent. With an even load they stay below the highest rate from 402,000 documents a day and below the lowest from 663,000.</figcaption>
+</figure>
+
+<p>Under the night profile we found no break-even point up to <data data-kind="computed" data-ref="break_even">3,200,000</data> documents a day, twenty times the present volume. A new card is needed for the peak, stands almost idle for the rest of the day and has to earn its cost in a few hours. As the volume grows, a document costs less and less, but never below <data data-kind="computed" data-ref="break_even">0.031</data> cents. Two of the three rates are lower than that, so against them there is no break-even point at any volume. Against the highest rate it lies beyond the volumes we checked. With an even load the break-even point is at <data data-kind="computed" data-ref="break_even">402,000</data>, <data data-kind="computed" data-ref="break_even">456,000</data> or <data data-kind="computed" data-ref="break_even">663,000</data> documents a day, depending on the rate. The present volume is below all three. Both profiles are calculated at the full speed of the card, and a slower card moves the break-even point to a larger volume.</p>
+
+<p>The shape of the load therefore matters as much as its volume. At the present volume an even load would need three cards instead of six. For Transkontinent it is worth asking which documents really need an answer within eight seconds at night. If some can wait until morning, the peak becomes lower, and they qualify for a batch price where the provider offers one.</p>
+
+<p>Rented machines cost about as much as own cards today, <data data-kind="computed" data-ref="break_even">0.088</data> cents per document. At 2,560,000 documents they cost <data data-kind="computed" data-ref="break_even">0.048</data> cents and are dearer than own cards, because the price of an hour does not fall with the volume. They remain sensible when the data must stay in the customer's own cloud account and the flow is too uneven for purchased cards.</p>
+
+<div class="warn"><b>Common mistake</b>Comparing the price of the service with the cost of your own card at full load. At full load our fleet would cost <data data-kind="computed" data-ref="token_cost">0.016</data> cents per document and look cheaper than any of the three rates. At the real load it costs <data data-kind="computed" data-ref="token_cost">0.084</data>. Compare the options at the volume and the profile you have.</div>
+
+<h3 id="s-17-6"><span class="num">17.6</span>The sizing report</h3>
+
+<p>A sizing report leads from the load to the number of cards and to the cost, and it lets the reader check each step. A manager will not repeat the calculation but should see which numbers were measured, which were taken from a price list and which were assumed. We give the report five parts.</p>
+<ol>
+<li><b>Assumptions.</b> Every input has a value, a range and a basis: a measurement, a price with a date or an assumption with the name of the person who can confirm it.</li>
+<li><b>Cards.</b> The number for the peak and the spare are listed separately, together with the failure they cover.</li>
+<li><b>Cost.</b> The cost of a document stands beside the ceiling and beside the price of the alternative.</li>
+<li><b>Sensitivity.</b> Each input moves to both ends of its range while the others stay where they are.</li>
+<li><b>What is not verified.</b> This part names the tests that could overturn the conclusion.</li>
+</ol>
+
+<figure class="code" data-fold="26"><figcaption><span class="file">sizing_report.py</span></figcaption><pre><code>import math
+from itertools import combinations
+
+# name: value, lower and upper bound, basis
+INPUTS: dict[str, tuple[float, float, float, str]] = {
+    "documents a day": (159_840, 79_920, 319_680, "assumption"),
+    "peak rate, documents/s": (6.6, 3.7, 6.6, "assumption"),
+    "speed against the calculated one": (1.0, 0.5, 1.0, "calculation, chapter 6"),
+    "price of a card, $": (4_367, 4_367, 5_560, "price list"),
+    "price of a server, $": (14_404, 14_404, 21_208, "price list"),
+    "years of depreciation": (4, 3, 6, "assumption"),
+    "maintenance, share a year": (0.05, 0.0, 0.1, "assumption"),
+    "rack unit, $ a month": (100, 50, 200, "assumption"),
+    "electricity, euros per kWh": (0.18, 0.0928, 0.2666, "Eurostat"),
+    "PUE": (1.52, 1.36, 1.52, "survey"),
+    "staff hours a month": (40, 20, 80, "assumption"),
+    "staff hour, euros": (48.2, 30.6, 58.5, "Eurostat"),
+}
+LIMIT, CEILING, SERVICE, EURO = 8.0, 2.0, (0.0209, 0.0324), 1.0677     # seconds, cents, cents, dollars per euro
+FIXED, EACH = 120 * 0.0273, 1.5 * 0.0613 + 120 * 0.00165   # seconds per document and per occupied place
+
+
+def replica(speed: float) -&gt; tuple[int, float]:
+    """Places that fit the time limit, and documents/s of a card."""
+    places = min(10, int((LIMIT * speed - FIXED) / EACH))
+    return places, speed * places / (FIXED + EACH * places)
+
+
+def fleet(x: list[float]) -&gt; tuple[int, int]:
+    """Working cards, and servers for them and one spare card."""
+    working = math.ceil(x[0] / INPUTS_BASE[0] * x[1] / (0.85 * replica(x[2])[1]))
+    return working, math.ceil((working + 1) / 4)
+
+
+def cents(x: list[float]) -&gt; float:
+    working, servers = fleet(x)
+    n = working + 1
+    purchase = n * x[3] + servers * x[4]
+    energy = (servers * 300 + n * 72) / 0.9 * 8.76 * x[9] * x[8] * EURO
+    year = purchase * (1 / x[5] + x[6]) + energy + 24 * servers * x[7] + 12 * x[10] * x[11] * EURO
+    return 100 * year / 365 / x[0]
+
+
+INPUTS_BASE = [value for value, *_ in INPUTS.values()]
+
+if __name__ == "__main__":
+    base, (working, servers) = cents(INPUTS_BASE), fleet(INPUTS_BASE)
+    print("1. Assumptions")
+    for name, (value, low, high, basis) in INPUTS.items():
+        print(f"   {name}: {value:,g} ({low:,g} ... {high:,g}), {basis}")
+    print(f"2. Cards: {working} for the peak and 1 spare, servers {servers}")
+    print(f"3. Document: {base:.3f} cents, ceiling {CEILING:g}, margin of {CEILING / base:.0f} times; "
+          f"service {SERVICE[0]:.3f} ... {SERVICE[1]:.3f}")
+    print("4. Sensitivity")
+    rows = []
+    for i, (name, bounds) in enumerate(INPUTS.items()):
+        ends = [cents([*INPUTS_BASE[:i], end, *INPUTS_BASE[i + 1:]]) for end in bounds[1:3]]
+        rows.append((max(*ends, base) - min(*ends, base), name, ends))
+    for spread, name, ends in sorted(rows, reverse=True):
+        print(f"   {name}: {ends[0]:.3f} ... {ends[1]:.3f}, spread {spread:.3f}")
+    choices = [[end for _, end in sorted((cents([*INPUTS_BASE[:i], e, *INPUTS_BASE[i + 1:]]), e) for e in bounds[:3])]
+               for i, bounds in enumerate(INPUTS.values())]
+    best, worst = cents([c[0] for c in choices]), cents([c[-1] for c in choices])
+    print(f"   everything in favour of own cards {best:.3f}, everything against {worst:.3f} cents")
+    for rate in SERVICE:
+        needed = next(k for k in range(13) if any(
+            cents([c[0] if i in some else INPUTS_BASE[i] for i, c in enumerate(choices)]) &lt; rate for some in combinations(range(12), k)))
+        print(f"   below {rate:.3f}: favourable inputs needed {needed} of 12")
+    print("5. Not verified")
+    print(f"   speed: below {(FIXED + 10 * EACH) / LIMIT:.0%} of the calculated one ten places do not fit in {LIMIT:g} s")
+    for speed in (0.8, 0.5):
+        x = [*INPUTS_BASE[:2], speed, *INPUTS_BASE[3:]]
+        print(f"   {speed:.0%}: places {replica(speed)[0]}, cards {fleet(x)[0] + 1}, cents {cents(x):.3f}, "
+              f"processing {(FIXED + EACH * replica(speed)[0]) / speed:.1f} s")
+    print(f"   50%, one document: processing {(FIXED + EACH) / 0.5:.1f} s")
+    print("   95th percentile, quality of the answers, load profile, loss of a whole server")
+    assert (working, servers) == (5, 2) and best &lt; SERVICE[0] and worst &lt; CEILING</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="working = math.ceil(x[0]">line 31</span><p>The peak rate grows with the volume. The speed coefficient replaces the calculated rate with a measured one.</p></div>
+<div><span class="at" data-anchor="ends = [cents([*INPUTS_BASE[:i]">line 57</span><p>One input is replaced with the end of its range, and all the others keep their base values.</p></div>
+<div><span class="at" data-anchor="choices = [[end for">line 61</span><p>For every input the program finds the value that makes own cards cheapest and the one that makes them dearest.</p></div>
+</div></figure>
+
+<p>For Transkontinent the report says the following. Five cards carry the peak, a sixth is the spare, and they stand in two servers, three in each. The spare covers the loss of one card. If a whole server fails, three cards remain, and the documents of the peak are late. A document costs <data data-kind="computed" data-ref="sizing_report">0.084</data> cents, <data data-kind="computed" data-ref="sizing_report">24</data> times less than the ceiling. A managed service would cost <data data-kind="computed" data-ref="sizing_report">0.021</data> to <data data-kind="computed" data-ref="sizing_report">0.032</data> cents.</p>
+
+<p><b>These numbers hold only at the calculated speed.</b> In <a href="#s-4-4" data-secref="4.4">Section 4.4</a> we assumed that a real server reaches half of its bound. At that speed only <data data-kind="computed" data-ref="sizing_report">2</data> documents at once fit into the limit of <data data-kind="computed" data-ref="sizing_report">8 s</data> instead of ten. The fleet grows from six cards to <data data-kind="computed" data-ref="sizing_report">31</data>, and a document costs <data data-kind="computed" data-ref="sizing_report">0.227</data> cents. Even this estimate is too low. Two documents are processed in <data data-kind="computed" data-ref="sizing_report">7.7 s</data>, which leaves almost no time for waiting. With the margin of Chapter 13 an L4 could not handle even one document, which takes <data data-kind="computed" data-ref="sizing_report">7.1 s</data> at this speed. The report therefore states both results, and no card is ordered before a load test. The same correction applies to rented cards and leaves the price of the service unchanged.</p>
+
+<p><b>The ceiling does not decide between the options.</b> All of them stay far below it. Even at the calculated speed our own cards cost 30 to 37 thousand dollars a year more than the service, which charges <data data-kind="computed" data-ref="break_even">12,182</data> to <data data-kind="computed" data-ref="break_even">18,903</data> dollars. We recommend starting with the managed service, provided that its model passes the quality gate and the test of latency and that the documents may be processed there. If the data must stay under the company's control, rented machines with autoscaling cost about the same as own cards and require no purchase. The numbers support buying cards only if the load test confirms the speed and other work fills the daytime.</p>
+
+<p><b>The two cents are spent elsewhere.</b> An hour of work in transport and storage costs <data data-kind="cited" data-ref="eurostat-labour-cost">30.6</data> euros on average in the EU.<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Eurostat, lc_lci_lev</a> A minute of checking by a clerk costs <data data-kind="computed" data-ref="token_cost">54</data> cents. If the ceiling has to cover such checks, the remainder pays for one minute on <data data-kind="computed" data-ref="token_cost">3.5%</data> of the documents. A model that sends one document in twenty to a person breaks the ceiling at any price of a token. Recognising the scans, if the ceiling covers it, reduces the remainder further. The report should therefore state the share of documents that need checking, and the quality of the model matters more here than the cost of the card.</p>
+
+<p>The report has to be repeated when the volume, the model or the prices change. Keep the listing with its inputs in the repository, and replace the calculated speed with the result of the load test. How the total is divided between several business units is explained in <a href="#s-15-6" data-secref="15.6">Section 15.6</a>.</p>
+
+<h3 id="s-17-7" data-level="3"><span class="num">17.7</span>In depth: sensitivity to the assumptions</h3>
+
+<h4 data-level="3">Which input moves the result most</h4>
+<p data-level="3">The table comes from the report of the previous section and is sorted by the spread. The second column gives the range of the input, the third the cost of a document at both ends of that range in cents.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="sizing_report"><table>
+<thead><tr><th>Input</th><th>Range</th><th>Cost</th><th>Spread</th></tr></thead>
+<tbody>
+<tr><th scope="row">Speed, share</th><td>0.5 to 1</td><td>0.227 to 0.084</td><td>0.143</td></tr>
+<tr><th scope="row">Documents a day</th><td>79,920 to 319,680</td><td>0.131 to 0.055</td><td>0.076</td></tr>
+<tr><th scope="row">Staff hours a month</th><td>20 to 80</td><td>0.063 to 0.126</td><td>0.064</td></tr>
+<tr><th scope="row">Staff hour, euros</th><td>30.6 to 58.5</td><td>0.068 to 0.093</td><td>0.025</td></tr>
+<tr><th scope="row">Peak, documents/s</th><td>3.7 to 6.6</td><td>0.066 to 0.084</td><td>0.018</td></tr>
+<tr><th scope="row">Depreciation, years</th><td>3 to 6</td><td>0.092 to 0.076</td><td>0.016</td></tr>
+<tr><th scope="row">Rack unit, dollars</th><td>50 to 200</td><td>0.080 to 0.092</td><td>0.012</td></tr>
+<tr><th scope="row">Maintenance, share</th><td>0 to 0.1</td><td>0.079 to 0.089</td><td>0.009</td></tr>
+<tr><th scope="row">Server, dollars</th><td>14,404 to 21,208</td><td>0.084 to 0.091</td><td>0.007</td></tr>
+<tr><th scope="row">Electricity, euros</th><td>0.0928 to 0.2666</td><td>0.081 to 0.086</td><td>0.005</td></tr>
+<tr><th scope="row">Card, dollars</th><td>4,367 to 5,560</td><td>0.084 to 0.088</td><td>0.004</td></tr>
+<tr><th scope="row">PUE</th><td>1.36 to 1.52</td><td>0.083 to 0.084</td><td>0.001</td></tr>
+</tbody></table></div>
+
+<p data-level="3">The speed of the replica moves the result most, followed by the volume and the work of people. None of the three has been measured. The price of the card comes near the end of the list. Before asking for a discount on cards, run a load test, count the documents of a month and find out how many hours the operators spend on a comparable service.</p>
+
+<p data-level="3">Some ranges come from sources. Electricity runs from the price in Finland to that in Ireland, the lowest and the highest in the EU.<a class="src" data-source="eurostat-electricity" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/nrg_pc_205?format=JSON&amp;lang=en&amp;siec=E7000&amp;unit=KWH&amp;currency=EUR&amp;nrg_cons=MWH500-1999&amp;tax=X_VAT&amp;time=2026-S1" target="_blank" rel="noreferrer">Eurostat, nrg_pc_205</a> The staff hour runs from the average in transport and storage across the EU to that of information and communication in Germany.<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Eurostat, lc_lci_lev</a> The lower speed follows the assumption of <a href="#s-4-4" data-secref="4.4">Section 4.4</a>. The lower PUE is the average of the same survey weighted by the size of the site.<a class="src" data-source="uptime-pue-2026" href="https://intelligence.uptimeinstitute.com/resource/growing-pue-advantage-larger-data-centers" target="_blank" rel="noreferrer">Uptime Institute, survey of 2026</a> We chose the other ranges ourselves. A narrow range makes an input look harmless, so the ranges have to be agreed before the table is read.</p>
+
+<h4 data-level="3">Several inputs at once</h4>
+<p data-level="3">Changing one input at a time does not show what happens if several estimates are wrong together. If every input takes its least favourable value, a document costs <data data-kind="computed" data-ref="sizing_report">0.563</data> cents and still stays under the ceiling. If every input takes its most favourable value, the cost falls to <data data-kind="computed" data-ref="sizing_report">0.018</data> cents, slightly below the lowest rate of the service. Not all twelve inputs have to improve for own cards to win. Four favourable values are enough to undercut the highest rate of the service, and seven to undercut the lowest. The first four are twice the volume, a flatter peak, half the staff hours and six years of depreciation, all at the full calculated speed. The conclusion about the ceiling is therefore stable within our ranges, while the choice of the service depends on a few inputs that the company can check itself.</p>
+
+<h4 data-level="3">The depreciation period</h4>
+<p data-level="3">A longer period lowers the annual cost and raises the risk. At six years a document costs <data data-kind="computed" data-ref="sizing_report">0.076</data> cents and at three <data data-kind="computed" data-ref="sizing_report">0.092</data>. The period ends when the card no longer serves its purpose, which may happen before it breaks. A new model may need more memory or a number format that the card cannot compute, as with FP4 (four-bit floating point) in <a href="#s-4-7" data-secref="4.7">Section 4.7</a>. We therefore take the period for which the model and the card have been planned, and use the period from the company's accounts only for the accounts.</p>
+
+<h4 data-level="3">The speed of the replica</h4>
+<p data-level="3">The speed acts on the cost in two ways. A slower card completes fewer documents per second. It also needs more time for each document, so fewer of them may run at once. At 80% of the calculated speed ten documents take <data data-kind="computed" data-ref="sizing_report">7.7 s</data>, which still fits into the limit with almost no time for waiting, and the fleet grows by one card. Below <data data-kind="computed" data-ref="sizing_report">77%</data> the number of places has to fall, and the cost rises much faster than the speed drops. At half the speed the fleet of <data data-kind="computed" data-ref="sizing_report">31</data> cards is five times larger than the first estimate.</p>
+<p data-level="3">With only two documents at once the L4 is hardly suitable for this work. A card with faster memory would then be compared in the same report. A load test on one rented card answers the question at the price of a few machine hours. Do it before anything is bought.</p>
+
+<h4 data-level="3">Prices that change</h4>
+<p data-level="3">All prices here were read on one day. If the price of the service falls, the break-even point moves to a larger volume, while the cost of a purchased card stays as it was. Calculate the comparison with a price a third lower as well. If the decision changes, prefer the option that is easier to leave. For a service that is a short contract, for rented cards a commitment of one year instead of three.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>The team switches off four of its six own cards during the day and reports that the cost of a document has halved. Is this right?</summary>
+<div class="ans"><p>No. The cards, the servers, the rack and the people are paid for whether the cards run or not, and only electricity and cooling are saved. In our calculation this is about a thousandth of a cent per document. The cost would halve for rented machines, or if the free cards took on work that is needed anyway.</p></div>
+</details>
+<details>
+<summary>A managed service costs 0.0285 cents per document. Why may own cards never reach this price, however large the volume?</summary>
+<div class="ans"><p>With a sharp peak each new card works for a few hours a day. If one more card costs more than the service would charge for the documents that this card takes, a larger volume does not help. A flatter load or other work in the quiet hours does.</p></div>
+</details>
+<details>
+<summary>A report gives the cost of a document as 0.084 cents and lists no assumptions. What should a manager ask first?</summary>
+<div class="ans"><p>Ask how the speed of the card was obtained, because this input moves the result most and a calculated speed is an upper bound. Then ask for the number of documents a day, the hours of work included and the failure that the spare card covers. Finally, compare the quality and the latency of the alternative under the same conditions.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>The cost of a document is the full cost of the fleet divided by the documents processed. The price of an hour divided by the peak of a benchmark is several times lower than the real cost.</li>
+<li>For a small fleet the work of people costs more than the cards. Idle time costs more than the processing itself.</li>
+<li>Scaling down saves money on rented cards. Your own cards become cheaper per document only when they do other useful work.</li>
+<li>A managed service is compared at equal quality, latency, token counts and place of processing. For Transkontinent it costs 2.6 to 4 times less than own cards.</li>
+<li>A break-even point depends on the shape of the load as well as on the volume. With a sharp peak there may be none.</li>
+<li>The speed of the card must be measured before a purchase. At half the calculated speed the fleet of Transkontinent would need at least five times as many cards.</li>
+<li>A sizing report states the basis and the range of every input and names what has not been verified.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-3" data-secref="3">Chapter 3: load tests and the sustainable rate</a>
+<a href="#ch-4" data-secref="4">Chapter 4: accelerators and their power</a>
+<a href="#s-9-5" data-secref="9.5">Section 9.5: the quality gate</a>
+<a href="#ch-13" data-secref="13">Chapter 13: scaling and replica-hours</a>
+<a href="#s-15-6" data-secref="15.6">Section 15.6: internal chargeback</a>
+</p>
+</div>
+</section>

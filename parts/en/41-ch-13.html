@@ -1,0 +1,788 @@
+<!-- ────────────────────────── CHAPTER 13 ────────────────────────── -->
+<section class="chapter" id="ch-13">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Chapter thirteen</p><span class="strata" role="img" aria-label="Layers of the chapter: accelerators and network, platform and operations"><i></i><i></i><i></i><i></i><i data-s="E"></i><i data-s="F"></i><i></i></span></div>
+  <h2 id="s-13"><span class="num">13</span>Scaling, cold starts and weight delivery</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>explain why GPU utilisation does not tell how many replicas are missing;</li>
+<li>choose a queue signal and calculate its threshold from the latency requirement;</li>
+<li>break the start of a replica into stages and find the one to shorten first;</li>
+<li>compare the ways of delivering weights by the number of nodes;</li>
+<li>configure Kubernetes Event-driven Autoscaling (KEDA) with a queue signal, a schedule and a fallback.</li>
+</ul>
+</div>
+
+<h3 id="s-13-1"><span class="num">13.1</span>The task: the night peak at Transkontinent</h3>
+<div class="rec">
+  <span class="name"><a href="#s-g-2" data-secref="G.2">Case CF3 · Transkontinent Logistics</a></span>
+  <span class="tag">1,500 tokens in, 120 out</span>
+  <span class="tag">Qwen3 8B</span>
+  <span class="tag">night peak</span>
+  <span>a freight carrier working in six countries</span>
+</div>
+
+<p>Transkontinent handles <data data-kind="required" data-ref="CF3">40,000 shipments a day</data>. The model reads the documents of a shipment and returns the sender, the consignee, the weight and the customs codes in a fixed form. The 95th percentile of the processing time of a document must not exceed <data data-kind="required" data-ref="CF3">8 seconds</data>. The model receives text that has already been extracted. Recognising scans is outside the scope of this book.</p>
+
+<p>The case gives the number of shipments and the time limit. The rest of the load we assume for the calculation. A shipment has four documents on average. A document holds 1,500 tokens, and the answer has 90 to 150 tokens, 120 on average. Most depots send the papers of the day when they close, so the load rises at 21:00 and stays high until the middle of the night.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Time</th><th>Documents per second</th></tr></thead>
+<tbody>
+<tr><th scope="row">2:45 to 21:00</th><td>0.6</td></tr>
+<tr><th scope="row">21:00 to 21:15</th><td>rises from 0.6 to 6.6</td></tr>
+<tr><th scope="row">21:15 to 1:30</th><td>6.6</td></tr>
+<tr><th scope="row">1:30 to 2:45</th><td>falls from 6.6 to 0.6</td></tr>
+</tbody></table></div>
+
+<p>This profile adds up to <data data-kind="computed" data-ref="naive_autoscaler">159,840</data> documents a day, about four per shipment. The peak is eleven times the quiet load, and it is reached within fifteen minutes.</p>
+
+<p>We run Qwen3 8B in the eight-bit floating point format (FP8) on L4 cards with 24 GB of memory, one card per replica. A <b>replica</b> is one copy of the server with its own card. The duration of a step comes from the model of <a href="#s-6-1" data-secref="6.1">Section 6.1</a>, which rests on the bounds of <a href="#s-1-4" data-secref="1.4">Section 1.4</a>. It counts a cache of 3,350 tokens per sequence. Documents are shorter, so in this respect the calculation leaves a small margin. The model itself gives an upper bound on speed, and a real server may need more replicas. <a href="#s-17-6" data-secref="17.6">Section 17.6</a> shows how the fleet changes at half the speed.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_autoscaler"><table>
+<thead><tr><th>Documents at once</th><th>Time per document</th><th>Documents per second</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>3.6 s</td><td>0.28</td></tr>
+<tr><th scope="row">7</th><td>5.3 s</td><td>1.32</td></tr>
+<tr><th scope="row">10</th><td>6.2 s</td><td>1.62</td></tr>
+</tbody></table></div>
+
+<p>With ten documents at once a replica needs <data data-kind="computed" data-ref="naive_autoscaler">6.2 s</data> per document. That leaves less than two seconds for waiting. We therefore start the server with <code>--max-num-seqs 10</code>. Memory allows more: ten documents take 16,500 tokens of cache, while the card has room for 24 sequences of 3,500 tokens according to <a href="#s-2-5" data-secref="2.5">Section 2.5</a>. Here the time limit restricts the replica, and the memory does not.</p>
+
+<p>The peak needs <data data-kind="computed" data-ref="naive_autoscaler">4.1</data> replicas at the highest rate, so at least five. One replica is enough for the quiet hours, and we keep two in case a card fails. A constant fleet of eight replicas would use 192 replica-hours a day, most of them for almost idle cards. The task is to add replicas before documents start to wait too long and to remove them after the peak.</p>
+
+<h3 id="s-13-2"><span class="num">13.2</span>Why GPU utilisation is a poor signal</h3>
+
+<p>The utilisation shown by <code>nvidia-smi</code> is the percentage of time during which at least one program was running on the card. The sample period is between <data data-kind="cited" data-ref="nvidia-smi-utilization">1/6 second and 1 second</data>, depending on the product.<a class="src" data-source="nvidia-smi-utilization" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, nvidia-smi documentation</a> The value does not say how much of the card the program used. A server with one sequence runs step after step without a pause, and its utilisation is close to 100%, just as with ten.</p>
+
+<p>In Kubernetes this metric usually comes from dcgm-exporter, which reads the cards through NVIDIA Data Center GPU Manager (DCGM). For years it was called <code>DCGM_FI_DEV_GPU_UTIL</code> and was given as a percentage. Since version 4.9.0 the default set contains <code>DCGM_FI_DEV_GPU_UTIL_RATIO</code> with values from 0 to 1.<a class="src" data-source="dcgm-exporter" href="https://github.com/NVIDIA/dcgm-exporter/releases" target="_blank" rel="noreferrer">dcgm-exporter, releases</a> After such an upgrade a query for the old name returns nothing, and a threshold of 80 is never reached. The finer DCGM metrics do not solve the problem either. The activity of the compute units also counts the time they spend waiting for memory.<a class="src" data-source="dcgm-profiling" href="https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html" target="_blank" rel="noreferrer">NVIDIA DCGM, Feature Overview</a></p>
+
+<p>The listing simulates a day of Transkontinent with a scaler that watches utilisation. Every 15 simulated seconds it divides the total utilisation by the target and rounds up, as the Horizontal Pod Autoscaler (HPA) of Kubernetes does. A new replica starts serving after ten minutes.</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">naive_autoscaler.py</span></figcaption><pre><code>import heapq
+import math
+import random
+from collections import deque
+from collections.abc import Callable
+from itertools import pairwise
+
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * 1.5    # seconds per step, chapter 6
+OUTPUT, PLACES, LIMIT = (90, 105, 120, 135, 150), 10, 8.0      # tokens out, places per replica, seconds
+LEAST, MOST, TICK, WINDOW = 2, 10, 15, 300                     # replicas, replicas, seconds, seconds
+LOW, HIGH = 0.6, 6.6                                           # documents per second
+KNOTS = ((0, LOW), (9, LOW), (9.25, HIGH), (13.5, HIGH), (14.75, LOW), (24, LOW))   # hours after noon
+
+Signal = Callable[[float, int, int, float], float]
+
+
+def rate(second: float) -&gt; float:
+    hour = second / 3600
+    for (a, low), (b, high) in pairwise(KNOTS):
+        if hour &lt;= b:
+            return low + (high - low) * (hour - a) / (b - a)
+    return LOW
+
+
+class Replica:
+    def __init__(self, born: float, ready: float) -&gt; None:
+        self.born, self.ready, self.clock = born, ready, ready
+        self.tokens = self.busy = 0.0
+        self.running: list[tuple[float, float]] = []
+        self.waiting: deque[tuple[float, int]] = deque()
+        self.leaving = False
+
+    def requests(self) -&gt; int:
+        return len(self.running) + len(self.waiting)
+
+    def advance(self, now: float, finished: list[tuple[float, float]]) -&gt; None:
+        while self.clock &lt;= now:
+            while self.waiting and len(self.running) &lt; PLACES and self.clock &lt;= now:
+                arrival, output = self.waiting.popleft()
+                self.clock = max(self.clock, arrival) + PREFILL
+                self.busy += PREFILL
+                heapq.heappush(self.running, (self.tokens + output, arrival))
+            if not self.running:
+                self.clock = now
+                return
+            step = STEP + PER_SEQUENCE * len(self.running)
+            left = (self.running[0][0] - self.tokens) * step
+            span = max(0.0, min(left, now - self.clock))
+            self.tokens, self.busy, self.clock = self.tokens + span / step, self.busy + span, self.clock + span
+            if span &lt; left:
+                return
+            self.tokens, arrival = heapq.heappop(self.running)
+            finished.append((arrival, self.clock - arrival))
+
+
+def simulate(signal: Signal, start: float) -&gt; tuple[list[tuple[float, float]], float, dict[int, list[float]]]:
+    rng, hours = random.Random(1), 0.0
+    finished: list[tuple[float, float]] = []
+    fleet, wishes = [Replica(0, 0) for _ in range(LEAST)], deque[int](maxlen=WINDOW // TICK)
+    trace: dict[int, list[float]] = {}
+    arrival = rng.expovariate(LOW)
+    for now in range(TICK, 86400 + TICK, TICK):
+        while arrival &lt; now:
+            serving = [r for r in fleet if r.ready &lt;= arrival and not r.leaving]
+            for replica in serving:
+                replica.advance(arrival, finished)
+            min(serving, key=Replica.requests).waiting.append((arrival, rng.choice(OUTPUT)))
+            arrival += rng.expovariate(rate(arrival))
+        for replica in fleet:
+            if replica.ready &lt;= now:
+                replica.advance(now, finished)
+        hours += sum(now - r.born for r in fleet if r.leaving and not r.requests()) / 3600
+        fleet = [r for r in fleet if not r.leaving or r.requests()]
+        active = [r for r in fleet if not r.leaving]
+        active.sort(key=lambda r: (r.ready &lt;= now, r.requests()))
+        running, waiting = sum(len(r.running) for r in active), sum(len(r.waiting) for r in active)
+        busy, ready, current = sum(r.busy for r in active) / TICK, sum(r.ready &lt;= now for r in active), len(active)
+        trace[now] = [rate(now), running, waiting, busy / ready, ready, current]
+        need = signal(now, running, waiting, busy)
+        wishes.append(current if abs(need / current - 1) &lt;= 0.1 else math.ceil(need))
+        wanted = wishes[-1] if wishes[-1] &gt;= current else min(current, max(wishes))
+        wanted = min(MOST, max(LEAST, min(wanted, max(2 * current, current + 4))))
+        fleet += [Replica(now, now + start) for _ in range(current, wanted)]
+        for replica in active[:max(0, current - wanted)]:
+            replica.leaving, replica.clock = True, min(replica.clock, now)
+        for replica in fleet:
+            replica.busy = 0.0
+    return finished, hours + sum(86400 - r.born for r in fleet) / 3600, trace
+
+
+def late(finished: list[tuple[float, float]], since: float = 0, until: float = 24) -&gt; float:
+    times = [taken for arrival, taken in finished if since &lt;= arrival / 3600 &lt; until]
+    return sum(taken &gt; LIMIT for taken in times) / len(times)
+
+
+def by_utilisation(target: float) -&gt; Signal:
+    return lambda now, running, waiting, busy: busy / target
+
+
+if __name__ == "__main__":
+    for places in (1, 7, PLACES):
+        seconds = sum(OUTPUT) / len(OUTPUT) * (STEP + PER_SEQUENCE * places) + places * PREFILL
+        print(f"{places} at once: {seconds:.1f} s per document, {places / seconds:.2f} documents/s")
+    assert seconds &lt; LIMIT
+    day = sum(rate(second) for second in range(86400))
+    print(f"documents a day: {day:,.0f}, replicas at the peak: {HIGH * seconds / places:.1f}")
+    print("target: over 8 s in the day, over 8 s from 21 to 22, replica-hours, changes")
+    for target in (0.8, 0.9, 0.95):
+        finished, hours, trace = simulate(by_utilisation(target), 600)
+        counts = [int(point[5]) for point in trace.values()]
+        changes = sum(a != b for a, b in pairwise(counts))
+        whole, rise = late(finished), late(finished, 9, 10)
+        print(f"{target:.0%}: {whole:.1%}, {rise:.1%}, {hours:.0f}, {changes}")
+        if target == 0.9:
+            shown = trace
+    assert changes == 0
+    print("target 90%, five minutes to: documents/s, running, most waiting, utilisation, replicas")
+    for minute in range(-15, 91, 5):
+        end, clock = 9 * 3600 + 60 * minute, 21 * 60 + minute
+        span = [shown[t] for t in range(end - 300 + TICK, end + TICK, TICK)]
+        running, share = (sum(point[i] for point in span) / len(span) for i in (1, 3))
+        waiting = max(point[2] for point in span)
+        print(f"{clock // 60}:{clock % 60:02d} {rate(end):3.1f} {running:2.0f} {waiting:2.0f} "
+              f"{share:4.0%} {shown[end][4]:2.0f}")
+        assert share &gt; 0.98 or minute &lt; 10</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="STEP, PER_SEQUENCE, PREFILL =">line 8</span><p>The step model of Chapter 6. The last value is the prefill time of a document of 1,500 tokens.</p></div>
+<div><span class="at" data-anchor="def advance(self">line 36</span><p>Moves a replica to the given moment. It admits waiting documents while there are free places and jumps from one finished document to the next.</p></div>
+<div><span class="at" data-anchor="min(serving, key=Replica.requests)">line 67</span><p>The router sends a document to the replica with the fewest requests.</p></div>
+<div><span class="at" data-anchor="need = signal(now">line 79</span><p>The signal returns the wanted number of replicas as a fraction. The next lines apply the tolerance, the stabilisation window and the scale-up limit of the HPA.</p></div>
+<div><span class="at" data-anchor="replica.leaving, replica.clock =">line 85</span><p>A replica that is being removed gets no new documents and finishes the ones it has.</p></div>
+<div><span class="at" data-anchor="return lambda now, running, waiting, busy: busy / target">line 97</span><p>The utilisation signal. It cannot exceed the number of ready replicas divided by the target.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="naive_autoscaler"><table>
+<thead><tr><th>Target</th><th>Late, day</th><th>Late, 21 to 22</th><th>Replica-hours</th></tr></thead>
+<tbody>
+<tr><th scope="row">80%</th><td>0.0%</td><td>0.1%</td><td>129</td></tr>
+<tr><th scope="row">90%</th><td>2.0%</td><td>15.2%</td><td>108</td></tr>
+<tr><th scope="row">95%</th><td>82.4%</td><td>95.4%</td><td>48</td></tr>
+</tbody></table></div>
+
+<p>We call a document late if it took longer than eight seconds. At a target of 95% the scaler never adds a replica. Utilisation cannot rise above 100%, the ratio to the target is then 1.05, and the HPA ignores deviations of up to 10%. Two replicas face the whole night peak, and the queue grows for hours. At 80% the documents arrive on time, but the scaler holds ten replicas throughout the peak, twice the necessary number. The count changes <data data-kind="computed" data-ref="naive_autoscaler">32</data> times in a day, because random gaps between documents move the utilisation of a lightly loaded card.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="naive_autoscaler">
+<svg viewBox="0 0 880 400" role="img" aria-label="Four curves over one time axis from 20:45 to 22:30: the load rises elevenfold, requests queue up, GPU utilisation stays at its ceiling and ready replicas are added one at a time up to ten">
+  <text x="20" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">load</text>
+  <text x="20" y="67" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">documents/s</text>
+  <line x1="210" y1="94" x2="830" y2="94" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M210.0,88.9 L239.5,88.9 L269.0,88.9 L298.6,88.9 L328.1,71.9 L357.6,54.9 L387.1,37.9 L416.7,37.9 L446.2,37.9 L475.7,37.9 L505.2,37.9 L534.8,37.9 L564.3,37.9 L593.8,37.9 L623.3,37.9 L652.9,37.9 L682.4,37.9 L711.9,37.9 L741.4,37.9 L771.0,37.9 L800.5,37.9 L830.0,37.9" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="202" y="92.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.6</text>
+  <text x="202" y="41.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6.6</text>
+  <text x="20" y="142" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">requests</text>
+  <text x="20" y="159" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">running and waiting</text>
+  <line x1="210" y1="186" x2="830" y2="186" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="351.6" y="184.3" width="12" height="1.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="381.1" y="174.1" width="12" height="11.9" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="410.7" y="127.3" width="12" height="58.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="440.2" y="128.2" width="12" height="57.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="499.2" y="184.3" width="12" height="1.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="587.8" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="617.3" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="646.9" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <path d="M210.0,184.3 L239.5,184.3 L269.0,184.3 L298.6,183.4 L328.1,180.1 L357.6,170.7 L387.1,157.1 L416.7,152.0 L446.2,154.6 L475.7,158.8 L505.2,158.8 L534.8,159.7 L564.3,160.5 L593.8,159.7 L623.3,163.1 L652.9,160.5 L682.4,162.2 L711.9,159.7 L741.4,162.2 L771.0,163.1 L800.5,161.3 L830.0,163.9" fill="none" stroke="currentColor" stroke-width="1.8"/>
+  <text x="460.19" y="137.35" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">up to 69 waiting</text>
+  <text x="20" y="234" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">GPU utilisation</text>
+  <text x="20" y="251" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">target 90%</text>
+  <line x1="210" y1="278" x2="830" y2="278" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M210.0,239.7 L239.5,243.4 L269.0,240.9 L298.6,238.4 L328.1,221.7 L357.6,216.2 L387.1,216.8 L416.7,216.2 L446.2,216.8 L475.7,216.2 L505.2,216.8 L534.8,216.2 L564.3,216.8 L593.8,216.2 L623.3,216.8 L652.9,216.2 L682.4,216.8 L711.9,216.2 L741.4,216.8 L771.0,216.2 L800.5,216.2 L830.0,216.2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="202" y="220.182" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100%</text>
+  <text x="20" y="326" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">ready replicas</text>
+  <text x="20" y="343" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">5 are enough</text>
+  <line x1="210" y1="370" x2="830" y2="370" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="210" y1="339.091" x2="830" y2="339.091" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <path d="M210.0,351.5 H239.5 V351.5 H269.0 V351.5 H298.6 V351.5 H328.1 V351.5 H357.6 V351.5 H387.1 V345.3 H416.7 V345.3 H446.2 V339.1 H475.7 V339.1 H505.2 V332.9 H534.8 V332.9 H564.3 V326.7 H593.8 V326.7 H623.3 V320.5 H652.9 V320.5 H682.4 V314.4 H711.9 V314.4 H741.4 V308.2 H771.0 V308.2 H800.5 V308.2 H830.0 V308.2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="202" y="343.091" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <text x="202" y="312.182" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="210" y1="370" x2="210" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="210" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20:45</text>
+  <line x1="298.571" y1="370" x2="298.571" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="298.571" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:00</text>
+  <line x1="387.143" y1="370" x2="387.143" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="387.143" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:15</text>
+  <line x1="475.714" y1="370" x2="475.714" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="475.714" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:30</text>
+  <line x1="564.286" y1="370" x2="564.286" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="564.286" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:45</text>
+  <line x1="652.857" y1="370" x2="652.857" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="652.857" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:00</text>
+  <line x1="741.429" y1="370" x2="741.429" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="741.429" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:15</text>
+  <line x1="830" y1="370" x2="830" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="830" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:30</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Utilisation reaches its ceiling before the queue appears and stays there after the queue has gone. With a target of 90% the scaler adds one replica per start time and does not stop at the five that are enough.</figcaption>
+</figure>
+
+<p>The diagram shows two consequences of the ceiling. First, the scaler learns that replicas are missing but not how many. A utilisation of 100% with a target of 90% asks for at most 11% more, which is one replica at a time. The new one needs ten minutes to start, and only then does the scaler take the next step. Second, the signal does not fall when there are enough replicas. Ten replicas at the peak are busy almost all the time, because each of them has two or three documents.</p>
+
+<div class="warn"><b>Common mistake</b>Carrying a utilisation target of 70% or 80% over from services that run on processors. There, utilisation grows in proportion to the load. On a card it reaches the ceiling with the first few requests.</div>
+
+<h3 id="s-13-3"><span class="num">13.3</span>Queue and cache signals</h3>
+
+<p>The model server knows how many requests it has, and this number has no ceiling. vLLM publishes three suitable metrics.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>What it misses</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>vllm:num_requests_running</code></th><td>Stops at the limit of <code>--max-num-seqs</code></td></tr>
+<tr><th scope="row"><code>vllm:num_requests_waiting</code></th><td>Stays at zero until that limit is reached</td></tr>
+<tr><th scope="row"><code>vllm:kv_cache_usage_perc</code></th><td>Shows memory in use, and long requests raise it without any queue</td></tr>
+</tbody></table></div>
+
+<p>The first two metrics complement each other, and their sum is the number of requests in the system. SGLang 1.0.1 calls them <code>sglang:num_running_reqs</code> and <code>sglang:num_queue_reqs</code>. Cache usage suits an alert better than a scaler. For long requests a high value is the normal state of a well-used server, while for our short documents the cache is never more than a quarter full. If memory is what limits the replica, a growing queue will show it anyway, because vLLM holds back requests that do not fit into the cache.</p>
+
+<p>The HPA turns the sum into a number of replicas. When the target is set per replica, it divides the total by the target and rounds up.<a class="src" data-source="k8s-replica-calculator" href="https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/controller/podautoscaler/replica_calculator.go" target="_blank" rel="noreferrer">Kubernetes 1.38.0, replica_calculator.go</a> Three more rules affect the result.<a class="src" data-source="k8s-hpa" href="https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/" target="_blank" rel="noreferrer">Kubernetes 1.38, Horizontal Pod Autoscaling</a></p>
+<ul>
+<li>The calculation is repeated every <data data-kind="cited" data-ref="k8s-hpa">15 seconds</data>. If the ratio to the target differs from one by no more than 10%, nothing changes.</li>
+<li>Scaling up is immediate. In <data data-kind="cited" data-ref="k8s-hpa">15 seconds</data> the count may double or grow by four, whichever is larger.</li>
+<li>Scaling down uses the highest proposal of the last <data data-kind="cited" data-ref="k8s-hpa">300 seconds</data>. This stabilisation window keeps replicas through short pauses.</li>
+</ul>
+
+<p>The threshold follows from the table in Section 13.1. A replica takes ten documents, and at ten it needs <data data-kind="computed" data-ref="naive_autoscaler">6.2 s</data>. We set the threshold to seven, where a document takes <data data-kind="computed" data-ref="naive_autoscaler">5.3 s</data>. The three free places absorb random bursts and part of the load that arrives while a new replica is starting.</p>
+
+<p>The second listing runs the same simulator with other signals and other start times.</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">scaling_signal.py</span></figcaption><pre><code>import heapq
+import math
+import random
+from collections import deque
+from collections.abc import Callable
+from itertools import pairwise
+
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * 1.5    # seconds per step, chapter 6
+OUTPUT, PLACES, LIMIT = (90, 105, 120, 135, 150), 10, 8.0      # tokens out, places per replica, seconds
+LEAST, MOST, TICK, WINDOW = 2, 10, 15, 300                     # replicas, replicas, seconds, seconds
+LOW, HIGH = 0.6, 6.6                                           # documents per second
+KNOTS = ((0, LOW), (9, LOW), (9.25, HIGH), (13.5, HIGH), (14.75, LOW), (24, LOW))   # hours after noon
+
+Signal = Callable[[float, int, int, float], float]
+
+
+def rate(second: float) -&gt; float:
+    hour = second / 3600
+    for (a, low), (b, high) in pairwise(KNOTS):
+        if hour &lt;= b:
+            return low + (high - low) * (hour - a) / (b - a)
+    return LOW
+
+
+class Replica:
+    def __init__(self, born: float, ready: float) -&gt; None:
+        self.born, self.ready, self.clock = born, ready, ready
+        self.tokens = self.busy = 0.0
+        self.running: list[tuple[float, float]] = []
+        self.waiting: deque[tuple[float, int]] = deque()
+        self.leaving = False
+
+    def requests(self) -&gt; int:
+        return len(self.running) + len(self.waiting)
+
+    def advance(self, now: float, finished: list[tuple[float, float]]) -&gt; None:
+        while self.clock &lt;= now:
+            while self.waiting and len(self.running) &lt; PLACES and self.clock &lt;= now:
+                arrival, output = self.waiting.popleft()
+                self.clock = max(self.clock, arrival) + PREFILL
+                self.busy += PREFILL
+                heapq.heappush(self.running, (self.tokens + output, arrival))
+            if not self.running:
+                self.clock = now
+                return
+            step = STEP + PER_SEQUENCE * len(self.running)
+            left = (self.running[0][0] - self.tokens) * step
+            span = max(0.0, min(left, now - self.clock))
+            self.tokens, self.busy, self.clock = self.tokens + span / step, self.busy + span, self.clock + span
+            if span &lt; left:
+                return
+            self.tokens, arrival = heapq.heappop(self.running)
+            finished.append((arrival, self.clock - arrival))
+
+
+def simulate(signal: Signal, start: float) -&gt; tuple[list[tuple[float, float]], float, dict[int, list[float]]]:
+    rng, hours = random.Random(1), 0.0
+    finished: list[tuple[float, float]] = []
+    fleet, wishes = [Replica(0, 0) for _ in range(LEAST)], deque[int](maxlen=WINDOW // TICK)
+    trace: dict[int, list[float]] = {}
+    arrival = rng.expovariate(LOW)
+    for now in range(TICK, 86400 + TICK, TICK):
+        while arrival &lt; now:
+            serving = [r for r in fleet if r.ready &lt;= arrival and not r.leaving]
+            for replica in serving:
+                replica.advance(arrival, finished)
+            min(serving, key=Replica.requests).waiting.append((arrival, rng.choice(OUTPUT)))
+            arrival += rng.expovariate(rate(arrival))
+        for replica in fleet:
+            if replica.ready &lt;= now:
+                replica.advance(now, finished)
+        hours += sum(now - r.born for r in fleet if r.leaving and not r.requests()) / 3600
+        fleet = [r for r in fleet if not r.leaving or r.requests()]
+        active = [r for r in fleet if not r.leaving]
+        active.sort(key=lambda r: (r.ready &lt;= now, r.requests()))
+        running, waiting = sum(len(r.running) for r in active), sum(len(r.waiting) for r in active)
+        busy, ready, current = sum(r.busy for r in active) / TICK, sum(r.ready &lt;= now for r in active), len(active)
+        trace[now] = [rate(now), running, waiting, busy / ready, ready, current]
+        need = signal(now, running, waiting, busy)
+        wishes.append(current if abs(need / current - 1) &lt;= 0.1 else math.ceil(need))
+        wanted = wishes[-1] if wishes[-1] &gt;= current else min(current, max(wishes))
+        wanted = min(MOST, max(LEAST, min(wanted, max(2 * current, current + 4))))
+        fleet += [Replica(now, now + start) for _ in range(current, wanted)]
+        for replica in active[:max(0, current - wanted)]:
+            replica.leaving, replica.clock = True, min(replica.clock, now)
+        for replica in fleet:
+            replica.busy = 0.0
+    return finished, hours + sum(86400 - r.born for r in fleet) / 3600, trace
+
+
+def late(finished: list[tuple[float, float]], since: float = 0, until: float = 24) -&gt; float:
+    times = [taken for arrival, taken in finished if since &lt;= arrival / 3600 &lt; until]
+    return sum(taken &gt; LIMIT for taken in times) / len(times)
+
+
+def by_requests(target: float) -&gt; Signal:
+    return lambda now, running, waiting, busy: (running + waiting) / target
+
+
+def with_schedule(signal: Signal, floor: int) -&gt; Signal:
+    def combined(now: float, running: int, waiting: int, busy: float) -&gt; float:
+        inside = 8.75 &lt;= now / 3600 &lt; 13.5     # 20:45 to 1:30
+        return max(signal(now, running, waiting, busy), floor if inside else 0)
+    return combined
+
+
+if __name__ == "__main__":
+    runs: list[tuple[str, Signal, float]] = [
+        ("utilisation 90%", lambda now, running, waiting, busy: busy / 0.9, 600),
+        ("waiting only", lambda now, running, waiting, busy: waiting, 600),
+        ("requests", by_requests(7), 600),
+        ("requests", by_requests(7), 240),
+        ("requests", by_requests(7), 60),
+        ("requests and schedule", with_schedule(by_requests(7), 6), 600)]
+    print("signal, start: over 8 s in the day, over 8 s from 21 to 22, replica-hours")
+    shares = []
+    for name, signal, start in runs:
+        finished, hours, trace = simulate(signal, start)
+        shares.append(late(finished))
+        rise = late(finished, 9, 10)
+        print(f"{name}, {start:.0f} s: {shares[-1]:.2%}, {rise:.1%}, {hours:.1f}")
+    assert shares[5] &lt; 0.0001 &lt; shares[4] * 2 &lt; shares[3] &lt; shares[2] &lt; shares[1]
+    peak = [point[5] for now, point in trace.items() if 9.5 &lt;= now / 3600 &lt; 13.5]
+    calm = [point[5] for now, point in trace.items() if now / 3600 &lt; 8.5 or now / 3600 &gt; 15.5]
+    mean, quiet = sum(peak) / len(peak), sum(calm) / len(calm)
+    print(f"with the schedule, replicas: peak {mean:.1f}, highest {max(peak):.0f}, quiet {quiet:.1f}")
+    times = sorted(taken for _, taken in finished)
+    slow, per_hour = times[int(0.95 * len(times))], len(times) / hours
+    print(f"95th percentile {slow:.1f} s, {len(times):,} documents, {per_hour:,.0f} per replica-hour")
+    most = PLACES / (120 * (STEP + PER_SEQUENCE * PLACES) + PLACES * PREFILL)
+    print(f"share of the highest rate used: {per_hour / 3600 / most:.0%}")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="def by_requests(target">line 96</span><p>The sum of running and waiting documents divided by the threshold. The simulator above it repeats the previous listing.</p></div>
+<div><span class="at" data-anchor="return max(signal(now">line 103</span><p>Of several signals the HPA takes the largest proposal, so the schedule acts as a lower bound and the queue can still ask for more.</p></div>
+<div><span class="at" data-anchor="most = PLACES /">line 130</span><p>The highest rate of a replica. It shows which share of the paid capacity did useful work.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="scaling_signal"><table>
+<thead><tr><th>Signal</th><th>Start</th><th>Late, day</th><th>Late, 21 to 22</th><th>Replica-hours</th></tr></thead>
+<tbody>
+<tr><th scope="row">Utilisation, 90%</th><td>600 s</td><td>1.98%</td><td>15.2%</td><td>107.9</td></tr>
+<tr><th scope="row">Waiting only</th><td>600 s</td><td>31.29%</td><td>45.4%</td><td>89.7</td></tr>
+<tr><th scope="row">Running and waiting</th><td>600 s</td><td>2.44%</td><td>18.7%</td><td>72.3</td></tr>
+<tr><th scope="row">Running and waiting</th><td>240 s</td><td>0.59%</td><td>4.5%</td><td>71.2</td></tr>
+<tr><th scope="row">Running and waiting</th><td>60 s</td><td>0.01%</td><td>0.1%</td><td>70.7</td></tr>
+<tr><th scope="row">The same and a schedule</th><td>600 s</td><td>0.00%</td><td>0.0%</td><td>72.5</td></tr>
+</tbody></table></div>
+
+<p>The sum of requests takes a third fewer replica-hours than utilisation, <data data-kind="computed" data-ref="scaling_signal">72.3</data> against <data data-kind="computed" data-ref="scaling_signal">107.9</data>. It does not make the rise of the load any safer. With a start of ten minutes <data data-kind="computed" data-ref="scaling_signal">18.7%</data> of the documents between 21:00 and 22:00 are late under this signal. The load grows from its lowest to its highest value in fifteen minutes, and the replicas ordered at the beginning of the rise are ready only near its end. The daily share stays under 5%, so the daily 95th percentile meets the requirement and hides a bad hour. We recommend checking the requirement for every hour.</p>
+
+<p>The number of waiting documents alone is the worst of the queue signals. While places are free it is zero, and the scaler removes replicas that are working. Then a queue forms and the scaler orders them again. The count swings all night, and almost a third of the documents are late.</p>
+
+<p>Two measures help during the rise. A shorter start of <data data-kind="computed" data-ref="scaling_signal">60 s</data> lowers the daily share of late documents to <data data-kind="computed" data-ref="scaling_signal">0.01%</data>. A schedule that orders six replicas at 20:45 brings it to zero in our run, and costs almost no extra replica-hours. The peak at Transkontinent comes at the same time every night, so the schedule is the cheaper measure. The queue signal remains necessary for the days when the load differs from the forecast.</p>
+
+<h3 id="s-13-4"><span class="num">13.4</span>The anatomy of a cold start</h3>
+
+<dl class="def"><dt>Cold start</dt><dd>The start of a replica on a node where nothing has been prepared. It lasts from the decision to add a replica to the first request that the replica accepts.</dd></dl>
+
+<p>Published measurements of a vLLM start differ more than tenfold, because they begin at different points.</p>
+<ul>
+<li>A study of vLLM 0.10.1.1 on H100 cards measured <data data-kind="cited" data-ref="vllm-cold-start-study">20.3 s</data> for Llama 3.2 3B. The weights were already in the memory of the node, and the compile cache was filled.<a class="src" data-source="vllm-cold-start-study" href="https://arxiv.org/abs/2606.07362" target="_blank" rel="noreferrer">Kabakibo et al., Breaking the Ice, 2026</a></li>
+<li>Microsoft started Llama 3.1 8B on a node with an A100 and all caches dropped. Pulling the image of <data data-kind="cited" data-ref="ms-container-cold-start">14 GB</data> took <data data-kind="cited" data-ref="ms-container-cold-start">141 s</data> and the start of vLLM <data data-kind="cited" data-ref="ms-container-cold-start">176 s</data>.<a class="src" data-source="ms-container-cold-start" href="https://techcommunity.microsoft.com/blog/linuxandopensourceblog/dissecting-llm-container-cold-start-where-the-time-actually-goes/4508831" target="_blank" rel="noreferrer">Microsoft, Dissecting LLM container cold start</a></li>
+<li>In a third test the cluster had no node with a card and had to order one. A model of <data data-kind="cited" data-ref="aks-weight-delivery">36 GB</data> was ready after <data data-kind="cited" data-ref="aks-weight-delivery">815 s</data> to <data data-kind="cited" data-ref="aks-weight-delivery">1,212 s</data>, and the node took <data data-kind="cited" data-ref="aks-weight-delivery">343 to 405 s</data> of that.<a class="src" data-source="aks-weight-delivery" href="https://techcommunity.microsoft.com/blog/azuredevcommunityblog/ct-p/4574887" target="_blank" rel="noreferrer">Microsoft, comparison of weight delivery on Azure Kubernetes Service</a></li>
+</ul>
+
+<p>For Transkontinent we add up the stages ourselves. The volumes are known: the image of vLLM 0.36.0 takes 10.2 GB in compressed form, and the files of Qwen3 8B FP8 take 9.45 GB.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, vllm/vllm-openai tags</a><a class="src" data-source="qwen3-8b-fp8-files" href="https://huggingface.co/Qwen/Qwen3-8B-FP8/tree/220b46e3b2180893580a4454f21f22d3ebb187d3" target="_blank" rel="noreferrer">Qwen, files of Qwen3-8B-FP8</a> The speeds come from the same publications. An image arrives at <data data-kind="cited" data-ref="aks-weight-delivery">63 to 82 MB/s</data>, weights from an object store at <data data-kind="cited" data-ref="aks-weight-delivery">450 MB/s</data>. In a test by NVIDIA the loader of the Safetensors library read <data data-kind="cited" data-ref="runai-streamer-benchmark">15 GB</data> from a network disk in <data data-kind="cited" data-ref="runai-streamer-benchmark">48 s</data>.<a class="src" data-source="runai-streamer-benchmark" href="https://developer.nvidia.com/blog/reducing-cold-start-latency-for-llm-inference-with-nvidia-runai-model-streamer" target="_blank" rel="noreferrer">NVIDIA, Run:ai Model Streamer benchmark</a> The start of the process, the compilation and the last two stages are our assumptions within the published ranges.</p>
+
+<figure class="code" data-fold="0"><figcaption><span class="file">cold_start.py</span></figcaption><pre><code>import math
+
+IMAGE_GB, WEIGHTS_GB = 10.15, 9.45      # compressed image, files of Qwen3 8B FP8
+STAGES = {                              # seconds: a clean node, a prepared node
+    "node": (360.0, 0.0),
+    "image": (IMAGE_GB / 0.08, 0.0),
+    "process start": (25.0, 25.0),
+    "weight delivery": (WEIGHTS_GB / 0.45, 0.0),
+    "load into the card": (WEIGHTS_GB / 0.31, WEIGHTS_GB / 1.05),
+    "compilation": (20.0, 5.0),
+    "cache and warm-up": (2.0, 2.0),
+    "graph capture": (2.0, 2.0),
+}
+GROWTH, PER_REPLICA = 6.0 / 900, 1.32   # documents/s gained every second; documents/s of a replica
+
+
+def spare_replicas(start: float) -&gt; int:
+    return math.ceil(GROWTH * start / PER_REPLICA)
+
+
+if __name__ == "__main__":
+    clean = sum(before for before, _ in STAGES.values())
+    prepared = sum(after for _, after in STAGES.values())
+    for name, (before, after) in sorted(STAGES.items(), key=lambda item: item[1][1] - item[1][0]):
+        print(f"{name}: {before:.0f} s, {before / clean:.0%}, can be saved {before - after:.0f} s")
+    ready_node = clean - STAGES["node"][0]
+    print(f"clean node {clean:.0f} s, node present {ready_node:.0f} s, prepared node {prepared:.0f} s")
+    assert clean &lt; 600 and ready_node &lt; 240 and prepared &lt; 60
+    for start in (600, 240, 60):
+        growth, spare = GROWTH * start, spare_replicas(start)
+        print(f"start {start} s: the load grows by {growth:.1f} documents/s, spare replicas {spare}")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="(IMAGE_GB / 0.08, 0.0)">line 6</span><p>The first number is the stage on a clean node, the second on a prepared one. An image that is already on the disk is not pulled.</p></div>
+<div><span class="at" data-anchor="(WEIGHTS_GB / 0.31, WEIGHTS_GB / 1.05)">line 9</span><p>The default loader and a loader that reads in several streams, both in GB/s from the NVIDIA measurement.</p></div>
+<div><span class="at" data-anchor="def spare_replicas(start">line 17</span><p>How many replicas the growth of the load requires during one start. Section 13.7 uses the result.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="cold_start"><table>
+<thead><tr><th>Stage</th><th>Duration</th><th>Share</th><th>Can be saved</th></tr></thead>
+<tbody>
+<tr><th scope="row">Node</th><td>360 s</td><td>61%</td><td>360 s</td></tr>
+<tr><th scope="row">Image</th><td>127 s</td><td>22%</td><td>127 s</td></tr>
+<tr><th scope="row">Process start</th><td>25 s</td><td>4%</td><td>0 s</td></tr>
+<tr><th scope="row">Weight delivery</th><td>21 s</td><td>4%</td><td>21 s</td></tr>
+<tr><th scope="row">Load into the card</th><td>30 s</td><td>5%</td><td>21 s</td></tr>
+<tr><th scope="row">Compilation</th><td>20 s</td><td>3%</td><td>15 s</td></tr>
+<tr><th scope="row">Cache and warm-up</th><td>2 s</td><td>0%</td><td>0 s</td></tr>
+<tr><th scope="row">Graph capture</th><td>2 s</td><td>0%</td><td>0 s</td></tr>
+</tbody></table></div>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="cold_start">
+<svg viewBox="0 0 880 384" role="img" aria-label="Stages of a start as bars to scale: on a clean node 587 seconds, of which the node takes 360 and the image 127, with a node present 227 seconds, on a prepared node 43 seconds">
+  <text x="20" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">clean node</text>
+  <rect x="20.0" y="40" width="475.2" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="257.6" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">node 360</text>
+  <rect x="495.2" y="40" width="167.5" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="578.938" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">image 127</text>
+  <rect x="662.7" y="40" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="695.7" y="40" width="27.7" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="723.4" y="40" width="40.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="763.6" y="40" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="790.0" y="40" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="805.314" y="61" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">587 s</text>
+  <text x="20" y="106" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">node present</text>
+  <rect x="20.0" y="116" width="167.5" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="103.737" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">image 127</text>
+  <rect x="187.5" y="116" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="220.5" y="116" width="27.7" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="248.2" y="116" width="40.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="288.4" y="116" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="314.8" y="116" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="330.114" y="137" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">227 s</text>
+  <text x="20" y="182" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">prepared node</text>
+  <rect x="20.0" y="192" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="53.0" y="192" width="11.9" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="64.9" y="192" width="6.6" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="71.5" y="192" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="86.76" y="213" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">43 s</text>
+  <line x1="20" y1="268" x2="812" y2="268" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="20" y1="264" x2="20" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="20" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="152" y1="264" x2="152" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="152" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <line x1="284" y1="264" x2="284" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="284" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <line x1="416" y1="264" x2="416" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="416" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">300</text>
+  <line x1="548" y1="264" x2="548" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="548" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">400</text>
+  <line x1="680" y1="264" x2="680" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="680" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">500</text>
+  <line x1="812" y1="264" x2="812" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="812" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">600</text>
+  <text x="860" y="258" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">seconds</text>
+  <text x="20" y="326" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">after the image, five times larger</text>
+  <rect x="20.0" y="336" width="165.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="102.5" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">process 25</text>
+  <rect x="185.0" y="336" width="138.6" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="254.3" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">weights 21</text>
+  <rect x="323.6" y="336" width="201.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="424.197" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">load 30</text>
+  <rect x="524.8" y="336" width="132.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="590.794" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">compilation 20</text>
+  <rect x="656.8" y="336" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="691.194" y="357" font-family="Inter,sans-serif" font-size="12" fill="currentColor">the rest 4</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The node and the image take five sixths of a cold start. The stages inside vLLM become noticeable only after these two have been removed.</figcaption>
+</figure>
+
+<p>A cold start on a clean node takes <data data-kind="computed" data-ref="cold_start">587 s</data>, and the simulation above rounds it up to ten minutes, since the scaler also needs time to react. The order of work follows from the table.</p>
+
+<p><b>The node comes first.</b> It saves <data data-kind="computed" data-ref="cold_start">360 s</data>, and it is also the most expensive saving, because a waiting node with a card costs as much as a working one. If a single model uses the node, keep a running replica on it instead, so that it takes part of the load. A free node pays off when several models share it.</p>
+
+<p><b>The image comes second.</b> It is pulled in advance to every node, or built into the disk image from which the nodes start. Lazy pulling starts a container before its image has arrived and fetches the files when they are read. In the Microsoft test vLLM then needed more than <data data-kind="cited" data-ref="ms-container-cold-start">900 s</data> to start, while llama.cpp with files fetched ahead started faster than usual.<a class="src" data-source="ms-container-cold-start" href="https://techcommunity.microsoft.com/blog/linuxandopensourceblog/dissecting-llm-container-cold-start-where-the-time-actually-goes/4508831" target="_blank" rel="noreferrer">Microsoft, Dissecting LLM container cold start</a> Test this method with your own server before relying on it.</p>
+
+<p><b>The weights come third.</b> Section 13.5 deals with their delivery. Loading them into the card depends on how the files are read. By default vLLM maps the files into memory, and on the network file systems NFS (Network File System) and Lustre it first reads them ahead if they fit into 90% of the free memory of the node.<a class="src" data-source="vllm-load-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/load.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/load.py</a> The option <code>--load-format runai_streamer</code> reads in several streams and can take the weights straight from an object store.<a class="src" data-source="vllm-runai-streamer" href="https://docs.vllm.ai/en/v0.36.0/models/extensions/runai_model_streamer.html" target="_blank" rel="noreferrer">vLLM 0.36.0, Run:ai Model Streamer</a> In the measurement by NVIDIA the time fell from <data data-kind="cited" data-ref="runai-streamer-benchmark">48 s</data> to <data data-kind="cited" data-ref="runai-streamer-benchmark">14 s</data>. NVIDIA develops this loader, so repeat the measurement on your own disk.</p>
+
+<p><b>Compilation comes last.</b> With a filled cache it took <data data-kind="cited" data-ref="vllm-cold-start-study">3 to 6 s</data> in the study, and <data data-kind="cited" data-ref="vllm-cold-start-study">11 to 21 s</data> without one. The cache directory can be copied between identical nodes.<a class="src" data-source="vllm-torch-compile" href="https://docs.vllm.ai/en/v0.36.0/design/torch_compile/" target="_blank" rel="noreferrer">vLLM 0.36.0, torch.compile</a> vLLM loads it without a check, so only a trusted process may write to it, as <a href="#s-16-2" data-secref="16.2">Section 16.2</a> explains.</p>
+
+<p>Graph capture is hardly worth saving on. The option <code>--enforce-eager</code> removes it together with the compilation, and every later step then becomes slower. In the study the capture took between <data data-kind="cited" data-ref="vllm-cold-start-study">0.33 s</data> and <data data-kind="cited" data-ref="vllm-cold-start-study">1.8 s</data>, depending on the number of batch sizes. A replica that works for five hours does not win those seconds back.</p>
+
+<p>Measure the stages on your own cluster before shortening them. The events of the pod show when the node was assigned and when the image was pulled. The start-up log of vLLM gives the rest, and <a href="#s-5-8" data-secref="5.8">Section 5.8</a> explains its lines.</p>
+
+<h3 id="s-13-5"><span class="num">13.5</span>Delivering the weights</h3>
+
+<p>One replica receives its weights in seconds. Many replicas starting together share the bandwidth of the source, and the time grows with their number. The listing compares five ways for the files of Qwen3 8B FP8. We assume that a node receives <data data-kind="computed" data-ref="weight_delivery">0.45 GB/s</data> and that the store gives all nodes together <data data-kind="computed" data-ref="weight_delivery">2.0 GB/s</data>.</p>
+
+<figure class="code" data-fold="0"><figcaption><span class="file">weight_delivery.py</span></figcaption><pre><code>import math
+
+WEIGHTS = 9.45          # GB of files, Qwen3 8B FP8
+NODE, STORE = 0.45, 2.0         # GB/s: what one node receives, what the store gives to all
+
+
+def from_store(nodes: int) -&gt; float:
+    return max(WEIGHTS / NODE, nodes * WEIGHTS / STORE)
+
+
+def by_tree(nodes: int) -&gt; float:
+    holders = rounds = 0
+    while holders &lt; nodes:              # every node with a full copy passes it to one more node
+        holders += holders + math.floor(STORE / NODE)
+        rounds += 1
+    return rounds * WEIGHTS / NODE
+
+
+def by_peers(nodes: int) -&gt; float:      # a lower bound: the files travel in small pieces
+    return max(WEIGHTS / NODE, nodes * WEIGHTS / (STORE + nodes * NODE))
+
+
+if __name__ == "__main__":
+    counts = (1, 8, 32)
+    # the first start on the nodes, a later start on the same nodes
+    rows = {
+        "store": ([from_store(n) for n in counts], [from_store(n) for n in counts]),
+        "tree": ([by_tree(n) for n in counts], [0.0] * 3),
+        "peers": ([by_peers(n) for n in counts], [0.0] * 3),
+        "image volume": ([from_store(n) for n in counts], [0.0] * 3),
+        "disk filled in advance": ([0.0] * 3, [0.0] * 3),
+    }
+    print(f"one node receives {NODE} GB/s, the store gives {STORE} GB/s")
+    print("delivery to 1, 8, 32 nodes, then a repeated start on 32")
+    for name, (first, repeat) in rows.items():
+        print(f"{name}: " + ", ".join(f"{t:.0f}" for t in [*first, repeat[-1]]) + " s")
+    print(f"the store is the limit from {math.ceil(STORE / NODE)} nodes on")
+    assert by_peers(32) &lt; by_tree(32) &lt; from_store(32)</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="return max(WEIGHTS / NODE, nodes * WEIGHTS / STORE)">line 8</span><p>The slower of two limits: the link of one node or the store that serves them all.</p></div>
+<div><span class="at" data-anchor="holders += holders +">line 14</span><p>In each round the store serves four nodes, and every node with a full copy serves one more.</p></div>
+<div><span class="at" data-anchor="return max(WEIGHTS / NODE, nodes * WEIGHTS / (STORE + nodes * NODE))">line 20</span><p>A node passes on the pieces it already has, so all links work from the start. A real system takes somewhat longer than this bound.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="weight_delivery"><table>
+<thead><tr><th>Way</th><th>1 node</th><th>8 nodes</th><th>32 nodes</th><th>Again</th></tr></thead>
+<tbody>
+<tr><th scope="row">Object store</th><td>21 s</td><td>38 s</td><td>151 s</td><td>151 s</td></tr>
+<tr><th scope="row">Tree of nodes</th><td>21 s</td><td>42 s</td><td>84 s</td><td>0 s</td></tr>
+<tr><th scope="row">Peer to peer</th><td>21 s</td><td>21 s</td><td>21 s</td><td>0 s</td></tr>
+<tr><th scope="row">Image volume</th><td>21 s</td><td>38 s</td><td>151 s</td><td>0 s</td></tr>
+<tr><th scope="row">Disk filled in advance</th><td>0 s</td><td>0 s</td><td>0 s</td><td>0 s</td></tr>
+</tbody></table></div>
+
+<p>The last column is a repeated start on the same 32 nodes. An object store read directly sends everything again, while the other ways leave a copy on the disk of the node. In our example the store becomes the limit from the fifth node on. The schedule of Transkontinent orders four nodes at a time, so the direct way is enough. An exchange between nodes begins to pay off with dozens of nodes or with models of hundreds of gigabytes.</p>
+
+<p><b>Object store.</b> The simplest way. The loader reads the files straight into memory, and the node needs no large disk.</p>
+
+<p><b>Shared file system.</b> Kubernetes mounts one volume on many nodes in the ReadOnlyMany mode. Nothing is copied beforehand, but the bandwidth is shared just as with a store, and the first row of the table applies.</p>
+
+<p><b>Exchange between nodes.</b> Dragonfly distributes files, container images and models between the nodes of a cluster.<a class="src" data-source="dragonfly" href="https://github.com/dragonflyoss/dragonfly" target="_blank" rel="noreferrer">Dragonfly, README</a> It adds one more service to operate.</p>
+
+<p><b>Image volume.</b> A pod can mount an image from a registry as a read-only directory. The image follows the format of the Open Container Initiative (OCI), and the feature has been stable since Kubernetes 1.36.<a class="src" data-source="k8s-image-volume" href="https://kubernetes.io/docs/reference/storage/volume-types/" target="_blank" rel="noreferrer">Kubernetes 1.38, volume types</a> The weights get a version, a hash and the access rules of the registry. The image is pulled while the pod starts, so the first start is no faster. Which kinds of OCI objects are accepted depends on the container runtime, and an ordinary image always is.</p>
+
+<p><b>Disk filled in advance.</b> The weights lie on the local disk of the node before a replica starts there. KServe 0.21 does this with the LocalModelCache resource, which copies a model to a group of nodes. The function is off by default and works with the resources InferenceService and LLMInferenceService.<a class="src" data-source="kserve-model-cache" href="https://kserve.github.io/website/docs/model-serving/generative-inference/modelcache/localmodel" target="_blank" rel="noreferrer">KServe 0.21, Local Model Cache</a><a class="src" data-source="kserve-llmisvc-cache" href="https://github.com/kserve/kserve/blob/v0.21.0/pkg/webhook/admission/llminferenceservice/defaulter.go" target="_blank" rel="noreferrer">KServe 0.21, llminferenceservice/defaulter.go</a> A node ordered from a cloud a minute ago has an empty disk, so this way needs nodes that persist or a prepared disk image.</p>
+
+<p>We advise against building the weights into the image of the server. In the third of the tests above the pull then took <data data-kind="cited" data-ref="aks-weight-delivery">564 s</data> instead of <data data-kind="cited" data-ref="aks-weight-delivery">111 s</data>, and the whole start became the longest of the three. In addition, every update of vLLM would send the weights again.</p>
+
+<p>Whichever way is chosen, check the files on arrival against a signed manifest, as in <a href="#s-16-3" data-secref="16.3">Section 16.3</a>. Sites without an outside network receive the weights in a bundle, which <a href="#s-16-5" data-secref="16.5">Section 16.5</a> describes.</p>
+
+<h3 id="s-13-6"><span class="num">13.6</span>Configuring KEDA</h3>
+
+<p>The HPA cannot read Prometheus by itself. KEDA supplies it with external metrics. From a ScaledObject resource KEDA creates an HPA and answers its queries, while the HPA calculates the number of replicas. KEDA itself only moves the workload between zero and one replica.<a class="src" data-source="keda-scaling" href="https://keda.sh/docs/2.21/concepts/scaling-deployments/" target="_blank" rel="noreferrer">KEDA 2.21, Scaling Deployments</a> The settings below are for KEDA 2.21.2.</p>
+
+<figure class="code" data-fold="0" data-run="no"><figcaption><span class="file">scaled_object.yaml</span></figcaption><pre><code>apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: documents
+  namespace: transkontinent
+spec:
+  scaleTargetRef:
+    name: vllm-documents                # a Deployment
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  fallback:                             # Prometheus does not answer
+    failureThreshold: 3
+    replicas: 6
+    behavior: currentReplicasIfHigher
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+  triggers:
+    - type: prometheus
+      name: requests
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: &gt;-
+          sum(vllm:num_requests_running{namespace="transkontinent"})
+          + sum(vllm:num_requests_waiting{namespace="transkontinent"})
+        threshold: "7"                  # requests per replica
+        ignoreNullValues: "false"       # an empty answer is an error
+    - type: cron
+      name: night
+      metadata:
+        timezone: Europe/Berlin
+        start: 45 20 * * *
+        end: 30 1 * * *
+        desiredReplicas: "6"</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="minReplicaCount: 2">line 9</span><p>The default is zero. Two replicas serve the quiet hours and survive the loss of one card.</p></div>
+<div><span class="at" data-anchor="behavior: currentReplicasIfHigher">line 14</span><p>When more than three queries in a row have failed, KEDA asks for six replicas, or for the current number if it is higher.</p></div>
+<div><span class="at" data-anchor="metricType: AverageValue">line 23</span><p>The total is divided by the threshold, whatever the current number of replicas is.</p></div>
+<div><span class="at" data-anchor="sum(vllm:num_requests_running">line 27</span><p>The query returns one number for the whole service. KEDA rejects an answer with several series.</p></div>
+<div><span class="at" data-anchor="timezone: Europe/Berlin">line 34</span><p>With a named time zone the schedule follows the change to summer time. The window may cross midnight.</p></div>
+</div></figure>
+
+<p>Two triggers work together. The HPA takes the larger of their proposals, so the cron trigger sets a floor of six replicas from 20:45 to 1:30.<a class="src" data-source="keda-cron" href="https://keda.sh/docs/2.21/scalers/cron/" target="_blank" rel="noreferrer">KEDA 2.21, Cron scaler</a> The window opens fifteen minutes before the rise, and the start takes ten. If the start becomes longer, the window has to open earlier. After 1:30 the floor returns to two, and the queue signal decides how fast the replicas go.</p>
+
+<p>The setting <code>ignoreNullValues</code> decides what happens when the metric disappears. By default it is true, and KEDA reads an empty answer as zero.<a class="src" data-source="keda-prometheus" href="https://keda.sh/docs/2.21/scalers/prometheus/" target="_blank" rel="noreferrer">KEDA 2.21, Prometheus scaler</a> If Prometheus loses the servers, the sum of the requests becomes zero. Six replicas remain inside the window of the schedule and two outside it, even if there are many documents. With the value false an empty answer is an error, and after repeated errors the <code>fallback</code> section applies.</p>
+
+<p>Several KEDA settings do not act in our configuration.<a class="src" data-source="keda-scaledobject" href="https://keda.sh/docs/2.21/reference/scaledobject-spec/" target="_blank" rel="noreferrer">KEDA 2.21, ScaledObject specification</a></p>
+<ul>
+<li>The <code>cooldownPeriod</code> of <data data-kind="cited" data-ref="keda-scaledobject">300 seconds</data> applies only to the step from one replica to zero. Scaling from ten to two is governed by the stabilisation window of the HPA.</li>
+<li>The <code>activationThreshold</code> also concerns only the step from zero, and is ignored when the minimum is one or more.</li>
+<li>The <code>pollingInterval</code> of <data data-kind="cited" data-ref="keda-scaledobject">30 seconds</data> does not affect scaling while the minimum is above zero and only sets how often the status of the object is refreshed. The metric is then read when the HPA asks for it, every <data data-kind="cited" data-ref="keda-scaledobject">15 seconds</data>.</li>
+</ul>
+
+<p>Scaling down must not cut off documents that are being processed. When Kubernetes removes a pod, it sends the process a signal to stop and by default waits <data data-kind="cited" data-ref="k8s-pod-lifecycle">30 seconds</data> before killing it.<a class="src" data-source="k8s-pod-lifecycle" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" target="_blank" rel="noreferrer">Kubernetes 1.38, Pod Lifecycle</a> vLLM 0.36.0 aborts the running requests at once, because its option <code>--shutdown-timeout</code> is zero by default.<a class="src" data-source="vllm-shutdown" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> We set <code>--shutdown-timeout 20</code>. A document takes less than eight seconds, so twenty are enough, and the value stays below the waiting time of Kubernetes. For long answers both values have to be raised together. <a href="#s-12-3" data-secref="12.3">Section 12.3</a> shows the manifest of the pod, and <a href="#s-14-6" data-secref="14.6">Section 14.6</a> describes how a whole node is drained.</p>
+
+<p>Watch the scaling itself after the launch. Compare the wanted number of replicas with the ready one, and count the late documents by the hour. If the two numbers differ for longer than a start takes, the cluster has run out of nodes or cards. <a href="#s-14-3" data-secref="14.3">Section 14.3</a> turns such conditions into alerts.</p>
+
+<h3 id="s-13-7" data-level="3"><span class="num">13.7</span>In depth: spare replicas and scaling to zero</h3>
+
+<h4 data-level="3">How many replicas to keep spare</h4>
+<p data-level="3">The spare replicas have to carry the growth of the load during one start. The number is the growth rate multiplied by the start time and divided by the rate of one replica at the threshold. At Transkontinent the load gains six documents per second in fifteen minutes, and a replica with seven documents handles <data data-kind="computed" data-ref="naive_autoscaler">1.32</data> documents per second.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="cold_start"><table>
+<thead><tr><th>Start</th><th>Growth, documents/s</th><th>Spare replicas</th></tr></thead>
+<tbody>
+<tr><th scope="row">600 s</th><td>4.0</td><td>4</td></tr>
+<tr><th scope="row">240 s</th><td>1.6</td><td>2</td></tr>
+<tr><th scope="row">60 s</th><td>0.4</td><td>1</td></tr>
+</tbody></table></div>
+
+<p data-level="3">With a start of ten minutes four spare replicas are needed besides the two that serve the quiet load. That is where the six replicas in the schedule come from. Without a schedule they would have to be kept all day, which adds 96 replica-hours, more than the whole autoscaled service uses. If the peaks cannot be predicted, shortening the start to <data data-kind="computed" data-ref="cold_start">60 s</data> leaves one spare replica instead of four.</p>
+
+<p data-level="3">Even with the schedule only <data data-kind="computed" data-ref="scaling_signal">38%</data> of the highest rate of the replicas is used. The rest pays for the second replica in the quiet hours, the places kept free and the window that opens early. <a href="#s-17-3" data-secref="17.3">Section 17.3</a> turns this share into the cost of a document.</p>
+
+<h4 data-level="3">When scaling to zero makes sense</h4>
+<p data-level="3">Without requests a service can be reduced to zero replicas and cost nothing. The first request then pays for the whole cold start, <data data-kind="computed" data-ref="cold_start">587 s</data> on a clean node and <data data-kind="computed" data-ref="cold_start">43 s</data> on a prepared one. Neither fits into the eight seconds of Transkontinent, and documents arrive there around the clock. Scaling to zero suits test environments, rarely used models and night jobs that may start later.</p>
+
+<p data-level="3">KEDA does this when <code>minReplicaCount</code> is zero. Since Kubernetes 1.37 the HPA can also do it without KEDA, if the signal comes from an external metric or another object. The feature is in beta and on by default.<a class="src" data-source="k8s-hpa" href="https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/" target="_blank" rel="noreferrer">Kubernetes 1.38, Horizontal Pod Autoscaling</a></p>
+
+<p data-level="3">The metrics of vLLM cannot wake a service that has no replicas, because nobody publishes them. In the tutorial of the vLLM Production Stack the first request after scaling to zero gets the error 503.<a class="src" data-source="vllm-stack-keda" href="https://github.com/vllm-project/production-stack/blob/main/tutorials/20-keda-autoscaling.md" target="_blank" rel="noreferrer">vLLM Production Stack, KEDA tutorial</a> The signal has to come from a component that stands before the server.</p>
+<ul data-level="3">
+<li>A queue of jobs suits documents. They wait in a message broker, and KEDA scales by the length of its queue.</li>
+<li>A gateway can count requests and hold them until a replica is ready. <a href="#ch-11" data-secref="11">Chapter 11</a> describes gateways.</li>
+<li>The HTTP add-on of KEDA does the same for ordinary HTTP requests. It can hold a request, return a prepared answer or pass the request to another service, and <code>maxPendingRequests</code> limits how many are held.<a class="src" data-source="keda-http-cold-start" href="https://keda.sh/http-add-on/0.16/user-guide/configure-cold-start/" target="_blank" rel="noreferrer">KEDA HTTP Add-on 0.16, Configure Cold-Start Behavior</a> The add-on is in beta, and the clients and proxies before it must have timeouts longer than the cold start.</li>
+</ul>
+
+<h4 data-level="3">Sleep mode</h4>
+<p data-level="3">vLLM can release the memory of the card without ending the process. With <code>--enable-sleep-mode</code> the first level moves the weights into the memory of the node and discards the cache of keys and values (KV cache). The second level discards both, and after waking the weights have to be loaded again by a separate call.<a class="src" data-source="vllm-sleep-mode" href="https://docs.vllm.ai/en/v0.36.0/features/sleep_mode/" target="_blank" rel="noreferrer">vLLM 0.36.0, Sleep Mode</a> The process and its compiled graphs remain, so waking is faster than a start. Sleep mode does not free the node, and the card is still paid for. It helps when several models take turns on one card.</p>
+<p data-level="3">Over HTTP the mode is controlled only when <code>VLLM_SERVER_DEV_MODE=1</code> is set. The same variable opens other development endpoints, and <a href="#s-16-2" data-secref="16.2">Section 16.2</a> forbids it in production. The calls have to come from a trusted process inside the node, never from the network of the users.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>Utilisation stands at 100% with a target of 90%. Why does the scaler add only one replica, although a queue of dozens of documents has formed?</summary>
+<div class="ans"><p>The scaler sees only the ratio of 100 to 90 and asks for at most 11% more replicas. Utilisation cannot rise above 100%, so the length of the queue does not reach the scaler. The next step follows only after the new replica has started and become busy too.</p></div>
+</details>
+<details>
+<summary>Why do we add running requests to waiting ones instead of scaling by the queue alone?</summary>
+<div class="ans"><p>The queue is empty until all places are taken, so the signal appears too late. After the queue has cleared it returns to zero, and the scaler removes replicas that are still working. In the simulation this made almost a third of the documents late.</p></div>
+</details>
+<details>
+<summary>A replica starts in ten minutes, and the team proposes to begin with the compile cache. What would you answer?</summary>
+<div class="ans"><p>First measure the stages. In our calculation compilation takes 3% of a cold start, while the node and the image take 83%. Prepare the nodes and the image first. The compile cache becomes worthwhile when the start has already been cut to about a minute.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>GPU utilisation reports whether a card is busy and reaches its ceiling with the first few requests. It does not show how many replicas are missing.</li>
+<li>The sum of running and waiting requests divided by a threshold gives the number of replicas. The threshold lies below the number of requests at which the replica reaches its latency limit.</li>
+<li>A signal reacts to load that has already arrived. A predictable peak is met by a schedule, an unpredictable one by a short start or by spare replicas.</li>
+<li>In a cold start the node and the image take the most time. The weights and the compilation come after them.</li>
+<li>Before enabling scaling, set the behaviour for a lost metric and the time for finishing requests, because both defaults lose documents.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-3" data-secref="3">Chapter 3: percentiles, open loop and the sustainable rate</a>
+<a href="#ch-12" data-secref="12">Chapter 12: the pod manifest and readiness checks</a>
+<a href="#ch-14" data-secref="14">Chapter 14: alerts, releases and draining a node</a>
+<a href="#ch-17" data-secref="17">Chapter 17: the cost of a document and of an idle card</a>
+</p>
+</div>
+</section>

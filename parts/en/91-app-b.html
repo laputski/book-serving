@@ -1,0 +1,43 @@
+<section class="chapter" id="app-b">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Appendix B</p></div>
+  <h2 id="s-b"><span class="num">B</span>The accelerator memory calculator</h2>
+</div>
+
+<p>The calculator adds the weights of a model to its KV cache with the formulas of <a href="#ch-2" data-secref="2">Chapter 2</a> and compares the sum with the memory of an accelerator. The bars show how the sum grows with the length of the context. Every value in this appendix is computed.</p>
+
+<div class="calc" id="calculator">
+  <div class="fields">
+    <label>Model<select name="model"></select></label>
+    <label>Second model to compare<select name="other"></select></label>
+    <label>Tokens in a sequence<input name="context" type="number" value="8192" min="0" step="any"></label>
+    <label>Sequences at once<input name="sequences" type="number" value="12" min="0" step="any"></label>
+    <label>Bits per weight<input name="wbits" type="number" value="16" min="1" step="any" list="bits"></label>
+    <label>Bits per cache value<input name="kbits" type="number" value="16" min="1" step="any" list="bits"></label>
+    <label>Memory of one accelerator<input name="memory" type="number" value="24" min="0" step="any"></label>
+    <label>Units of memory<select name="unit"><option value="GiB">GiB, 2³⁰ bytes</option><option value="GB">GB, 10⁹ bytes</option></select></label>
+    <label>Reserve, %<input name="reserve" type="number" value="8" min="0" step="any" max="90"></label>
+    <label>Memory bandwidth, GB/s<input name="bandwidth" type="number" value="0" min="0" step="any"></label>
+    <label class="custom wide" hidden>config.json<textarea name="config" spellcheck="false"></textarea></label>
+    <label class="custom" hidden>Parameters, billion<input name="parameters" type="number" value="8" min="0" step="any"></label>
+    <datalist id="bits"><option value="4"></option><option value="8"></option><option value="16"></option></datalist>
+  </div>
+  <div class="err" role="status"></div>
+  <div class="results" aria-live="polite"></div>
+  <div class="bars">
+    <p class="legend"><span><i style="background:var(--gB)"></i>weights</span><span><i style="background:var(--gD)"></i>KV cache</span><span>the vertical line marks the usable memory of one accelerator</span></p>
+    <div class="rows"></div>
+  </div>
+  <div class="foot"><button class="ctl" type="button"></button><span>The link keeps the values you entered.</span></div>
+</div>
+
+<h3 id="s-b-1"><span class="num">B.1</span>Reading the result</h3>
+<p>The weights are the number of parameters multiplied by the bits per parameter. If some tensors are stored in another format, enter the average. The FP8 file of Qwen3 8B, for example, takes 9.2 bits per parameter (<a href="#s-2-5" data-secref="2.5">Section 2.5</a>).</p>
+<p>The cache is calculated for sequences of full length. A server allocates memory in blocks as the answer grows, so shorter sequences take less, but the limit for long ones stays the same.</p>
+<p>The number of sequences and the number of accelerators leave out graphs, activations and traffic between cards. The reserve has to cover them, and its value comes from a measurement on your own server.</p>
+<p>The decode bound is the memory bandwidth divided by the volume read for one token: the active weights and the cache of the sequence. For mixture-of-experts models the active weights are an upper estimate. The real speed is below the bound (<a href="#s-1-4" data-secref="1.4">Section 1.4</a>).</p>
+
+<h3 id="s-b-2"><span class="num">B.2</span>Data and the original</h3>
+<p>The fields of the models were read from their repositories on Hugging Face, and <code>data/models.json</code> records the revision of each. The number of parameters covers every tensor of the repository, the multi-token prediction layer included. The list holds only models whose config.json opens without a login.</p>
+<p>The calculator follows the example of Sebastian Raschka's, which covers more models. The code and the text here are our own. For Gemma 4 31B the original shows 850 KiB per token, because it assumes a compact layout in which the keys and values of the global layers partly coincide. We count them separately and arrive at 880 KiB.<a class="src" href="https://sebastianraschka.com/llm-architecture-gallery/memory-calculator/" target="_blank" rel="noreferrer">Sebastian Raschka, LLM Architecture Gallery, Memory Calculator</a></p>
+</section>

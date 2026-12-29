@@ -1,0 +1,674 @@
+<!-- ────────────────────────── ГЛАВА 17 ────────────────────────── -->
+<section class="chapter" id="ch-17">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Глава семнадцатая</p><span class="strata" role="img" aria-label="Слои главы: нагрузка и целевые уровни, безопасность, арендаторы, стоимость"><i data-s="A"></i><i></i><i></i><i></i><i></i><i></i><i data-s="G"></i></span></div>
+  <h2 id="s-17"><span class="num">17</span>Стоимость токена и решение о собственном сервере</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>рассчитать стоимость документа и миллиона токенов при настоящей загрузке;</li>
+<li>определить, какие расходы снижаются вместе с числом реплик, а какие остаются;</li>
+<li>сравнить свои карты, арендованные карты и управляемый сервис на равных условиях;</li>
+<li>найти объём, начиная с которого свои карты обходятся дешевле, или показать, что такого объёма нет;</li>
+<li>составить отчёт о числе карт и стоимости, в котором руководитель может проверить каждое число.</li>
+</ul>
+</div>
+
+<h3 id="s-17-1"><span class="num">17.1</span>Задача: потолок в два цента</h3>
+<div class="rec">
+  <span class="name"><a href="#s-g-2" data-secref="G.2">Досье CF3 · Transkontinent Logistics</a></span>
+  <span class="tag">два цента за документ</span>
+  <span class="tag">159 840 документов в сутки</span>
+  <span class="tag">Qwen3 8B на картах L4</span>
+  <span>грузовой перевозчик, работающий в шести странах</span>
+</div>
+
+<p>Обработка одного документа в Transkontinent должна стоить не больше двух центов. Предел задан на документ, а не на отправление. По допущению <a href="#s-13-1" data-secref="13.1">раздела 13.1</a> на отправление приходится четыре документа, поэтому на него можно потратить до восьми центов. Валюта в досье не названа, и мы считаем в центах США.</p>
+
+<p>Нагрузку и парк берём из главы 13. Модель читает <b>159 840</b> документов в сутки, в каждом 1 500 токенов на входе и 120 в ответе. Одна реплика Qwen3 8B занимает одну карту L4 и в пределах заданного времени обрабатывает не больше <data data-kind="computed" data-ref="ch-13/naive_autoscaler">1,62</data> документа в секунду. С автоматическим масштабированием служба расходует <data data-kind="computed" data-ref="ch-13/scaling_signal">72,5</data> реплико-часа в сутки. Потолок допускает тогда <data data-kind="computed" data-ref="token_cost">3 197</data> долларов в сутки, то есть около 1,17 миллиона долларов в год.</p>
+
+<p>У компании три варианта: купить карты, арендовать машины с картами по часам или платить управляемому сервису за токены. Руководство хочет знать, какие из них укладываются в потолок и какой обойдётся дешевле. Полезный ответ показывает происхождение каждого числа, поэтому мы соблюдаем четыре правила.</p>
+<ul>
+<li>У цены есть источник и дата. Все цены этой главы прочитаны 29 декабря 2026 года.</li>
+<li>Все суммы даны в долларах США. Суммы в евро пересчитаны по справочному курсу Европейского центрального банка на 28 декабря 2026 года, <data data-kind="cited" data-ref="ecb-reference-rate">1,0677</data> доллара за евро.<a class="src" data-source="ecb-reference-rate" href="https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml" target="_blank" rel="noreferrer">Европейский центральный банк, справочные курсы евро</a></li>
+<li>Величина без источника называется допущением и вынесена в именованный параметр листинга. Подставьте вместо неё своё значение.</li>
+<li>Карты для этой книги мы не арендовали. Почасовые цены взяты из прайс-листов, а скорости рассчитаны по модели <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>. Эта модель даёт верхнюю границу, поэтому настоящая карта медленнее и документ на ней стоит дороже. Насколько дороже, показано в <a href="#s-17-6" data-secref="17.6">разделе 17.6</a>.</li>
+</ul>
+
+<h3 id="s-17-2"><span class="num">17.2</span>Состав стоимости токена</h3>
+
+<dl class="def">
+<dt>Амортизация <span class="en">(depreciation)</span></dt>
+<dd>Цена покупки оборудования, распределённая на годы его использования. Мы делим её на равные годовые части.</dd>
+<dt>Коэффициент эффективности использования энергии <span class="en">(power usage effectiveness, PUE)</span></dt>
+<dd>Отношение энергии, которую потребляет центр обработки данных, к энергии, которая доходит до серверов. Разница уходит на охлаждение и электрические потери.</dd>
+<dt>Загрузка <span class="en">(utilisation)</span></dt>
+<dd>В этой главе отношение числа обработанных документов к числу, которое оплаченные реплики могли бы обработать при наибольшей частоте. Загрузка GPU из <a href="#s-13-2" data-secref="13.2">раздела 13.2</a> — другая величина, и для расчёта стоимости она не подходит.</dd>
+</dl>
+
+<p>Для расчёта нужны цены оборудования, энергии и труда. В таблице собраны цены, взятые из источников.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Статья</th><th>Цена</th><th>Источник</th></tr></thead>
+<tbody>
+<tr><th scope="row">Карта L4, первый магазин</th><td data-kind="cited" data-ref="l4-price-sabrepc">$4 367</td><td>нет в наличии<a class="src" data-source="l4-price-sabrepc" href="https://www.sabrepc.com/900-2G193-0000-000-NVIDIA-S5891322" target="_blank" rel="noreferrer">SabrePC, 900-2G193-0000-000</a></td></tr>
+<tr><th scope="row">Карта L4, второй магазин</th><td data-kind="cited" data-ref="l4-price-harddiskdirect">$5 560</td><td>в наличии, от десяти карт<a class="src" data-source="l4-price-harddiskdirect" href="https://harddiskdirect.com/900-2g193-0000-000-1705218.html" target="_blank" rel="noreferrer">Hard Disk Direct, 900-2G193-0000-000</a></td></tr>
+<tr><th scope="row">Сервер на четыре карты, без карт</th><td data-kind="cited" data-ref="puget-2u">$14 404</td><td>начальная цена<a class="src" data-source="puget-2u" href="https://www.pugetsystems.com/products/rackmount-servers/2u/" target="_blank" rel="noreferrer">Puget Systems, серверы 2U</a></td></tr>
+<tr><th scope="row">Час машины с одной L4</th><td data-kind="cited" data-ref="aws-ec2-g6">$1,0064</td><td>Франкфурт, без обязательств<a class="src" data-source="aws-ec2-g6" href="https://aws.amazon.com/ec2/pricing/on-demand/" target="_blank" rel="noreferrer">AWS, цены EC2 по требованию</a></td></tr>
+<tr><th scope="row">То же у другого поставщика</th><td data-kind="cited" data-ref="gcp-g2-pricing">$0,7068</td><td>Айова, без обязательств<a class="src" data-source="gcp-g2-pricing" href="https://cloud.google.com/products/compute/pricing/accelerator-optimized" target="_blank" rel="noreferrer">Google Cloud, цены машин с ускорителями</a></td></tr>
+<tr><th scope="row">Электричество, кВт·ч</th><td data-kind="cited" data-ref="eurostat-electricity">€0,18</td><td>среднее по ЕС, первое полугодие 2026 года<a class="src" data-source="eurostat-electricity" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/nrg_pc_205?format=JSON&amp;lang=en&amp;siec=E7000&amp;unit=KWH&amp;currency=EUR&amp;nrg_cons=MWH500-1999&amp;tax=X_VAT&amp;time=2026-S1" target="_blank" rel="noreferrer">Евростат, nrg_pc_205</a></td></tr>
+<tr><th scope="row">Час труда, информация и связь</th><td data-kind="cited" data-ref="eurostat-labour-cost">€48,2</td><td>среднее по ЕС, 2025 год<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Евростат, lc_lci_lev</a></td></tr>
+</tbody></table></div>
+
+<p>У этих цен есть свои ограничения. Цена электричества относится к компаниям, которые потребляют от 500 до 1 999 МВт·ч в год, и не включает возмещаемые налоги. Конфигуратор сервера не предлагает L4, поэтому его цена лишь заменяет цену подходящей модели. Запросите у поставщика сервер, для которого карта L4 одобрена. Наши серверы потребляют намного меньше нижней границы этого тарифа, поэтому цена верна, только если они стоят на более крупной площадке. Из двух цен карты в расчёт взята меньшая, а влияние большей показано в отчёте <a href="#s-17-6" data-secref="17.6">раздела 17.6</a>.</p>
+
+<p>Остальные величины мы принимаем сами. Оборудование служит четыре года. Ремонт стоит 5 % цены покупки в год. Одно место в стойке стоит 100 долларов в месяц, а сервер занимает два. Как и в <a href="#s-4-5" data-secref="4.5">разделе 4.5</a>, сервер без карт потребляет 300 Вт, а его блок питания отдаёт 90 % полученной мощности. Карта всегда потребляет полные <data data-kind="cited" data-ref="nvidia-l4-brief">72 Вт</data>, и это завышает счёт за спокойные часы. PUE равен <data data-kind="cited" data-ref="uptime-pue-2026">1,52</data>, это среднее по отраслевому опросу.<a class="src" data-source="uptime-pue-2026" href="https://intelligence.uptimeinstitute.com/resource/growing-pue-advantage-larger-data-centers" target="_blank" rel="noreferrer">Uptime Institute, опрос 2026 года</a> Эксплуатация серверов занимает 40 часов в месяц, из них 36 не зависят от размера парка и по два приходится на каждый сервер. Мы учитываем только ту работу, которую снял бы управляемый сервис. Проверка качества и встраивание модели нужны при любом варианте.</p>
+
+<p>В собственном парке число карт постоянно, поэтому количество для покупки определяет пик. При 6,6 документа в секунду пять карт загружены на 81 %, а шестая служит запасной. В главе 13 требовалось до восьми реплик, потому что при масштабировании они добавляются заранее и ступенями. Парку, который включён всегда, такой запас не нужен. Проверить это можно на модели <a href="#s-13-2" data-secref="13.2">раздела 13.2</a>. Если вызвать <code>simulate</code>, задав <code>LEAST</code> и <code>MOST</code> равными пяти, 95-й процентиль в каждом часе остаётся в пределах требования.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы рассчитать стоимость токена">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="0">
+      <figcaption><span class="file">naive_token_price.py</span></figcaption>
+      <pre><code>HOUR = 1.0064                                   # долларов за час машины с одной L4
+INPUT, OUTPUT = 1_500, 120                      # токенов в документе и в ответе
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * INPUT / 1000    # секунды, глава 6
+DOCUMENTS, REPLICA_HOURS = 159_840, 72.5        # в сутки, глава 13
+
+
+def seconds(places: int) -&gt; float:
+    return OUTPUT * (STEP + PER_SEQUENCE * places) + places * PREFILL
+
+
+if __name__ == "__main__":
+    peak = 24 / seconds(24)                     # столько документов помещается в память карты
+    naive = 100 * HOUR / 3600 / peak
+    print(f"пик: {peak:.2f} документа/с, {peak * (INPUT + OUTPUT):,.0f} токенов/с")
+    print(f"наивно: ${HOUR / 3600 / peak / (INPUT + OUTPUT) * 1e6:.3f} за миллион токенов, "
+          f"{naive:.3f} цента за документ")
+    allowed = 10 / seconds(10)
+    share = DOCUMENTS / REPLICA_HOURS / 3600 / allowed
+    real = 100 * HOUR * REPLICA_HOURS / DOCUMENTS
+    print(f"время документа: {seconds(24):.1f} с, {seconds(10):.1f} с")
+    print(f"предел 8 с: в {peak / allowed:.2f} раза, загрузка {share:.0%}: "
+          f"в {1 / share:.2f} раза")
+    print(f"на деле: {real:.3f} цента за документ, больше в {real / naive:.1f}")
+    assert abs(real / naive - peak / allowed / share) &lt; 1e-9 and seconds(24) &gt; 8 &gt; seconds(10)</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">token_cost.py</span></figcaption>
+      <pre><code>CARD, SERVER = 4_367, 14_404                    # долларов, цены из таблицы
+WORKING, SPARE, SLOTS, YEARS = 5, 1, 4, 4       # карты, запасная карта, мест в сервере, срок амортизации
+CARD_WATTS, HOST_WATTS, SUPPLY = 72, 300, 0.9   # карта, остальной сервер, КПД блока питания
+PUE, EURO = 1.52, 1.0677                        # накладные расходы площадки, долларов за евро
+KWH, STAFF_HOUR = 0.18 * EURO, 48.2 * EURO      # долларов
+RACK_UNIT, UNITS = 100, 2                       # долларов в месяц за место в стойке, мест на сервер
+MAINTENANCE = 0.05                              # доля цены покупки в год
+STAFF_BASE, STAFF_PER_SERVER = 36, 2            # часов в месяц
+INPUT, OUTPUT, DOCUMENTS = 1_500, 120, 159_840  # токены документа и ответа, документов в сутки
+STEP, PER_SEQUENCE, PREFILL, PLACES = 0.0273, 0.00165, 0.0613 * INPUT / 1000, 10    # глава 6
+
+
+def yearly_cost(working: int, spare: int) -&gt; dict[str, float]:
+    servers = -(-(working + spare) // SLOTS)
+    watts = (servers * HOST_WATTS + (working + spare) * CARD_WATTS) / SUPPLY
+    energy = watts / 1000 * 8760 * KWH
+    return {
+        "карты": working * CARD / YEARS,
+        "запасная карта": spare * CARD / YEARS,
+        "серверы": servers * SERVER / YEARS,
+        "ремонт": MAINTENANCE * ((working + spare) * CARD + servers * SERVER),
+        "место в стойке": 12 * RACK_UNIT * UNITS * servers,
+        "электричество": energy,
+        "охлаждение и потери": energy * (PUE - 1),
+        "люди": 12 * STAFF_HOUR * (STAFF_BASE + STAFF_PER_SERVER * servers),
+    }
+
+
+if __name__ == "__main__":
+    parts, documents = yearly_cost(WORKING, SPARE), 365 * DOCUMENTS
+    total = sum(parts.values())
+    for name, dollars in parts.items():
+        print(f"{name}: ${dollars:,.0f}, {dollars / total:.0%}, {100 * dollars / documents:.4f} цента")
+    document = total / documents
+    print(f"всего: ${total:,.0f}, {100 * document:.3f} цента за документ, {document / 0.02:.1%} потолка")
+    prefill, decode = PREFILL, OUTPUT * (STEP + PER_SEQUENCE * PLACES) / PLACES
+    on_input = prefill / (prefill + decode)
+    print(f"время карты на документ: {prefill:.3f} + {decode:.3f} с, вход {on_input:.0%}, ответ {1 - on_input:.0%}")
+    used = documents * (prefill + decode) / ((WORKING + SPARE) * 365 * 86400)
+    print(f"загрузка {used:.0%}: работа {100 * document * used:.3f}, простой {100 * document * (1 - used):.3f} цента")
+    token = document * on_input / INPUT * 1e6, document * (1 - on_input) / OUTPUT * 1e6
+    print(f"за миллион токенов: вход ${token[0]:.3f}, ответ ${token[1]:.2f}, "
+          f"вместе ${document / (INPUT + OUTPUT) * 1e6:.2f}, отношение {token[1] / token[0]:.0f}")
+    watts = (parts["электричество"] + parts["охлаждение и потери"]) / KWH / 8.76
+    print(f"мощность {watts:,.0f} Вт, {watts * 24 / DOCUMENTS:.2f} Вт·ч на документ")
+    print(f"потолок в сутки: ${0.02 * DOCUMENTS:,.0f}, в год: ${0.02 * documents:,.0f}")
+    minute = 100 * 30.6 * EURO / 60             # центов за минуту работы сотрудника склада
+    print(f"минута проверки: {minute:.0f} центов, остатка хватит на "
+          f"{(2 - 100 * document) / minute:.1%} документов")
+    assert document &lt; 0.02 and WORKING * PLACES / (PLACES * (prefill + decode)) &gt; 6.6</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="servers = -(-(working + spare)">строка 14</span><p>Округление вверх до целого сервера. Двойной минус превращает деление с округлением вниз в деление с округлением вверх.</p></div>
+        <div><span class="at" data-anchor="on_input = prefill /">строка 37</span><p>Время карты на документ даёт модель шага из главы 6. Prefill относится ко входу, а к ответу относится десятая часть каждого шага decode, потому что шаг делят десять документов.</p></div>
+        <div><span class="at" data-anchor="used = documents * (prefill">строка 39</span><p>Полезное время карт, делённое на оплаченное время, включая запасную карту.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>В наивном расчёте цена часа делится на пиковую пропускную способность из испытания. Получается <data data-kind="computed" data-ref="naive_token_price">0,012</data> цента за документ. На деле арендованные машины обходятся в <data data-kind="computed" data-ref="naive_token_price">0,046</data> цента, то есть в <data data-kind="computed" data-ref="naive_token_price">3,8</data> раза дороже.</p>
+    <p>Здесь перемножаются две причины. Испытание заполняет память карты 24 документами, и каждый занимает тогда <data data-kind="computed" data-ref="naive_token_price">10,2 с</data>. Предел составляет <data data-kind="required" data-ref="CF3">8 секунд</data>, и часть его уходит на ожидание. Поэтому глава 13 допускает только десять документов сразу, на которые нужно <data data-kind="computed" data-ref="naive_token_price">6,2 с</data>, и частота уменьшается в <data data-kind="computed" data-ref="naive_token_price">1,45</data> раза. Оставшийся множитель <data data-kind="computed" data-ref="naive_token_price">2,64</data> даёт загрузка 38 %. Людей и запасной карты в наивном расчёте нет вовсе.</p>
+  </div>
+</div>
+
+<p>Шесть карт в двух серверах обходятся в <data data-kind="computed" data-ref="token_cost">48 940</data> долларов в год, или в <data data-kind="computed" data-ref="token_cost">0,084</data> цента за документ.</p>
+
+<div class="tw" data-kind="computed" data-ref="token_cost"><table>
+<thead><tr><th>Статья</th><th>Долларов в год</th><th>Доля</th><th>Центов за документ</th></tr></thead>
+<tbody>
+<tr><th scope="row">Карты</th><td>5 459</td><td>11 %</td><td>0,0094</td></tr>
+<tr><th scope="row">Запасная карта</th><td>1 092</td><td>2 %</td><td>0,0019</td></tr>
+<tr><th scope="row">Серверы</th><td>7 202</td><td>15 %</td><td>0,0123</td></tr>
+<tr><th scope="row">Ремонт</th><td>2 750</td><td>6 %</td><td>0,0047</td></tr>
+<tr><th scope="row">Место в стойке</th><td>4 800</td><td>10 %</td><td>0,0082</td></tr>
+<tr><th scope="row">Электричество</th><td>1 930</td><td>4 %</td><td>0,0033</td></tr>
+<tr><th scope="row">Охлаждение и потери</th><td>1 004</td><td>2 %</td><td>0,0017</td></tr>
+<tr><th scope="row">Люди</th><td>24 702</td><td>50 %</td><td>0,0423</td></tr>
+</tbody></table></div>
+
+<p>Половину стоимости составляет труд людей, а карты вместе с запасной дают 13 %. Небольшой парк требует почти столько же часов работы, сколько и большой, поэтому при нашем допущении с ростом парка доля людей снижается. Электричество с охлаждением занимает 6 %. С учётом потерь площадки серверы потребляют <data data-kind="computed" data-ref="token_cost">1 743 Вт</data>, то есть <data data-kind="computed" data-ref="token_cost">0,26</data> Вт·ч на документ.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="token_cost">
+<svg viewBox="0 0 880 350" role="img" aria-label="Три полосы в масштабе: из 48 940 долларов в год половину составляют люди, из 0,084 цента за документ на простой приходится 0,068, а работа карты на 85 % состоит из порождения ответа" xmlns="http://www.w3.org/2000/svg">
+  <text x="40.0" y="20.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">расходы за год, 48 940 долларов</text>
+  <rect x="40.0" y="70" width="89.2" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="129.2" y="70" width="17.8" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="147.1" y="70" width="117.7" height="42" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="264.8" y="70" width="45.0" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="309.8" y="70" width="78.5" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="388.2" y="70" width="31.6" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="419.8" y="70" width="16.4" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <rect x="436.2" y="70" width="403.8" height="42" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="84.6" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">карты</text>
+  <text x="84.6" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5 459</text>
+  <text x="205.9" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">серверы</text>
+  <text x="205.9" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">7 202</text>
+  <text x="349.0" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">стойка</text>
+  <text x="349.0" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4 800</text>
+  <text x="638.1" y="88.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">люди</text>
+  <text x="638.1" y="104.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">24 702</text>
+  <line x1="138.2" y1="62" x2="138.2" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="138.2" y="58.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запасная карта 1 092</text>
+  <line x1="287.3" y1="62" x2="287.3" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="287.3" y="58.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ремонт 2 750</text>
+  <line x1="404.0" y1="44" x2="404.0" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="404.0" y="40.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">электричество 1 930</text>
+  <line x1="428.0" y1="50" x2="428.0" y2="70" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="434.0" y="58.0" text-anchor="start" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">охлаждение и потери 1 004</text>
+  <line x1="40" y1="112" x2="40" y2="164" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="840" y1="112" x2="840" y2="164" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <text x="52.0" y="146.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">один документ при 159 840 в сутки, 0,084 цента</text>
+  <rect x="40" y="164" width="152.3" height="42" rx="2" fill="var(--sG)" opacity="0.85"/>
+  <rect x="192.3" y="164" width="647.7" height="42" rx="2" fill="none" stroke="var(--sG)" stroke-width="1.8" stroke-dasharray="5 4"/>
+  <text x="516.2" y="190.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">простой карт, 0,068 цента</text>
+  <line x1="40" y1="206" x2="40" y2="262" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="192.3" y1="206" x2="840" y2="262" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <text x="52.0" y="244.0" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">работа, 0,016 цента</text>
+  <rect x="40" y="262" width="119.1" height="42" rx="2" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <rect x="159.1" y="262" width="680.9" height="42" rx="2" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="99.6" y="280.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">документ 15 %</text>
+  <text x="99.6" y="296.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1 500 токенов</text>
+  <text x="499.6" y="280.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">ответ 85 %</text>
+  <text x="499.6" y="296.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">120 токенов</text>
+  <text x="40.0" y="336.0" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Миллион токенов вместе с простоем: на входе 0,083 доллара, в ответе 5,95 доллара</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Карты работают пятую часть оплаченного времени. Поэтому простой стоит вчетверо дороже самой обработки, а большую часть рабочего времени занимает ответ, хотя он в двенадцать раз короче документа.</figcaption>
+</figure>
+
+<p>Токен на входе и токен ответа занимают карту разное время. Prefill документа требует <data data-kind="computed" data-ref="token_cost">0,092 с</data> времени карты, а ответ <data data-kind="computed" data-ref="token_cost">0,526 с</data>, хотя токенов в нём намного меньше. Если разделить стоимость по этому времени, миллион токенов на входе стоит <data data-kind="computed" data-ref="token_cost">0,083</data> доллара, а миллион токенов ответа <data data-kind="computed" data-ref="token_cost">5,95</data> доллара, в <data data-kind="computed" data-ref="token_cost">71</data> раз больше. Такое отношение получается для этой карты при десяти документах сразу. Если батч больше, каждый шаг decode делится на большее число ответов, и обе стоимости сближаются.</p>
+
+<p>Единая цена за миллион токенов скрывает эту разницу. У нас она составляет в среднем <data data-kind="computed" data-ref="token_cost">0,52</data> доллара и верна только для документов такого вида. При вдвое более длинном ответе она сразу изменится. Поэтому варианты мы сравниваем по стоимости документа.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Делить цену часа на пропускную способность из испытания без предела задержки. В таком испытании нет ни ограничения по времени, ни простоя. Для Transkontinent результат занижен почти вчетверо, даже если не учитывать труд людей.</div>
+
+<h3 id="s-17-3"><span class="num">17.3</span>Загрузка карт как главный множитель стоимости</h3>
+
+<p>Стоимость документа равна стоимости часа, делённой на число документов за этот час. Большая часть расходов от нагрузки не зависит, поэтому при вдвое меньшей загрузке документ обходится вдвое дороже. Листинг сравнивает пять способов оплачивать одни и те же реплики.</p>
+
+<figure class="code" data-fold="22"><figcaption><span class="file">utilisation.py</span></figcaption><pre><code>DOCUMENTS, HIGHEST = 159_840, 1.62              # документов в сутки, документов/с у реплики, глава 13
+HOUR = 1.0064                                   # долларов за час арендованной машины
+PEOPLE = 24_702 / 365                           # долларов в сутки, из token_cost.py
+OWN_CARDS, OWN_FLEET = 6, (48_940 - 24_702) / 365   # карты и доллары в сутки без людей
+CARD_HOUR = 0.072 / 0.9 * 1.52 * 0.18 * 1.0677  # долларов за час питания одной карты
+BATCH_PRICE = 0.0162                            # центов за документ в пакетном режиме, раздел 17.4
+
+
+def used(documents: float, replica_hours: float) -&gt; float:
+    return documents / (replica_hours * 3600 * HIGHEST)
+
+
+def row(name: str, documents: float, replica_hours: float, dollars: float) -&gt; float:
+    fleet, everything = (100 * x / documents for x in (dollars, dollars + PEOPLE))
+    print(f"{name}: {replica_hours:g} ч, {used(documents, replica_hours):.0%}, {fleet:.3f}, {everything:.3f} цента")
+    return everything
+
+
+if __name__ == "__main__":
+    print("вариант: реплико-часы, загрузка, документ без людей, документ с людьми")
+    row("аренда, восемь реплик", DOCUMENTS, 192, 192 * HOUR)
+    row("аренда, масштабирование", DOCUMENTS, 72.5, 72.5 * HOUR)
+    own_hours = 24 * OWN_CARDS
+    whole = row("свои карты", DOCUMENTS, own_hours, OWN_FLEET)
+    saved = (own_hours - 72.5) * CARD_HOUR
+    scaled = row("свои карты, лишние выключены", DOCUMENTS, 72.5, OWN_FLEET - saved)
+    assert 0 &lt; whole - scaled &lt; 0.002           # экономится только электричество
+    room = 0.8 * own_hours * 3600 * HIGHEST - DOCUMENTS
+    row("свои карты и пакетная работа", DOCUMENTS + room, own_hours, OWN_FLEET)
+    print(f"пакетных документов {room:,.0f}, в сервисе они стоили бы ${room * BATCH_PRICE / 100:.0f}, "
+          f"все свои расходы ${OWN_FLEET + PEOPLE:.0f} в сутки")
+    print("загрузка: арендованный час, свои карты с людьми")
+    for share in (0.1, 0.2, 0.4, 0.6, 0.8):
+        rented = 100 * HOUR / 3600 / HIGHEST / share
+        own = 100 * (OWN_FLEET + PEOPLE) / (own_hours * 3600 * HIGHEST * share)
+        print(f"{share:.0%}: {rented:.3f}, {own:.3f} цента за документ")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="saved = (own_hours - 72.5)">строка 25</span><p>Выключение своей карты экономит её электричество и охлаждение. Амортизация, место в стойке и труд людей остаются.</p></div>
+<div><span class="at" data-anchor="room = 0.8 * own_hours">строка 28</span><p>Число документов без срока, которое подняло бы загрузку шести карт до 80 %.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="utilisation"><table>
+<thead><tr><th>Вариант</th><th>Часов в сутки</th><th>Загрузка</th><th>Без людей</th><th>С людьми</th></tr></thead>
+<tbody>
+<tr><th scope="row">Аренда, восемь реплик</th><td>192</td><td>14 %</td><td>0,121</td><td>0,163</td></tr>
+<tr><th scope="row">Аренда по нагрузке</th><td>72,5</td><td>38 %</td><td>0,046</td><td>0,088</td></tr>
+<tr><th scope="row">Свои карты</th><td>144</td><td>19 %</td><td>0,042</td><td>0,084</td></tr>
+<tr><th scope="row">Свои, лишние выключены</th><td>72,5</td><td>38 %</td><td>0,040</td><td>0,083</td></tr>
+<tr><th scope="row">Свои с пакетной работой</th><td>144</td><td>80 %</td><td>0,010</td><td>0,020</td></tr>
+</tbody></table></div>
+
+<p>В двух последних столбцах указаны центы за документ. Аренда посчитана по цене для Франкфурта, без дисков, трафика и балансировщика нагрузки. Для арендованных машин мы считаем те же 40 часов работы в месяц. Работа с оборудованием при аренде не нужна, а вместо неё появляется работа с масштабированием и образами узлов.</p>
+
+<p><b>Масштабирование снижает счёт за арендованные карты.</b> Когда машину возвращают, поставщик перестаёт начислять плату. Автоматическое масштабирование сокращает стоимость без людей с <data data-kind="computed" data-ref="utilisation">0,121</data> до <data data-kind="computed" data-ref="utilisation">0,046</data> цента, в той же пропорции, что и реплико-часы.</p>
+
+<p><b>Стоимость своих карт масштабирование почти не меняет.</b> Они уже куплены, место в стойке и труд людей оплачены. Если выключить лишние карты, экономится только электричество, и документ дешевеет примерно на тысячную долю цента. В отчёте загрузка оставшихся карт выглядит вдвое выше, но денег потрачено почти столько же. Для своего оборудования считайте все установленные карты, включая выключенные.</p>
+
+<p><b>Документ на своих картах дешевеет, если они выполняют другую работу.</b> Пик у Transkontinent приходится на ночь, а с 2:45 до 21:00 карты почти свободны. На это время можно поставить работу без срока, например обработку архива или повторную обработку документов после изменения промпта. При загрузке 80 % документ стоит <data data-kind="computed" data-ref="utilisation">0,020</data> цента. Для этого нужно <data data-kind="computed" data-ref="utilisation">512 006</data> дополнительных документов в сутки, втрое больше основного потока, и такая работа полезна, только если её результат кому-то нужен. Оценивайте такую работу по цене, которую иначе пришлось бы за неё заплатить. В пакетном режиме управляемого сервиса она стоила бы <data data-kind="computed" data-ref="utilisation">83</data> доллара в сутки, а весь парк стоит <data data-kind="computed" data-ref="utilisation">134</data>.</p>
+
+<p>От загрузки стоимость зависит одинаково для любого парка. Второй столбец относится к часу арендованной машины без людей, третий к нашим шести картам вместе с людьми.</p>
+
+<div class="tw" data-kind="computed" data-ref="utilisation"><table>
+<thead><tr><th>Загрузка</th><th>Час аренды, центов</th><th>Свои карты, центов</th></tr></thead>
+<tbody>
+<tr><th scope="row">10 %</th><td>0,173</td><td>0,160</td></tr>
+<tr><th scope="row">20 %</th><td>0,086</td><td>0,080</td></tr>
+<tr><th scope="row">40 %</th><td>0,043</td><td>0,040</td></tr>
+<tr><th scope="row">60 %</th><td>0,029</td><td>0,027</td></tr>
+<tr><th scope="row">80 %</th><td>0,022</td><td>0,020</td></tr>
+</tbody></table></div>
+
+<p>Для интерактивной работы нельзя планировать загрузку 100 %, потому что нужны свободные места на случай всплесков и отказа карты. Насколько устойчивая частота ниже наибольшей, показано в <a href="#s-3-5" data-secref="3.5">разделе 3.5</a>.</p>
+
+<p><b>Обязательство снижает цену часа и лишает права вернуть машину.</b> Поставщик даёт скидку, если клиент платит за машину один или три года независимо от того, работает она или нет. В прайс-листе для Айовы час стоит <data data-kind="cited" data-ref="gcp-g2-pricing">0,7068</data> доллара без обязательств, <data data-kind="cited" data-ref="gcp-g2-pricing">0,4453</data> при обязательстве на год и <data data-kind="cited" data-ref="gcp-g2-pricing">0,3181</data> на три года.<a class="src" data-source="gcp-g2-pricing" href="https://cloud.google.com/products/compute/pricing/accelerator-optimized" target="_blank" rel="noreferrer">Google Cloud, цены машин с ускорителями</a> Обязательство окупается, если машина нужна больше <data data-kind="computed" data-ref="break_even">63 %</data> или <data data-kind="computed" data-ref="break_even">45 %</data> всех часов. Две реплики, которые обслуживают спокойные часы в Transkontinent, работают круглые сутки и этому условию отвечают. Реплики ночного пика нужны примерно четверть суток, и для них остаётся почасовая оплата.</p>
+
+<h3 id="s-17-4"><span class="num">17.4</span>Сравнение с управляемым сервисом</h3>
+
+<dl class="def"><dt>Управляемый сервис <span class="en">(managed service)</span></dt><dd>Модель, которую поставщик исполняет на своих картах и предоставляет через API. Клиент платит за токены запросов и ответов.</dd></dl>
+
+<p>Ни в одном из трёх проверенных прайс-листов нет самой Qwen3 8B. Ближе всего к ней Qwen3.5 9B, Qwen3 14B и общий тариф для моделей от 4 до 16 миллиардов параметров.<a class="src" data-source="together-pricing" href="https://www.together.ai/pricing" target="_blank" rel="noreferrer">Together AI, цены</a><a class="src" data-source="deepinfra-qwen3-14b" href="https://deepinfra.com/Qwen/Qwen3-14B" target="_blank" rel="noreferrer">DeepInfra, Qwen3-14B</a><a class="src" data-source="fireworks-pricing" href="https://docs.fireworks.ai/serverless/pricing" target="_blank" rel="noreferrer">Fireworks AI, цены по токенам</a> Мы выбрали эти прайс-листы, потому что они открыты, и никого из поставщиков не рекомендуем. Цены указаны в долларах за миллион токенов, стоимость документа в центах.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Модель или тариф</th><th>Вход</th><th>Ответ</th><th>Документ</th><th>Без срока</th></tr></thead>
+<tbody>
+<tr><th scope="row">Qwen3 14B</th><td data-kind="cited" data-ref="deepinfra-qwen3-14b">0,12</td><td data-kind="cited" data-ref="deepinfra-qwen3-14b">0,24</td><td data-kind="computed" data-ref="break_even">0,0209</td><td data-kind="computed" data-ref="break_even">0,0167</td></tr>
+<tr><th scope="row">Qwen3.5 9B</th><td data-kind="cited" data-ref="together-pricing">0,17</td><td data-kind="cited" data-ref="together-pricing">0,25</td><td data-kind="computed" data-ref="break_even">0,0285</td><td data-kind="computed" data-ref="break_even">0,0285</td></tr>
+<tr><th scope="row">4–16 млрд параметров</th><td data-kind="cited" data-ref="fireworks-pricing">0,20</td><td data-kind="cited" data-ref="fireworks-pricing">0,20</td><td data-kind="computed" data-ref="break_even">0,0324</td><td data-kind="computed" data-ref="break_even">0,0162</td></tr>
+</tbody></table></div>
+
+<p>Документ стоит от <data data-kind="computed" data-ref="break_even">0,0209</data> до <data data-kind="computed" data-ref="break_even">0,0324</data> цента, в 2,6–4 раза меньше, чем на своих картах. Вероятная причина в том, что поставщик обслуживает сразу много клиентов. Их пики приходятся на разное время, карты простаивают реже, а труд сотрудников распределён на большой парк.</p>
+
+<p><b>Работа без срока стоит дешевле.</b> В последнем столбце учтена скидка на такую работу. Один поставщик снижает цену на 50 % в пакетном режиме, где задание по умолчанию может выполняться до <data data-kind="cited" data-ref="fireworks-batch">24 часов</data>.<a class="src" data-source="fireworks-batch" href="https://docs.fireworks.ai/guides/batch-inference" target="_blank" rel="noreferrer">Fireworks AI, Batch API</a> Другой берёт 0,8 цены за запросы, которые могут ждать или получить отказ при нагрузке. Третий не даёт пакетной скидки на эту модель. Для ночного потока Transkontinent действует предел <data data-kind="required" data-ref="CF3">8 секунд</data>, поэтому ни одна из этих скидок к нему не применима.</p>
+
+<p><b>Повторяющееся начало запроса может стоить дешевле.</b> Поставщики, которые хранят кэш префиксов, берут меньше за найденные в нём токены. Для более крупной модели в одном из прайс-листов цена снижается с <data data-kind="cited" data-ref="fireworks-pricing">0,35</data> до <data data-kind="cited" data-ref="fireworks-pricing">0,04</data> доллара за миллион. Ни для одной из трёх наших строк такая цена не указана. В Transkontinent инструкция во всех запросах одна и та же, но большую часть токенов составляет сам документ, поэтому экономия была бы небольшой. Как повторно используются префиксы, описано в <a href="#ch-7" data-secref="7">главе 7</a>.</p>
+
+<p>Сравнивать варианты можно только на равных условиях. Проверьте семь из них.</p>
+<ul>
+<li><b>Качество.</b> У сервиса другая модель. Она проходит ту же проверку качества, что и квантизованная модель в <a href="#s-9-5" data-secref="9.5">разделе 9.5</a>, на документах заказчика и отдельно на каждом языке.</li>
+<li><b>Задержка.</b> 95-й процентиль измеряют испытанием с открытым циклом из <a href="#ch-3" data-secref="3">главы 3</a>, из своей сети, ночью и при пиковой частоте. Прайс-лист задержку не обещает.</li>
+<li><b>Ограничения.</b> На пике поступает 6,6 документа в секунду, то есть около 640 000 токенов в минуту на входе и в ответах вместе. Учётной записи должна быть разрешена такая частота.</li>
+<li><b>Число токенов.</b> У каждой модели свой токенизатор. Длина одного и того же текста на разных языках может различаться до <data data-kind="cited" data-ref="tokenizer-unfairness">15 раз</data>.<a class="src" data-source="tokenizer-unfairness" href="https://arxiv.org/abs/2305.15425" target="_blank" rel="noreferrer">Petrov et al., 2023</a> Наши документы приходят на языках шести стран. Посчитайте токены одной и той же выборки каждым токенизатором.</li>
+<li><b>Рассуждения.</b> Модели Qwen3 рассуждают перед ответом, если это не отключено.<a class="src" data-source="vllm-reasoning" href="https://docs.vllm.ai/en/v0.36.0/features/reasoning_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Reasoning Outputs</a> Рассуждение порождается токен за токеном, как и ответ. Если сервис считает его ответом, 1 000 таких токенов повышает стоимость для Qwen3.5 9B с <data data-kind="computed" data-ref="break_even">0,0285</data> до <data data-kind="computed" data-ref="break_even">0,0535</data> цента. На своей карте они к тому же нарушили бы предел времени.</li>
+<li><b>Место обработки.</b> В грузовых документах названы люди и компании. Выясните, в какой стране обрабатываются запросы, хранятся ли они и можно ли закрепить это в договоре. В подходящем регионе цена может быть другой.</li>
+<li><b>Срок.</b> Цена купленной карты известна на четыре года вперёд. Сервис может изменить цену или убрать модель, и тогда проверку качества придётся повторить.</li>
+</ul>
+
+<p>Управляемый сервис избавляет от простоя, запасных карт, дежурства у серверов и обновления драйвера и vLLM. Остальное лежит на заказчике: промпт и проверка ответов, контроль качества модели, наблюдение за задержкой и ошибками, ключи, предел расходов и план на день, когда сервис недоступен. Выбор между облаком и своей площадкой в целом, включая стоимость ухода от поставщика, рассмотрен в <a href="https://fde.ragworld.org/#s-17-5" target="_blank" rel="noreferrer">разделе 17.5 книги Forward Deployed Engineering</a>.</p>
+
+<h3 id="s-17-5"><span class="num">17.5</span>Точка безубыточности</h3>
+
+<dl class="def"><dt>Точка безубыточности <span class="en">(break-even point)</span></dt><dd>Объём, начиная с которого свои карты обходятся дешевле управляемого сервиса.</dd></dl>
+
+<p>Плата за управляемый сервис пропорциональна объёму, поэтому документ всегда стоит одинаково. У своего парка есть постоянная часть, то есть основная работа людей и запасная карта, и часть, которая растёт ступенями с каждой картой и каждым сервером. С ростом объёма постоянная часть распределяется на большее число документов. Точка безубыточности существует, только если ещё одна карта стоит меньше, чем сервис берёт за документы, которые эта карта может принять.</p>
+
+<p>Листинг рассчитывает обе стороны для двух профилей. Первый представляет собой ночной пик Transkontinent, увеличенный пропорционально. Во втором те же документы поступают равномерно круглые сутки.</p>
+
+<figure class="code" data-fold="22"><figcaption><span class="file">break_even.py</span></figcaption><pre><code>import math
+
+INPUT, OUTPUT, TODAY = 1_500, 120, 159_840      # токены, документов в сутки
+# Долларов за миллион токенов на входе и в ответе, доля цены для работы без срока.
+PRICES = {
+    "Qwen3 14B": (0.12, 0.24, 0.8),
+    "Qwen3.5 9B": (0.17, 0.25, 1.0),
+    "4–16 млрд параметров": (0.20, 0.20, 0.5),
+}
+HIGHEST, PEAK_SHARE = 1.62, 0.85                # документов/с у карты, допустимая загрузка на пике
+NIGHT, EVEN = 6.6 / TODAY, 1 / 86400            # пиковая частота на один документ в сутки
+KWH, STAFF_HOUR = 0.18 * 1.0677, 48.2 * 1.0677  # долларов
+RENTED_HOUR, REPLICA_HOURS = 1.0064, 72.5
+ON_DEMAND, ONE_YEAR, THREE_YEARS = 0.7068, 0.4453, 0.3181   # долларов за час при обязательстве
+
+
+def managed(price: tuple[float, float, float], thinking: int = 0) -&gt; float:
+    return (INPUT * price[0] + (OUTPUT + thinking) * price[1]) / 1e4        # центов за документ
+
+
+def cards(documents: float, peak: float) -&gt; int:
+    return math.ceil(documents * peak / HIGHEST / PEAK_SHARE) + 1           # и одна запасная
+
+
+def own(documents: float, peak: float) -&gt; float:
+    n = cards(documents, peak)
+    servers = math.ceil(n / 4)
+    purchase = n * 4_367 + servers * 14_404
+    energy = (servers * 300 + n * 72) / 0.9 * 1.52 * 8.76 * KWH
+    year = purchase * (1 / 4 + 0.05) + energy + servers * 2_400 + 12 * STAFF_HOUR * (36 + 2 * servers)
+    return 100 * year / 365 / documents
+
+
+def break_even(price: float, peak: float, most: int = 3_200_000) -&gt; int | None:
+    dear = [v for v in range(1_000, most + 1, 1_000) if own(v, peak) &gt;= price]
+    return None if dear[-1] == most else dear[-1] + 1_000
+
+
+if __name__ == "__main__":
+    for name, price in PRICES.items():
+        print(f"{name}: {managed(price):.4f}, без срока {managed(price) * price[2]:.4f}, "
+              f"с размышлением {managed(price, 1_000):.4f} цента")
+    people = 100 * 12 * STAFF_HOUR * 40 / 365
+    print("документов в сутки: карт и центов ночью, карт и центов при ровной нагрузке, аренда")
+    for volume in (40_000, TODAY, 640_000, 2_560_000):
+        rented = 100 * RENTED_HOUR * REPLICA_HOURS / TODAY + people / volume
+        print(f"{volume:,}: {cards(volume, NIGHT)}, {own(volume, NIGHT):.3f}; "
+              f"{cards(volume, EVEN)}, {own(volume, EVEN):.3f}; {rented:.3f}")
+    for name, price in PRICES.items():
+        points = [break_even(managed(price), peak) for peak in (NIGHT, EVEN)]
+        print(f"порог, {name}: " + ", ".join(f"{p:,}" if p else "нет до 3,200,000" for p in points))
+    print(f"предел при большом объёме: {own(1e9, NIGHT):.3f}, {own(1e9, EVEN):.3f}")
+    print("сервис в год: " + ", ".join(f"${365 * TODAY * managed(p) / 100:,.0f}" for p in PRICES.values()))
+    print(f"обязательство окупается с {ONE_YEAR / ON_DEMAND:.0%} и {THREE_YEARS / ON_DEMAND:.0%} часов")
+    assert cards(TODAY, NIGHT) == 6 and abs(own(TODAY, NIGHT) - 0.0839) &lt; 1e-4</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="NIGHT, EVEN = 6.6 / TODAY">строка 11</span><p>Пиковая частота, которую создаёт один документ в сутки. При ночном профиле она в три с половиной раза выше, чем при ровной нагрузке.</p></div>
+<div><span class="at" data-anchor="return math.ceil(documents * peak">строка 22</span><p>На пике карты работают не более чем на 85 % наибольшей частоты. К ним добавляется одна запасная.</p></div>
+<div><span class="at" data-anchor="dear = [v for v in">строка 35</span><p>Стоимость меняется ступенями и может пересечь цену несколько раз. Решает последний объём, при котором свои карты дороже.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="break_even"><table>
+<thead><tr><th>Документов в сутки</th><th>Карт, ночной пик</th><th>Центов</th><th>Карт, ровная нагрузка</th><th>Центов</th></tr></thead>
+<tbody>
+<tr><th scope="row">40 000</th><td>3</td><td>0,244</td><td>2</td><td>0,233</td></tr>
+<tr><th scope="row">159 840</th><td>6</td><td>0,084</td><td>3</td><td>0,061</td></tr>
+<tr><th scope="row">640 000</th><td>21</td><td>0,046</td><td>7</td><td>0,022</td></tr>
+<tr><th scope="row">2 560 000</th><td>78</td><td>0,034</td><td>23</td><td>0,012</td></tr>
+</tbody></table></div>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="break_even">
+<svg viewBox="0 0 880 382" role="img" aria-label="Две кривые собственных карт и две прямые управляемого сервиса: при ночном пике кривая до 2 560 000 документов в сутки остаётся выше обеих прямых, при ровной нагрузке пересекает их на 402 000 и 663 000 документов" xmlns="http://www.w3.org/2000/svg">
+  <text x="80.0" y="20.0" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">центов за документ</text>
+  <line x1="80" y1="330" x2="820" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="80" y1="36" x2="80" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="75" y1="330.0" x2="80" y2="330.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="334.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,01</text>
+  <line x1="75" y1="270.1" x2="80" y2="270.1" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="274.1" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,02</text>
+  <line x1="75" y1="190.9" x2="80" y2="190.9" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="194.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,05</text>
+  <line x1="75" y1="131.0" x2="80" y2="131.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="135.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,10</text>
+  <line x1="75" y1="71.0" x2="80" y2="71.0" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="70.0" y="75.0" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,20</text>
+  <line x1="80.0" y1="330" x2="80.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="80.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">40 000</text>
+  <line x1="203.3" y1="330" x2="203.3" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="203.3" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">80 000</text>
+  <line x1="326.7" y1="330" x2="326.7" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="326.7" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">160 000</text>
+  <line x1="450.0" y1="330" x2="450.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="450.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">320 000</text>
+  <line x1="573.3" y1="330" x2="573.3" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="573.3" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">640 000</text>
+  <line x1="696.7" y1="330" x2="696.7" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="696.7" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1 280 000</text>
+  <line x1="820.0" y1="330" x2="820.0" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="820.0" y="350.0" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2 560 000</text>
+  <text x="450.0" y="370.0" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">документов в сутки, шкалы логарифмические</text>
+  <line x1="80" y1="228.4" x2="820" y2="228.4" stroke="var(--sC)" stroke-width="1.8"/>
+  <line x1="80" y1="266.3" x2="820" y2="266.3" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="92.0" y="221.4" font-family="Inter,sans-serif" font-size="12" fill="currentColor">сервис, высший тариф 0,032</text>
+  <text x="92.0" y="282.3" font-family="Inter,sans-serif" font-size="12" fill="currentColor">сервис, низший тариф 0,021</text>
+  <path d="M80.0,54.0 L171.0,98.1 L171.0,94.5 L243.1,129.6 L243.1,108.4 L294.3,133.2 L294.3,130.5 L334.0,149.8 L334.0,147.2 L366.5,162.9 L366.5,160.4 L393.9,173.7 L393.9,158.0 L417.6,169.6 L417.6,167.5 L438.6,177.7 L438.6,175.7 L457.3,184.8 L457.3,182.8 L474.3,191.0 L474.3,178.6 L489.8,186.1 L489.8,184.4 L504.0,191.4 L504.0,189.7 L517.2,196.1 L517.2,194.5 L529.5,200.5 L529.5,190.2 L541.0,195.8 L541.0,194.4 L551.8,199.6 L551.8,198.2 L561.9,203.1 L561.9,201.8 L571.6,206.4 L571.6,197.7 L580.7,202.1 L580.7,200.9 L589.4,205.1 L589.4,203.9 L597.6,207.9 L597.6,206.7 L605.5,210.6 L605.5,202.9 L613.1,206.6 L613.1,205.5 L620.4,209.1 L620.4,208.0 L627.4,211.4 L627.4,210.4 L634.1,213.6 L634.1,206.8 L640.5,210.0 L640.5,209.0 L646.8,212.1 L646.8,211.1 L652.8,214.0 L652.8,213.1 L658.7,215.9 L658.7,209.8 L664.3,212.6 L664.3,211.7 L669.8,214.4 L669.8,213.5 L675.1,216.1 L675.1,215.3 L680.3,217.8 L680.3,212.2 L685.3,214.7 L685.3,213.9 L690.1,216.3 L690.1,215.5 L694.9,217.8 L694.9,217.0 L699.5,219.3 L699.5,214.2 L704.0,216.4 L704.0,215.7 L708.4,217.8 L708.4,217.1 L712.7,219.2 L712.7,218.5 L716.9,220.5 L716.9,215.8 L721.0,217.8 L721.0,217.1 L725.0,219.1 L725.0,218.4 L728.9,220.3 L728.9,219.7 L732.7,221.5 L732.7,217.2 L736.5,219.0 L736.5,218.4 L740.1,220.2 L740.1,219.6 L743.7,221.3 L743.7,220.7 L747.2,222.4 L747.2,218.4 L750.7,220.0 L750.7,219.5 L754.1,221.1 L754.1,220.5 L757.4,222.2 L757.4,221.6 L760.7,223.2 L760.7,219.4 L763.9,220.9 L763.9,220.4 L767.0,221.9 L767.0,221.4 L770.1,222.9 L770.1,222.4 L773.2,223.8 L773.2,220.3 L776.2,221.7 L776.2,221.2 L779.1,222.6 L779.1,222.1 L782.0,223.5 L782.0,223.0 L784.8,224.4 L784.8,221.1 L787.6,222.4 L787.6,221.9 L790.4,223.3 L790.4,222.8 L793.1,224.1 L793.1,223.6 L795.8,224.9 L795.8,221.7 L798.4,223.0 L798.4,222.6 L801.0,223.8 L801.0,223.4 L803.6,224.6 L803.6,224.2 L806.1,225.4 L806.1,222.4 L808.6,223.6 L808.6,223.1 L811.1,224.3 L811.1,223.9 L813.5,225.1 L813.5,224.6 L815.9,225.8 L815.9,222.9 L818.2,224.1 L818.2,223.7 L820.0,224.5" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <path d="M80.0,57.7 L273.9,151.9 L273.9,148.2 L397.3,208.1 L397.3,204.5 L469.4,239.5 L469.4,218.3 L520.6,243.2 L520.6,240.5 L560.3,259.8 L560.3,257.1 L592.8,272.9 L592.8,270.3 L620.2,283.6 L620.2,268.0 L643.9,279.5 L643.9,277.4 L664.9,287.6 L664.9,285.6 L683.7,294.7 L683.7,292.7 L700.6,301.0 L700.6,288.5 L716.1,296.1 L716.1,294.4 L730.3,301.3 L730.3,299.7 L743.5,306.1 L743.5,304.4 L755.8,310.4 L755.8,300.1 L767.3,305.7 L767.3,304.3 L778.1,309.5 L778.1,308.1 L788.2,313.1 L788.2,311.7 L797.9,316.4 L797.9,307.6 L807.0,312.0 L807.0,310.8 L815.7,315.0 L815.7,313.8 L820.0,316.0" fill="none" stroke="var(--sE)" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="514.6" y="152.4" font-family="Inter,sans-serif" font-size="12" fill="currentColor">свои карты, ночной пик</text>
+  <text x="567.7" y="302.8" text-anchor="end" font-family="Inter,sans-serif" font-size="12" fill="currentColor">свои карты, ровная нагрузка</text>
+  <line x1="326.5" y1="146.2" x2="326.5" y2="330" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <circle cx="326.5" cy="146.2" r="4.5" fill="var(--sG)" opacity="0.85"/>
+  <text x="336.5" y="124.2" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Transkontinent, 0,084</text>
+  <circle cx="490.6" cy="228.4" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <circle cx="579.6" cy="266.3" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="500.4" y="219.4" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">402 000</text>
+  <text x="588.6" y="258.3" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">663 000</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Мелкий зубец кривой означает ещё одну карту, крупный — карту вместе с новым сервером. При ночном пике свои карты не достигают цены сервиса даже при объёме в шестнадцать раз больше, чем у Transkontinent. При ровной нагрузке они остаются дешевле высшего тарифа начиная с 402 000 документов в сутки и дешевле низшего начиная с 663 000.</figcaption>
+</figure>
+
+<p>При ночном профиле точка безубыточности не найдена вплоть до <data data-kind="computed" data-ref="break_even">3 200 000</data> документов в сутки, двадцатикратного нынешнего объёма. Новая карта нужна ради пика, остальное время почти простаивает и должна окупиться за несколько часов в сутки. С ростом объёма документ дешевеет, но не ниже <data data-kind="computed" data-ref="break_even">0,031</data> цента. Два из трёх тарифов меньше этого значения, поэтому для них точки безубыточности нет ни при каком объёме. Для высшего тарифа она лежит за пределами проверенных объёмов. При ровной нагрузке точка безубыточности лежит на <data data-kind="computed" data-ref="break_even">402 000</data>, <data data-kind="computed" data-ref="break_even">456 000</data> или <data data-kind="computed" data-ref="break_even">663 000</data> документов в сутки в зависимости от тарифа. Нынешний объём меньше каждого из этих трёх значений. Оба профиля рассчитаны при полной скорости карты, а при более медленной точка безубыточности сдвигается к большему объёму.</p>
+
+<p>Форма нагрузки, таким образом, важна не меньше объёма. При нынешнем объёме и ровной нагрузке хватило бы трёх карт вместо шести. В Transkontinent стоит выяснить, каким документам ответ за восемь секунд действительно нужен ночью. Если часть документов может подождать до утра, пик снизится, а к этим документам применима пакетная цена, если поставщик её предлагает.</p>
+
+<p>Арендованные машины обходятся сейчас почти во столько же, сколько свои карты, в <data data-kind="computed" data-ref="break_even">0,088</data> цента за документ. При 2 560 000 документов в сутки они стоят <data data-kind="computed" data-ref="break_even">0,048</data> цента, дороже своих карт, потому что цена часа с объёмом не снижается. Они остаются разумным выбором, когда данные должны находиться в облачной учётной записи самого заказчика, а поток слишком неравномерен для купленных карт.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Сравнивать цену сервиса со стоимостью своей карты при полной загрузке. При полной загрузке наш парк обрабатывал бы документ за <data data-kind="computed" data-ref="token_cost">0,016</data> цента и казался бы дешевле любого из трёх тарифов. При настоящей нагрузке он обходится в <data data-kind="computed" data-ref="token_cost">0,084</data>. Сравнивайте варианты при том объёме и том профиле, которые у вас есть.</div>
+
+<h3 id="s-17-6"><span class="num">17.6</span>Отчёт о числе карт и стоимости</h3>
+
+<p>Этот отчёт ведёт от нагрузки к числу карт и к стоимости и позволяет проверить каждый шаг. Руководитель не станет повторять расчёт, но должен видеть, какие числа измерены, какие взяты из прайс-листа, а какие приняты. Мы составляем отчёт из пяти частей.</p>
+<ol>
+<li><b>Допущения.</b> У каждого параметра есть значение, границы и основание: измерение, цена с датой или допущение с именем того, кто может его подтвердить.</li>
+<li><b>Карты.</b> Число карт на пик и число запасных указаны отдельно вместе с отказом, на который рассчитан запас.</li>
+<li><b>Стоимость.</b> Стоимость документа стоит рядом с потолком и с ценой другого варианта.</li>
+<li><b>Чувствительность.</b> Каждый параметр сдвигается к обеим границам, а остальные не меняются.</li>
+<li><b>Что не проверено.</b> Здесь названы испытания, которые могут изменить вывод.</li>
+</ol>
+
+<figure class="code" data-fold="26"><figcaption><span class="file">sizing_report.py</span></figcaption><pre><code>import math
+from itertools import combinations
+
+# имя: значение, нижняя и верхняя границы, основание
+INPUTS: dict[str, tuple[float, float, float, str]] = {
+    "документов в сутки": (159_840, 79_920, 319_680, "допущение"),
+    "пиковая частота, док./с": (6.6, 3.7, 6.6, "допущение"),
+    "скорость к расчётной": (1.0, 0.5, 1.0, "расчёт, глава 6"),
+    "цена карты, $": (4_367, 4_367, 5_560, "прайс-лист"),
+    "цена сервера, $": (14_404, 14_404, 21_208, "прайс-лист"),
+    "срок амортизации, лет": (4, 3, 6, "допущение"),
+    "ремонт, доля в год": (0.05, 0.0, 0.1, "допущение"),
+    "место в стойке, $/мес": (100, 50, 200, "допущение"),
+    "электричество, евро/кВт·ч": (0.18, 0.0928, 0.2666, "Евростат"),
+    "PUE": (1.52, 1.36, 1.52, "опрос"),
+    "часов работы в месяц": (40, 20, 80, "допущение"),
+    "час работы, евро": (48.2, 30.6, 58.5, "Евростат"),
+}
+LIMIT, CEILING, SERVICE, EURO = 8.0, 2.0, (0.0209, 0.0324), 1.0677     # секунд, центов, центов, долларов за евро
+FIXED, EACH = 120 * 0.0273, 1.5 * 0.0613 + 120 * 0.00165   # секунд на документ и на каждое занятое место
+
+
+def replica(speed: float) -&gt; tuple[int, float]:
+    """Сколько мест укладывается в предел времени и сколько документов/с даёт карта."""
+    places = min(10, int((LIMIT * speed - FIXED) / EACH))
+    return places, speed * places / (FIXED + EACH * places)
+
+
+def fleet(x: list[float]) -&gt; tuple[int, int]:
+    """Рабочие карты и серверы с учётом одной запасной карты."""
+    working = math.ceil(x[0] / INPUTS_BASE[0] * x[1] / (0.85 * replica(x[2])[1]))
+    return working, math.ceil((working + 1) / 4)
+
+
+def cents(x: list[float]) -&gt; float:
+    working, servers = fleet(x)
+    n = working + 1
+    purchase = n * x[3] + servers * x[4]
+    energy = (servers * 300 + n * 72) / 0.9 * 8.76 * x[9] * x[8] * EURO
+    year = purchase * (1 / x[5] + x[6]) + energy + 24 * servers * x[7] + 12 * x[10] * x[11] * EURO
+    return 100 * year / 365 / x[0]
+
+
+INPUTS_BASE = [value for value, *_ in INPUTS.values()]
+
+if __name__ == "__main__":
+    base, (working, servers) = cents(INPUTS_BASE), fleet(INPUTS_BASE)
+    print("1. Допущения")
+    for name, (value, low, high, basis) in INPUTS.items():
+        print(f"   {name}: {value:,g} ({low:,g} ... {high:,g}), {basis}")
+    print(f"2. Карты: {working} на пик и 1 запасная, серверов {servers}")
+    print(f"3. Документ: {base:.3f} цента, потолок {CEILING:g}, запас в {CEILING / base:.0f} раза; "
+          f"сервис {SERVICE[0]:.3f} ... {SERVICE[1]:.3f}")
+    print("4. Чувствительность")
+    rows = []
+    for i, (name, bounds) in enumerate(INPUTS.items()):
+        ends = [cents([*INPUTS_BASE[:i], end, *INPUTS_BASE[i + 1:]]) for end in bounds[1:3]]
+        rows.append((max(*ends, base) - min(*ends, base), name, ends))
+    for spread, name, ends in sorted(rows, reverse=True):
+        print(f"   {name}: {ends[0]:.3f} ... {ends[1]:.3f}, размах {spread:.3f}")
+    choices = [[end for _, end in sorted((cents([*INPUTS_BASE[:i], e, *INPUTS_BASE[i + 1:]]), e) for e in bounds[:3])]
+               for i, bounds in enumerate(INPUTS.values())]
+    best, worst = cents([c[0] for c in choices]), cents([c[-1] for c in choices])
+    print(f"   всё в пользу своих карт {best:.3f}, всё против {worst:.3f} цента")
+    for rate in SERVICE:
+        needed = next(k for k in range(13) if any(
+            cents([c[0] if i in some else INPUTS_BASE[i] for i, c in enumerate(choices)]) &lt; rate for some in combinations(range(12), k)))
+        print(f"   дешевле {rate:.3f}: нужно выгодных параметров {needed} из 12")
+    print("5. Не проверено")
+    print(f"   скорость: ниже {(FIXED + 10 * EACH) / LIMIT:.0%} расчётной десять мест не укладываются в {LIMIT:g} с")
+    for speed in (0.8, 0.5):
+        x = [*INPUTS_BASE[:2], speed, *INPUTS_BASE[3:]]
+        print(f"   {speed:.0%}: мест {replica(speed)[0]}, карт {fleet(x)[0] + 1}, центов {cents(x):.3f}, "
+              f"обработка {(FIXED + EACH * replica(speed)[0]) / speed:.1f} с")
+    print(f"   50%, один документ: обработка {(FIXED + EACH) / 0.5:.1f} с")
+    print("   95-й процентиль, качество ответов, профиль нагрузки, отказ целого сервера")
+    assert (working, servers) == (5, 2) and best &lt; SERVICE[0] and worst &lt; CEILING</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="working = math.ceil(x[0]">строка 31</span><p>Пиковая частота растёт вместе с объёмом. Коэффициент скорости заменяет расчётную частоту измеренной.</p></div>
+<div><span class="at" data-anchor="ends = [cents([*INPUTS_BASE[:i]">строка 57</span><p>Один параметр заменяется границей его диапазона, остальные сохраняют основные значения.</p></div>
+<div><span class="at" data-anchor="choices = [[end for">строка 61</span><p>Для каждого параметра программа находит значение, при котором свои карты дешевле всего, и значение, при котором они дороже всего.</p></div>
+</div></figure>
+
+<p>Для Transkontinent отчёт сообщает следующее. Пик выдерживают пять карт, шестая служит запасной, и стоят они в двух серверах, по три в каждом. Запас рассчитан на отказ одной карты. Если откажет целый сервер, останутся три карты, и документы на пике опоздают. Документ стоит <data data-kind="computed" data-ref="sizing_report">0,084</data> цента, в <data data-kind="computed" data-ref="sizing_report">24</data> раза меньше потолка. Управляемый сервис стоил бы от <data data-kind="computed" data-ref="sizing_report">0,021</data> до <data data-kind="computed" data-ref="sizing_report">0,032</data> цента.</p>
+
+<p><b>Эти числа верны только при расчётной скорости.</b> В <a href="#s-4-4" data-secref="4.4">разделе 4.4</a> мы приняли, что настоящий сервер достигает половины своей границы. При такой скорости в предел <data data-kind="computed" data-ref="sizing_report">8 с</data> укладываются только <data data-kind="computed" data-ref="sizing_report">2</data> документа сразу вместо десяти. Парк вырастает с шести карт до <data data-kind="computed" data-ref="sizing_report">31</data>, а документ стоит <data data-kind="computed" data-ref="sizing_report">0,227</data> цента. Даже эта оценка занижена. Два документа обрабатываются <data data-kind="computed" data-ref="sizing_report">7,7 с</data>, и времени на ожидание почти не остаётся. С запасом главы 13 карта L4 не справилась бы и с одним документом, который при такой скорости занимает <data data-kind="computed" data-ref="sizing_report">7,1 с</data>. Поэтому в отчёте приведены оба результата, и до нагрузочного испытания карты не заказывают. Та же поправка относится к арендованным картам, а цена сервиса от неё не меняется.</p>
+
+<p><b>Выбор между вариантами потолок не определяет.</b> Все варианты стоят намного меньше потолка. Даже при расчётной скорости свои карты обходятся на 30–37 тысяч долларов в год дороже сервиса, который стоит от <data data-kind="computed" data-ref="break_even">12 182</data> до <data data-kind="computed" data-ref="break_even">18 903</data> долларов. Мы советуем начать с управляемого сервиса, если его модель пройдёт проверку качества и испытание задержки и если документы разрешено там обрабатывать. Если данные должны оставаться под контролем компании, арендованные машины с автоматическим масштабированием стоят примерно столько же, сколько свои карты, и не требуют покупки. Покупка карт по этим числам оправдана, только если испытание подтвердит скорость, а днём карты займёт другая работа.</p>
+
+<p><b>Два цента расходуются в основном не на вычисления.</b> Час труда на транспорте и складах стоит в ЕС в среднем <data data-kind="cited" data-ref="eurostat-labour-cost">30,6</data> евро.<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Евростат, lc_lci_lev</a> Минута проверки сотрудником обходится в <data data-kind="computed" data-ref="token_cost">54</data> цента. Если потолок должен покрывать и такие проверки, остатка хватает на одну минуту для <data data-kind="computed" data-ref="token_cost">3,5 %</data> документов. Если модель передаёт человеку один документ из двадцати, потолок превышен при любой цене токена. Распознавание сканов, если потолок покрывает и его, уменьшает остаток ещё больше. Поэтому в отчёте нужно указывать долю документов, которые требуют проверки, и качество модели здесь важнее стоимости карты.</p>
+
+<p>Отчёт повторяют, когда меняются объём, модель или цены. Храните листинг с его параметрами в репозитории и замените расчётную скорость результатом нагрузочного испытания. Как разделить общую сумму между подразделениями, описано в <a href="#s-15-6" data-secref="15.6">разделе 15.6</a>.</p>
+
+<h3 id="s-17-7" data-level="3"><span class="num">17.7</span>Вглубь: чувствительность к допущениям</h3>
+
+<h4 data-level="3">Какой параметр сильнее всего меняет результат</h4>
+<p data-level="3">Таблица взята из отчёта предыдущего раздела и упорядочена по размаху. Во втором столбце указаны границы параметра, в третьем стоимость документа на этих границах в центах.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="sizing_report"><table>
+<thead><tr><th>Параметр</th><th>Границы</th><th>Стоимость</th><th>Размах</th></tr></thead>
+<tbody>
+<tr><th scope="row">Скорость, доля</th><td>0,5 и 1</td><td>0,227 и 0,084</td><td>0,143</td></tr>
+<tr><th scope="row">Документов в сутки</th><td>79 920 и 319 680</td><td>0,131 и 0,055</td><td>0,076</td></tr>
+<tr><th scope="row">Часов работы в месяц</th><td>20 и 80</td><td>0,063 и 0,126</td><td>0,064</td></tr>
+<tr><th scope="row">Час работы, евро</th><td>30,6 и 58,5</td><td>0,068 и 0,093</td><td>0,025</td></tr>
+<tr><th scope="row">Пик, документов/с</th><td>3,7 и 6,6</td><td>0,066 и 0,084</td><td>0,018</td></tr>
+<tr><th scope="row">Амортизация, лет</th><td>3 и 6</td><td>0,092 и 0,076</td><td>0,016</td></tr>
+<tr><th scope="row">Место в стойке, долларов</th><td>50 и 200</td><td>0,080 и 0,092</td><td>0,012</td></tr>
+<tr><th scope="row">Ремонт, доля</th><td>0 и 0,1</td><td>0,079 и 0,089</td><td>0,009</td></tr>
+<tr><th scope="row">Сервер, долларов</th><td>14 404 и 21 208</td><td>0,084 и 0,091</td><td>0,007</td></tr>
+<tr><th scope="row">Электричество, евро</th><td>0,0928 и 0,2666</td><td>0,081 и 0,086</td><td>0,005</td></tr>
+<tr><th scope="row">Карта, долларов</th><td>4 367 и 5 560</td><td>0,084 и 0,088</td><td>0,004</td></tr>
+<tr><th scope="row">PUE</th><td>1,36 и 1,52</td><td>0,083 и 0,084</td><td>0,001</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Сильнее всего результат меняет скорость реплики, за ней следуют объём и труд людей. Ни один из трёх параметров не измерен. Цена карты стоит ближе к концу списка. Прежде чем просить скидку на карты, проведите нагрузочное испытание, посчитайте документы за месяц и узнайте, сколько часов уходит на обслуживание похожей службы.</p>
+
+<p data-level="3">Часть границ взята из источников. Электричество меняется от цены в Финляндии до цены в Ирландии, самой низкой и самой высокой в ЕС.<a class="src" data-source="eurostat-electricity" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/nrg_pc_205?format=JSON&amp;lang=en&amp;siec=E7000&amp;unit=KWH&amp;currency=EUR&amp;nrg_cons=MWH500-1999&amp;tax=X_VAT&amp;time=2026-S1" target="_blank" rel="noreferrer">Евростат, nrg_pc_205</a> Час работы меняется от среднего по транспорту и складам в ЕС до среднего по информации и связи в Германии.<a class="src" data-source="eurostat-labour-cost" href="https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/lc_lci_lev?format=JSON&amp;lang=en&amp;geo=EU27_2020&amp;geo=DE&amp;unit=EUR&amp;lcstruct=D1_D4_MD5&amp;time=2025" target="_blank" rel="noreferrer">Евростат, lc_lci_lev</a> Нижняя граница скорости следует допущению <a href="#s-4-4" data-secref="4.4">раздела 4.4</a>. Меньшее значение PUE представляет собой среднее того же опроса, взвешенное по размеру площадки.<a class="src" data-source="uptime-pue-2026" href="https://intelligence.uptimeinstitute.com/resource/growing-pue-advantage-larger-data-centers" target="_blank" rel="noreferrer">Uptime Institute, опрос 2026 года</a> Остальные границы выбрали мы. При узких границах параметр кажется безобидным, поэтому границы нужно согласовать до чтения таблицы.</p>
+
+<h4 data-level="3">Несколько параметров сразу</h4>
+<p data-level="3">Когда меняется один параметр, не видно, что будет при нескольких ошибочных оценках сразу. Если каждый параметр примет самое невыгодное значение, документ будет стоить <data data-kind="computed" data-ref="sizing_report">0,563</data> цента и останется ниже потолка. Если каждый примет самое выгодное, стоимость снизится до <data data-kind="computed" data-ref="sizing_report">0,018</data> цента, немного ниже самого низкого тарифа сервиса. Чтобы свои карты оказались дешевле сервиса, не нужно менять все двенадцать параметров. Четырёх выгодных значений достаточно, чтобы свои карты стали дешевле высшего тарифа сервиса, а семи достаточно и для низшего. Для высшего тарифа это вдвое больший объём, более ровный пик, вдвое меньшее число часов работы и шесть лет амортизации, причём при полной расчётной скорости. Поэтому вывод о потолке в наших границах устойчив, а выбор сервиса зависит от нескольких параметров, которые компания может проверить сама.</p>
+
+<h4 data-level="3">Срок амортизации</h4>
+<p data-level="3">Чем длиннее срок, тем меньше годовая стоимость и тем больше риск. При шести годах документ стоит <data data-kind="computed" data-ref="sizing_report">0,076</data> цента, при трёх <data data-kind="computed" data-ref="sizing_report">0,092</data>. Срок заканчивается, когда карта перестаёт подходить для задачи, и это может случиться раньше, чем она сломается. Новой модели может понадобиться больше памяти или формат чисел, в котором карта не умеет считать, как в случае FP4 (четырёхбитный формат с плавающей точкой) в <a href="#s-4-7" data-secref="4.7">разделе 4.7</a>. Поэтому мы берём срок, на который запланированы модель и карта, а срок из бухгалтерского учёта оставляем бухгалтерии.</p>
+
+<h4 data-level="3">Скорость реплики</h4>
+<p data-level="3">Скорость влияет на стоимость двумя путями. Медленная карта завершает меньше документов в секунду. Кроме того, на каждый документ ей нужно больше времени, поэтому одновременно можно обрабатывать меньше документов. При 80 % расчётной скорости десять документов обрабатываются <data data-kind="computed" data-ref="sizing_report">7,7 с</data>, ещё укладываются в предел почти без запаса на ожидание, и к парку добавляется одна карта. Ниже <data data-kind="computed" data-ref="sizing_report">77 %</data> число мест приходится уменьшать, и стоимость растёт намного быстрее, чем снижается скорость. При половине скорости парк из <data data-kind="computed" data-ref="sizing_report">31</data> карты впятеро больше первой оценки.</p>
+<p data-level="3">Если одновременно помещаются только два документа, карта L4 для этой работы почти не подходит. Тогда в том же отчёте сравнивают карту с более быстрой памятью. На вопрос о скорости отвечает нагрузочное испытание на одной арендованной карте, которое стоит нескольких часов работы машины. Проведите его до любой покупки.</p>
+
+<h4 data-level="3">Изменение цен</h4>
+<p data-level="3">Все цены здесь прочитаны в один день. Если цена сервиса снизится, точка безубыточности сдвинется к большему объёму, а стоимость купленной карты останется прежней. Рассчитайте сравнение и для цены, которая ниже на треть. Если решение при этом меняется, предпочтите вариант, от которого легче отказаться. Для сервиса это короткий договор, а для арендованных карт — обязательство на год вместо трёх лет.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Команда выключает днём четыре из шести своих карт и сообщает, что стоимость документа снизилась вдвое. Верно ли это?</summary>
+<div class="ans"><p>Нет. Карты, серверы, место в стойке и труд людей оплачены независимо от того, работают ли карты, и экономится только электричество с охлаждением. В нашем расчёте это около тысячной доли цента на документ. Вдвое стоимость снизилась бы у арендованных машин или в том случае, если бы свободные карты взяли работу, которая всё равно нужна.</p></div>
+</details>
+<details>
+<summary>Управляемый сервис берёт 0,0285 цента за документ. Почему свои карты могут не достичь этой цены при любом объёме?</summary>
+<div class="ans"><p>При резком пике каждая новая карта работает несколько часов в сутки. Если ещё одна карта стоит больше, чем сервис взял бы за принятые ею документы, рост объёма не помогает. Помогают более ровная нагрузка и другая работа в спокойные часы.</p></div>
+</details>
+<details>
+<summary>В отчёте указана стоимость документа 0,084 цента, но не перечислены допущения. О чём руководителю спросить в первую очередь?</summary>
+<div class="ans"><p>Сначала нужно спросить, как получена скорость карты, потому что этот параметр меняет результат сильнее всего, а расчётная скорость представляет собой верхнюю границу. Затем нужно узнать число документов в сутки, учтённые часы работы и отказ, на который рассчитана запасная карта. После этого сравнивают качество и задержку другого варианта при тех же условиях.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Стоимость документа равна полной стоимости парка, делённой на число обработанных документов. Цена часа, делённая на пик из испытания, в несколько раз ниже настоящей стоимости.</li>
+<li>В небольшом парке труд людей стоит дороже карт, а простой дороже самой обработки.</li>
+<li>Уменьшение числа реплик экономит деньги на арендованных картах. Документ на своих картах дешевеет, только если они выполняют другую полезную работу.</li>
+<li>Управляемый сервис сравнивают при равных качестве, задержке, числе токенов и месте обработки. Для Transkontinent он в 2,6–4 раза дешевле своих карт.</li>
+<li>Точка безубыточности зависит и от объёма, и от формы нагрузки. При резком пике её может не быть.</li>
+<li>Скорость карты нужно измерить до покупки. При половине расчётной скорости парку Transkontinent понадобилось бы не меньше чем впятеро больше карт.</li>
+<li>В отчёте о числе карт и стоимости у каждого параметра указаны основание и границы и названо то, что не проверено.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-3" data-secref="3">Глава 3: нагрузочные испытания и устойчивая частота</a>
+<a href="#ch-4" data-secref="4">Глава 4: ускорители и их мощность</a>
+<a href="#s-9-5" data-secref="9.5">Раздел 9.5: проверка качества</a>
+<a href="#ch-13" data-secref="13">Глава 13: масштабирование и реплико-часы</a>
+<a href="#s-15-6" data-secref="15.6">Раздел 15.6: внутренний перерасчёт затрат</a>
+</p>
+</div>
+</section>

@@ -1,0 +1,952 @@
+<!-- ────────────────────────── ГЛАВА 14 ────────────────────────── -->
+<section class="chapter" id="ch-14">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава четырнадцатая</p>
+    <span class="strata" role="img" aria-label="Слои A и F: нагрузка и целевые уровни, платформа и эксплуатация">
+      <i data-s="A"></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-14"><span class="num">14</span>Наблюдаемость, выпуски и отказы оборудования</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>найти причину задержки, переходя от показателей звонящего к метрикам сервера, карты и узла;</li>
+<li>настроить оповещения по скорости расхода бюджета ошибок и проверить их расчётом;</li>
+<li>выпустить новую версию на части звонков и вернуть прежнюю, если показатели ухудшились;</li>
+<li>выбрать действие с картой по коду ошибки драйвера и метрикам карты;</li>
+<li>вывести узел из обслуживания, не обрывая ответы.</li>
+</ul>
+</div>
+
+<h3 id="s-14-1"><span class="num">14.1</span>Задача: дежурство в Meridian</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Досье CF2 · Meridian Health Network</a></span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 мс</data> до первого звука</span>
+  <span class="tag">три карты L40S</span>
+  <span class="tag">дежурный инженер</span>
+  <span>сеть клиник</span>
+</div>
+
+<p>Голосовой помощник Meridian работает, и теперь за него отвечает дежурный инженер. Модель meridian-voice исполняется в vLLM 0.36.0 на картах NVIDIA L40S с пределом в 16 последовательностей, как описано в <a href="#ch-5" data-secref="5">главе 5</a>. Целевой уровень обслуживания (service level objective, SLO) взят из <a href="#s-3-1" data-secref="3.1">раздела 3.1</a>. Не менее 99 % запросов получают первый токен (TTFT, time to first token) не позднее <data data-kind="computed" data-ref="ch-3/goodput">200 мс</data>, остальные токены в среднем через каждые <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data> (TPOT, time per output token).</p>
+
+<p>Число серверов мы принимаем как допущение. У Meridian три реплики, каждая занимает одну карту на отдельном узле. По расчёту <a href="#ch-3" data-secref="3">главы 3</a> один сервер при <data data-kind="computed" data-ref="ch-3/goodput">3 запросах/с</data> укладывается в оба предела в 99,6 % случаев, а при <data data-kind="computed" data-ref="ch-3/goodput">4 запросах/с</data> уже нарушает целевой уровень. Одной карты хватает на часы пик без запаса. Вторая карта нужна на случай отказа. Третья карта позволяет обновлять один узел и при этом пережить отказ другого. Пока работают все три, каждая получает около <data data-kind="computed" data-ref="ch-3/goodput">1 запроса/с</data>.</p>
+
+<p>Дежурному предстоят три вида событий. Ответы начинают опаздывать, и об этом нужно узнать раньше, чем пожалуются пациенты. Раз в две недели выходит новая версия сервера или весов, и её нельзя сразу отдать всем звонящим. Рано или поздно выходит из строя карта, и её нужно заменить без перерыва в работе линии. Мы предполагаем также, что линия работает круглосуточно, а ночью звонков мало.</p>
+
+<h3 id="s-14-2"><span class="num">14.2</span>Карта метрик</h3>
+
+<dl class="def">
+<dt>Счётчик <span class="en">(counter)</span></dt>
+<dd>Метрика, которая только растёт, например число завершённых запросов. Полезна её скорость роста за выбранное окно.</dd>
+<dt>Гистограмма <span class="en">(histogram)</span></dt>
+<dd>Набор счётчиков с границами. Каждый хранит число наблюдений не больше своей границы. По гистограмме вычисляют долю запросов в пределе и приближённые процентили.</dd>
+<dt>Xid</dt>
+<dd>Номер ошибки, которую драйвер NVIDIA записывает в журнал ядра вместе с адресом карты.</dd>
+<dt>DCGM <span class="en">(Data Center GPU Manager)</span></dt>
+<dd>Служба NVIDIA для наблюдения за картами и их проверки. Её экспортёр отдаёт показания карт в Prometheus.</dd>
+</dl>
+
+<p>Диагностику начинают с того, что замечает звонящий, и спускаются к оборудованию. Показатели верхнего уровня решают, есть ли нарушение. Метрики сервера, карты и узла объясняют его причину, но сами по себе повода для ночного вызова не дают. Очередь из пяти запросов безвредна, если первый токен приходит вовремя.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 400" role="img" aria-label="Карта метрик в четыре уровня: звонящий, сервер модели, карта и узел; диагностика идёт сверху вниз" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Звонящий</text>
+  <text x="20" y="63" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">что слышит пациент</text>
+  <rect x="180" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="259.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Первый токен</text>
+  <text x="259.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">TTFT</text>
+  <rect x="351" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="430.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Темп ответа</text>
+  <text x="430.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">TPOT</text>
+  <rect x="522" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="601.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Ошибки</text>
+  <text x="601.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">сервера и шлюза</text>
+  <rect x="693" y="16" width="159" height="66" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="772.5" y="45" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Обрывы</text>
+  <text x="772.5" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">клиент не дождался</text>
+  <line x1="70" y1="86" x2="70" y2="112" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="103" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ответы опаздывают</text>
+  <text x="20" y="144" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Сервер модели</text>
+  <text x="20" y="163" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">где ждёт запрос</text>
+  <rect x="180" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="259.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Очередь</text>
+  <text x="259.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ждут места в батче</text>
+  <rect x="351" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="430.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Батч</text>
+  <text x="430.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">исполняемые запросы</text>
+  <rect x="522" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="601.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">KV-кэш</text>
+  <text x="601.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">занятость, вытеснения</text>
+  <rect x="693" y="116" width="159" height="66" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="772.5" y="145" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Кэш префиксов</text>
+  <text x="772.5" y="164" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доля попаданий</text>
+  <line x1="70" y1="186" x2="70" y2="212" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="203" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">очередь растёт при прежней нагрузке</text>
+  <text x="20" y="244" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Карта</text>
+  <text x="20" y="263" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">исправна ли она</text>
+  <rect x="180" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="259.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Частота</text>
+  <text x="259.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">снижена ли защитой</text>
+  <rect x="351" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="430.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Нагрев</text>
+  <text x="430.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">температура, мощность</text>
+  <rect x="522" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="601.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Память карты</text>
+  <text x="601.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">замена строк</text>
+  <rect x="693" y="216" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="772.5" y="245" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Коды Xid</text>
+  <text x="772.5" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ошибки драйвера</text>
+  <line x1="70" y1="286" x2="70" y2="312" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14a)"/>
+  <text x="180" y="303" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">карта замедлилась или пропала</text>
+  <text x="20" y="344" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Узел</text>
+  <text x="20" y="363" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доступны ли карты</text>
+  <rect x="180" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="259.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Готовность</text>
+  <text x="259.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">проверка сервера</text>
+  <rect x="351" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="430.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Число карт</text>
+  <text x="430.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доступны кластеру</text>
+  <rect x="522" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="601.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Охлаждение</text>
+  <text x="601.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">вентиляторы, воздух</text>
+  <rect x="693" y="316" width="159" height="66" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="772.5" y="345" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Журнал ядра</text>
+  <text x="772.5" y="364" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">первопричина</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Нарушение видно на верхнем уровне, а его причину ищут ниже. Подписи между уровнями называют признак, по которому дежурный переходит на следующий.</figcaption>
+</figure>
+
+<p>В таблице указана одна главная метрика для каждого вопроса. Метрики с префиксом <code>vllm:</code> отдаёт сервер по адресу <code>/metrics</code>.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a> Метрики с префиксом <code>DCGM</code> отдаёт экспортёр, который NVIDIA GPU Operator v26.7.3 устанавливает на каждый узел с картами.<a class="src" data-source="gpu-operator-values" href="https://github.com/NVIDIA/gpu-operator/blob/v26.7.3/deployments/gpu-operator/values.yaml" target="_blank" rel="noreferrer">GPU Operator v26.7.3, values.yaml</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Вопрос</th><th>Метрика</th></tr></thead>
+<tbody>
+<tr><th scope="row">Первый токен</th><td><code>vllm:time_to_first_token_seconds</code></td></tr>
+<tr><th scope="row">Темп ответа</th><td><code>vllm:request_time_per_output_token_seconds</code></td></tr>
+<tr><th scope="row">Исход запроса</th><td><code>vllm:request_success_total</code></td></tr>
+<tr><th scope="row">Очередь</th><td><code>vllm:num_requests_waiting</code></td></tr>
+<tr><th scope="row">Батч</th><td><code>vllm:num_requests_running</code></td></tr>
+<tr><th scope="row">KV-кэш</th><td><code>vllm:kv_cache_usage_perc</code></td></tr>
+<tr><th scope="row">Вытеснения</th><td><code>vllm:num_preemptions_total</code></td></tr>
+<tr><th scope="row">Частота карты</th><td><code>DCGM_FI_DEV_SM_CLOCK_HERTZ</code></td></tr>
+<tr><th scope="row">Перегрев</th><td><code>DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL</code></td></tr>
+<tr><th scope="row">Память карты</th><td><code>DCGM_FI_DEV_ROW_REMAP_FAILED</code></td></tr>
+<tr><th scope="row">Код Xid</th><td><code>DCGM_FI_DEV_XID_ERROR</code></td></tr>
+</tbody></table></div>
+
+<p>Имена DCGM соответствуют экспортёру 4.9.0. В более ранних версиях часть из них была другой, и правила со старыми именами после обновления молчат (<a href="#s-13-2" data-secref="13.2">раздел 13.2</a>). Счётчик времени перегрева в стандартном списке закомментирован, и его включают в собственном списке метрик.<a class="src" data-source="dcgm-counters" href="https://github.com/NVIDIA/dcgm-exporter/blob/4.9.0/etc/default-counters.csv" target="_blank" rel="noreferrer">dcgm-exporter 4.9.0, default-counters.csv</a></p>
+
+<h4>Исходы запросов и что сервер не видит</h4>
+<p>Метка <code>finished_reason</code> делит завершённые запросы по причинам. Значения <code>stop</code> и <code>length</code> соответствуют обычному концу ответа и достигнутому пределу длины, <code>error</code> внутренней ошибке сервера, <code>abort</code> отключению клиента. Значение <code>repetition</code> означает, что сервер остановил ответ, который начал повторяться.<a class="src" data-source="vllm-finish-reason" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/__init__.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/__init__.py</a> Для голосовой линии рост <code>abort</code> означает, что пациенты перебивают помощника или кладут трубку. Это повод посмотреть на задержку, хотя ошибкой сервера он не считается.</p>
+<p>Сервер считает только те запросы, которые до него дошли. Если задан предел числа запросов, отказы в приёме попадают в <code>vllm:admission_rejections_total</code>, а по умолчанию очередь не ограничена.<a class="src" data-source="vllm-admission" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a><a class="src" data-source="vllm-loggers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> Запросы, которые отклонил шлюз или которые не дождались соединения, в метриках vLLM отсутствуют. Долю ошибок поэтому считают по счётчикам шлюза, а метрики сервера объясняют её.</p>
+
+<h4>Почему процентили нельзя усреднять</h4>
+<p>Процентиль каждой реплики не содержит сведений о том, сколько запросов она обслужила и как они распределены. В расчёте из <a href="#s-14-3" data-secref="14.3">следующего раздела</a> одна из трёх карт перегрета, и p99 TTFT на картах равен <data data-kind="computed" data-ref="naive_alerts">394 мс</data>, <data data-kind="computed" data-ref="naive_alerts">177 мс</data> и <data data-kind="computed" data-ref="naive_alerts">176 мс</data>. Среднее из этих чисел составляет <data data-kind="computed" data-ref="naive_alerts">249 мс</data>, а p99 всех запросов вместе <data data-kind="computed" data-ref="naive_alerts">333 мс</data>. Документация Prometheus прямо называет такое усреднение ошибкой и предлагает сначала сложить счётчики гистограмм всех реплик, а затем вычислить процентиль.<a class="src" data-source="prometheus-histograms" href="https://prometheus.io/docs/practices/histograms/" target="_blank" rel="noreferrer">Prometheus, Histograms and summaries</a></p>
+
+<h4>Границы гистограммы и целевой уровень</h4>
+<p>Долю запросов в пределе гистограмма показывает точно, только если предел совпадает с одной из границ.<a class="src" data-source="prometheus-histograms" href="https://prometheus.io/docs/practices/histograms/" target="_blank" rel="noreferrer">Prometheus, Histograms and summaries</a> У vLLM такой границы нет. Для TTFT соседние границы равны <data data-kind="cited" data-ref="vllm-buckets">100 мс</data> и <data data-kind="cited" data-ref="vllm-buckets">250 мс</data>, для TPOT <data data-kind="cited" data-ref="vllm-buckets">10 мс</data> и <data data-kind="cited" data-ref="vllm-buckets">25 мс</data>.<a class="src" data-source="vllm-buckets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/buckets.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/buckets.py</a> На исправных картах нашего расчёта в <data data-kind="computed" data-ref="naive_alerts">100 мс</data> укладываются 78,1 % запросов, а в <data data-kind="computed" data-ref="naive_alerts">250 мс</data> 99,96 %. По таким двум числам нельзя узнать, соблюдена ли доля 99 % при пределе <data data-kind="computed" data-ref="naive_alerts">200 мс</data>.</p>
+<p>Границы задают при запуске параметром <code>--custom-histogram-buckets</code>. Он принимает JSON с ключами <code>time_to_first_token</code> и <code>inter_token_latency</code> и заменяет список границ целиком, поэтому в нём перечисляют и прежние значения, и новые 0.2 и 0.02.<a class="src" data-source="vllm-custom-buckets" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Custom Histogram Buckets</a> Второй ключ действует и на TPOT. Каждая граница добавляет временной ряд на каждой реплике, так что лишние границы убирают.</p>
+
+<h4>Трассировка без медицинских данных</h4>
+<p>Путь отдельного запроса показывает трассировка по стандарту OpenTelemetry. Её включает параметр <code>--otlp-traces-endpoint</code>. Запись о запросе содержит время в очереди, время prefill и decode, TTFT, число токенов и параметры порождения, а текста запроса в ней нет.<a class="src" data-source="vllm-tracing" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/engine/output_processor.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/output_processor.py</a> Разговоры Meridian содержат медицинские сведения, поэтому они не должны попадать и в журналы. По умолчанию vLLM не записывает запросы. Параметр <code>--enable-log-requests</code> добавляет в журнал их номера и параметры, а на уровне <code>DEBUG</code> ещё и текст.<a class="src" data-source="vllm-request-logger" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/serve/utils/request_logger.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_logger.py</a> Параметр <code>--enable-log-outputs</code> записывает текст ответов уже на уровне <code>INFO</code>. На рабочей линии не включают ни этот параметр, ни уровень <code>DEBUG</code>. Клиентскую часть трассировки проверяют отдельно, потому что атрибуты в неё добавляет приложение.</p>
+
+<h3 id="s-14-3"><span class="num">14.3</span>Оповещения по бюджету ошибок</h3>
+
+<dl class="def">
+<dt>Бюджет ошибок <span class="en">(error budget)</span></dt>
+<dd>Доля запросов, которой целевой уровень разрешает нарушить пределы. При цели 99 % это один запрос из ста за период, обычно за 30 суток.</dd>
+<dt>Скорость расхода <span class="en">(burn rate)</span></dt>
+<dd>Отношение текущей доли плохих запросов к разрешённой. При скорости 1 бюджет кончается ровно к концу периода, при скорости 10 в десять раз раньше.</dd>
+</dl>
+
+<p>Вызывать дежурного стоит тогда, когда бюджет тратится слишком быстро. Порог на среднее значение или на загрузку карты с этим условием не связан. Чтобы увидеть разницу, мы рассчитали сутки линии Meridian. Днём приходит <data data-kind="computed" data-ref="ch-3/goodput">3 запроса/с</data>, ночью примерно один запрос за сто секунд, и каждый пятидесятый ночной запрос долгий. С десяти утра до десяти вечера одна карта перегрета и работает в 2,2 раза медленнее. Все эти значения приняты для расчёта.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы оповещения">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">naive_alerts.py</span></figcaption>
+  <pre><code>"""Пороговые оповещения за одни сутки Meridian: среднее TTFT и загрузка карты."""
+from math import exp
+from random import Random
+from statistics import fmean, quantiles
+
+CARDS, LIMIT_MS, BUDGET = 3, 200.0, 0.01
+WINDOW_S = 300                        # оба правила смотрят на пять минут
+DAY_RATE, NIGHT_RATE = 3.0, 0.01      # запросов/с днём и с 22 до 6 часов
+MEDIAN_MS, SPREAD = 75.0, 0.37        # TTFT исправной карты, логнормальное
+SLOWDOWN, FAULT = 2.2, range(10, 22)  # одна карта перегрета с 10 до 22 часов
+SLOW_SHARE, SLOW_MS = 0.02, 1500.0    # редкие долгие запросы ночью
+SERVICE_S = 0.38                      # время одного запроса на карте
+CHECK_HOURS = (3,)                    # проверка качества на свободной карте
+
+
+def night(hour: float) -&gt; bool:
+    return hour &gt;= 22 or hour &lt; 6
+
+
+def requests(hour: float, rng: Random) -&gt; list[tuple[int, float]]:
+    """Запросы одного окна: номер карты и TTFT в миллисекундах."""
+    result = []
+    for _ in range(round(WINDOW_S * (NIGHT_RATE if night(hour) else DAY_RATE))):
+        card = rng.randrange(CARDS)
+        ttft = MEDIAN_MS * exp(rng.gauss(0, SPREAD))
+        if card == 0 and int(hour) in FAULT:
+            ttft *= SLOWDOWN
+        if night(hour) and rng.random() &lt; SLOW_SHARE:
+            ttft = SLOW_MS
+        result.append((card, ttft))
+    return result
+
+
+def utilisation(hour: float) -&gt; float:
+    """Доля времени, когда занята самая загруженная карта."""
+    if int(hour) in CHECK_HOURS:
+        return 1.0
+    rate = (NIGHT_RATE if night(hour) else DAY_RATE) / CARDS
+    return 1 - exp(-rate * SERVICE_S * (SLOWDOWN if int(hour) in FAULT else 1.0))
+
+
+def pages(states: list[bool]) -&gt; int:
+    """Сколько раз правило начинало срабатывать."""
+    return sum(now and not before for before, now in zip([False, *states], states, strict=False))
+
+
+def p99(values: list[float]) -&gt; float:
+    return quantiles(values, n=100)[98]
+
+
+if __name__ == "__main__":
+    rng = Random(14)
+    hours = [w * WINDOW_S / 3600 for w in range(86_400 // WINDOW_S)]
+    day = [requests(h, rng) for h in hours]
+    mean_rule = [bool(w) and fmean(t for _, t in w) &gt; LIMIT_MS for w in day]
+    busy_rule = [utilisation(h) &gt; 0.9 for h in hours]
+    at_night = [night(h) for h in hours]
+    everything = [t for w in day for _, t in w]
+    allowed = BUDGET * len(everything)
+    night_late = sum(t &gt; LIMIT_MS for w, n in zip(day, at_night, strict=True) if n for _, t in w)
+    night_pages = pages([r and n for r, n in zip(mean_rule, at_night, strict=True)])
+    busy_pages = pages(busy_rule)
+    print(f"запросов за сутки {len(everything)}, бюджет {allowed:.0f}")
+    print(f"ночь: вызовов по среднему {night_pages}, "
+          f"по загрузке {busy_pages}")
+    print(f"ночь: опоздавших запросов {night_late}, "
+          f"это {100 * night_late / allowed:.1f} % бюджета")
+
+    fault = [(c, t) for w, h in zip(day, hours, strict=True) if int(h) in FAULT for c, t in w]
+    times = [t for _, t in fault]
+    late = sum(t &gt; LIMIT_MS for t in times)
+    day_pages = pages([r and int(h) in FAULT for r, h in zip(mean_rule, hours, strict=True)])
+    healthy = [t for w, h in zip(day, hours, strict=True) if 6 &lt;= h &lt; 10 for _, t in w]
+    print(f"среднее TTFT: исправные карты {fmean(healthy):.0f} мс, "
+          f"при перегреве одной {fmean(times):.0f} мс")
+    print(f"загрузка перегретой карты {100 * utilisation(12):.0f} %")
+    print(f"перегрев: опоздало {late}, доля {100 * late / len(times):.1f} %, "
+          f"бюджетов за сутки {late / allowed:.1f}, вызовов {day_pages}")
+    by_card = [p99([t for c, t in fault if c == card]) for card in range(CARDS)]
+    print("p99 по картам:", ", ".join(f"{v:.0f}" for v in by_card), "мс")
+    print(f"среднее из трёх p99: {fmean(by_card):.0f} мс, "
+          f"p99 всех запросов: {p99(times):.0f} мс")
+    shares = [100 * sum(t &lt;= bound for t in healthy) / len(healthy) for bound in (100, 200, 250)]
+    print(f"исправные карты: не дольше 100, 200, 250 мс: "
+          f"{shares[0]:.1f} %, {shares[1]:.1f} %, {shares[2]:.2f} %")
+    assert night_pages &gt;= 3 and busy_pages == 1 and day_pages == 0
+    assert night_late &lt; 0.02 * allowed &lt; late
+    assert fmean(times) &lt; LIMIT_MS and utilisation(12) &lt; 0.9
+    assert fmean(by_card) &lt; 0.9 * p99(times)</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="CHECK_HOURS = (3,)">строка 13</span><p>Ночью на карте, снятой со звонков, идёт проверка качества. Карта занята полностью, но пациентов это не касается.</p></div>
+    <div><span class="at" data-anchor="def utilisation">строка 34</span><p>Загрузка здесь означает долю времени, когда карта занята хотя бы одним запросом. Она не показывает, успевает ли карта в срок.</p></div>
+    <div><span class="at" data-anchor="mean_rule = ">строка 55</span><p>Первое правило сравнивает с пределом среднее TTFT за пять минут, второе ждёт загрузки выше 90 %.</p></div>
+  </div>
+</figure>
+    <p>Правила вызвали дежурного пять раз за ночь и ни разу за двенадцать часов перегрева. Ночью в окно попадает три запроса, и одного долгого хватает, чтобы поднять среднее выше предела. Днём среднее значение выросло лишь с <data data-kind="computed" data-ref="naive_alerts">81 мс</data> до <data data-kind="computed" data-ref="naive_alerts">113 мс</data>, потому что две карты из трёх работают нормально.</p>
+  </div>
+  <div role="tabpanel" data-title="Продуманно">
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">burn_rate.py</span></figcaption>
+  <pre><code>"""Оповещения по скорости расхода бюджета ошибок: два окна, несколько порогов."""
+from math import comb, floor
+from random import Random
+
+BUDGET = 0.01                       # 99 % запросов соблюдают оба предела
+PERIOD_H = 30 * 24                  # период целевого уровня, часов
+# длинное окно и короткое окно в часах, доля бюджета к моменту вызова
+RULES = ((1, 1 / 12, 0.02), (6, 0.5, 0.05), (72, 6, 0.10))
+
+
+def factor(long_h: float, spent: float, period_h: float = PERIOD_H) -&gt; float:
+    """Скорость, при которой за окно уходит заданная доля бюджета."""
+    return spent * period_h / long_h
+
+
+def detection(bad: float) -&gt; tuple[float, float] | None:
+    """Часы до первого вызова и потраченная доля бюджета."""
+    times = [long_h * factor(long_h, spent) * BUDGET / bad
+             for long_h, _, spent in RULES if bad &gt; factor(long_h, spent) * BUDGET]
+    return (min(times), bad * min(times) / (BUDGET * PERIOD_H)) if times else None
+
+
+def tail(n: int, p: float, k: int) -&gt; float:
+    """Вероятность не менее k плохих запросов из n."""
+    return max(0.0, 1 - sum(comb(n, i) * p**i * (1 - p) ** (n - i) for i in range(k)))
+
+
+def to_page(per_hour: int) -&gt; int:
+    """Сколько плохих запросов за час превышают порог первого правила."""
+    return floor(factor(1, 0.02) * BUDGET * per_hour) + 1
+
+
+def simulate(rng: Random) -&gt; tuple[int, int]:
+    """Ложные вызовы за 30 исправных суток: порог 1 % и правило с двумя окнами."""
+    total, bad = [0], [0]           # накопленные суммы по пятиминуткам
+    naive = pages = 0
+    was_naive = was_page = False
+    for step in range(PERIOD_H * 12):
+        dark = not 6 &lt;= step / 12 % 24 &lt; 22
+        n, p = (3, 0.02) if dark else (900, 0.004)
+        total.append(total[-1] + n)
+        bad.append(bad[-1] + rng.binomialvariate(n, p))
+
+        def burn(hours: float) -&gt; float:
+            back = max(0, len(total) - 1 - round(hours * 12))
+            return (bad[-1] - bad[back]) / (total[-1] - total[back]) / BUDGET
+
+        now_naive = burn(1 / 12) &gt; 1
+        now_page = any(min(burn(long_h), burn(short_h)) &gt; factor(long_h, spent)
+                       for long_h, short_h, spent in RULES[:2])
+        naive += now_naive and not was_naive
+        pages += now_page and not was_page
+        was_naive, was_page = now_naive, now_page
+    return naive, pages
+
+
+if __name__ == "__main__":
+    for period_h in (PERIOD_H, 7 * 24):
+        print(f"период {period_h // 24} сут., пороги:",
+              ", ".join(f"{factor(w, s, period_h):.2f}" for w, _, s in RULES))
+    print(f"период 7 суток, порог 14,4: за час "
+          f"{100 * 14.4 / (7 * 24):.1f} % бюджета")
+    print("плохих, %  до вызова, мин  до вызова, ч  бюджет, %")
+    for share in (1.0, 1 / 3, 0.10, 0.02):
+        found = detection(share)
+        assert found is not None
+        print(f"{100 * share:8.0f} {60 * found[0]:14.1f} {found[0]:13.1f} {100 * found[1]:10.0f}")
+    assert detection(0.009) is None
+
+    naive_pages, burn_pages = simulate(Random(14))
+    print(f"30 исправных суток: порог 1 % {naive_pages}, "
+          f"два окна {burn_pages}")
+    print(f"днём для вызова за час нужно плохих: {to_page(10_800)}")
+    print("ночь: запросов в час, плохих для вызова, ложных за 30 ночей")
+    for per_hour in (10, 36, 360):
+        false = 30 * 8 * tail(per_hour, 0.02, to_page(per_hour))
+        print(f"{per_hour:6d} {to_page(per_hour):5d} {false:6.1f}")
+    print(f"искусственный запрос раз в 10 с: {3600 // 10} в час")
+    assert round(10 * factor(1, 0.02)) == 144 and round(factor(6, 0.05)) == 6
+    assert naive_pages &gt; 100 and burn_pages == 0</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="RULES = (">строка 8</span><p>Каждое правило задано двумя окнами и долей бюджета, которую разрешено потратить до вызова. Порог скорости вычисляется из них.</p></div>
+    <div><span class="at" data-anchor="def factor">строка 11</span><p>Порог пропорционален длине периода. Для 30 суток получаются 14,4, 6 и 1.</p></div>
+    <div><span class="at" data-anchor="def detection">строка 16</span><p>Время обнаружения считается для ровного потока плохих запросов и пустой истории, то есть до сбоя ошибок не было.</p></div>
+    <div><span class="at" data-anchor="now_page = any(">строка 49</span><p>Оба окна должны превысить порог. Длинное окно отсеивает случайные всплески, а короткое снимает вызов вскоре после конца сбоя.</p></div>
+  </div>
+</figure>
+  </div>
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Пороговое правило следит за величиной, которая удобна для графика. Правило по бюджету следит за долей пациентов, получивших ответ поздно, и сравнивает её с обещанной. Четыре ночных вызова по среднему относились к шести запросам, то есть к 0,3 % суточного бюджета. Дневной перегрев задержал 13 494 запроса, или 10,4 % потока за это время, и израсходовал 7,8 суточного бюджета.</p>
+    <p>Скорость расхода при перегреве равна 10,4. Правило с порогом 6 обнаруживает такое ухудшение за несколько часов, а порог 14,4 для него слишком высок и рассчитан на более тяжёлые сбои.</p>
+  </div>
+</div>
+
+<h4>Почему пороги равны 14,4 и 6</h4>
+<p>Схему с несколькими окнами описывает рабочая книга Google по надёжности сервисов (site reliability engineering, SRE).<a class="src" data-source="sre-workbook-alerting" href="https://sre.google/workbook/alerting-on-slos/" target="_blank" rel="noreferrer">Google SRE Workbook, Alerting on SLOs</a> Её рекомендации исходят из доли бюджета. Дежурного вызывают, если за час израсходовано 2 % бюджета на 30 суток или за шесть часов 5 %. Задачу на рабочее время создают, если за трое суток ушло 10 %. В 30 сутках 720 часов, и 2 % бюджета за один час означают скорость 0,02 × 720 = 14,4. Для шести часов получается 0,05 × 720 / 6 = 6. Короткое окно берут в двенадцать раз меньше длинного.</p>
+<p>При другом периоде те же доли дают другие пороги. Для семи суток они равны 3,36 и 1,40. Если перенести порог 14,4 на недельный период без пересчёта, до первого вызова за час уйдёт 8,6 % бюджета.</p>
+
+<p>В таблице показано, когда три правила замечают сбой разной тяжести. Первый столбец описывает сбой, второй долю плохих запросов, третий время до первого оповещения, четвёртый потраченную к этому моменту часть месячного бюджета.</p>
+
+<div class="tw" data-kind="computed" data-ref="burn_rate"><table>
+<thead><tr><th>Сбой</th><th>Плохих</th><th>До вызова</th><th>Бюджет</th></tr></thead>
+<tbody>
+<tr><th scope="row">Линия не отвечает</th><td>100 %</td><td>8,6 мин</td><td>2 %</td></tr>
+<tr><th scope="row">Одна реплика из трёх</th><td>33 %</td><td>25,9 мин</td><td>2 %</td></tr>
+<tr><th scope="row">Одна карта перегрета</th><td>10 %</td><td>3,6 ч</td><td>5 %</td></tr>
+<tr><th scope="row">Небольшое ухудшение</th><td>2 %</td><td>36,0 ч</td><td>10 %</td></tr>
+</tbody></table></div>
+
+<p>Чем слабее сбой, тем позже он обнаруживается, но бюджет к этому времени расходуется не более чем на 10 %. За 30 исправных суток два правила для вызова не сработали ни разу. Простой порог «больше 1 % плохих за пять минут» дал в том же расчёте 178 ложных вызовов.</p>
+
+<h4>Ночь и малый поток</h4>
+<p>Днём за час приходит 10 800 запросов, и для первого правила нужно не менее 1 556 плохих. Ночью общее число запросов мало. При десяти запросах в час порог превышают два плохих, и если долгим бывает каждый пятидесятый запрос, это даёт около четырёх ложных вызовов за 30 ночей. При 36 запросах в час нужно шесть плохих, и ложные вызовы практически исчезают.</p>
+<p>Для малого потока подходят два средства. Можно потребовать, чтобы в окне набралось не меньше десяти плохих запросов, тогда отдельные случаи отсекаются, но полный отказ ночью обнаружится поздно. Можно также посылать искусственный запрос раз в <data data-kind="computed" data-ref="burn_rate">10 с</data>, что даёт 360 наблюдений в час. Рабочая книга Google предлагает искусственную нагрузку среди других решений.<a class="src" data-source="sre-workbook-alerting" href="https://sre.google/workbook/alerting-on-slos/" target="_blank" rel="noreferrer">Google SRE Workbook, Alerting on SLOs</a> Мы используем оба средства. Искусственный запрос не содержит данных пациентов и проходит через шлюз, поэтому заодно проверяет весь путь.</p>
+
+<h4>Доля опоздавших в метриках vLLM</h4>
+<p>Доля запросов, нарушивших хотя бы один предел, в метриках vLLM отсутствует, потому что TTFT и TPOT хранятся в разных гистограммах.<a class="src" data-source="vllm-metrics-meaning" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/design/metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics design</a> Мы складываем доли опоздавших по каждому пределу. Сумма не меньше истинной доли и превышает её не более чем вдвое, так что правило может сработать раньше, но не позже. Готовый файл правил вместе с правилами для карт приведён в <a href="#s-14-5" data-secref="14.5">разделе 14.5</a>.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Правило написано для границы 0.2, а сервер запущен со стандартными границами. Ряда с такой меткой нет, выражение не возвращает ничего, и оповещение молчит при любой задержке. После каждого обновления проверяйте на работающем сервере, что все ряды из правил существуют.</div>
+
+<h3 id="s-14-4"><span class="num">14.4</span>Пробный выпуск и откат</h3>
+
+<dl class="def">
+<dt>Пробный выпуск <span class="en">(canary rollout)</span></dt>
+<dd>Порядок обновления, при котором новая версия сначала получает малую часть запросов, а её показатели сравнивают с показателями прежней.</dd>
+<dt>Откат <span class="en">(rollback)</span></dt>
+<dd>Возврат всех запросов прежней версии.</dd>
+</dl>
+
+<p>Новой версией считается любое изменение, способное повлиять на ответ или задержку. Это образ сервера, драйвер, веса, формат квантизации, шаблон диалога и параметры запуска. Два изменения сразу не выпускают, потому что ухудшение нельзя будет отнести ни к одному из них.</p>
+
+<p>До первого звонка новая версия проходит проверку запуска из <a href="#s-5-7" data-secref="5.7">раздела 5.7</a> и ворота качества из <a href="#s-9-5" data-secref="9.5">раздела 9.5</a>. Качество проверяют заранее, поскольку метрики сервера о нём ничего не говорят. Модель с испорченным шаблоном диалога отвечает быстро и без ошибок. На живых звонках содержание ответов оценивают лишь косвенно, например по доле разговоров, переданных медсестре.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="canary_compare">
+<svg viewBox="0 0 880 340" role="img" aria-label="Пробный выпуск в четыре шага: проверка без звонков, десятая часть, треть и весь поток; с каждого шага возможен откат к прежней версии" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="24" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">доля звонков у новой версии закрашена</text>
+  <rect x="20" y="286" width="841" height="40" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="440.5" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">откат: вес новой версии 0, звонки сразу идут прежним репликам</text>
+  <g data-step="1" data-caption="Новую версию запускают рядом с прежней. Она проходит проверку запуска и ворота качества и не получает ни одного звонка.">
+  <text x="20" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">1. Проверка</text>
+  <rect x="20" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="92" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">без звонков</text>
+  <text x="92" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">тестовые запросы</text>
+  <text x="92" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">и ворота качества</text>
+  <line x1="86" y1="174" x2="230" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="92" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в пределах</text>
+  </g>
+  <g data-step="2" data-caption="Десятая часть звонков показывает ошибки запуска, но реплика почти простаивает, и её задержку ещё нельзя сравнивать с прежней.">
+  <text x="235" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">2. Малая доля</text>
+  <rect x="235" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="238" y="174.8" width="54" height="12.2" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="307" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">10 %</text>
+  <text x="307" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">грубые ошибки</text>
+  <text x="307" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">и прогрев кэша</text>
+  <line x1="301" y1="174" x2="445" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="307" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в пределах</text>
+  <line x1="265" y1="194" x2="265" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="275" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">хуже допуска</text>
+  </g>
+  <g data-step="3" data-caption="При трети звонков нагрузка на каждую из трёх реплик одинакова. Решение принимают один раз, когда набрано намеченное число запросов.">
+  <text x="450" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">3. Равная доля</text>
+  <rect x="450" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="453" y="146.333" width="54" height="40.6667" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="522" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">33 %</text>
+  <text x="522" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">2 043 запроса</text>
+  <text x="522" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">34 мин</text>
+  <line x1="516" y1="174" x2="660" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14b)"/>
+  <text x="522" y="166" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в пределах</text>
+  <line x1="480" y1="194" x2="480" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="490" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">хуже допуска</text>
+  </g>
+  <g data-step="4" data-caption="Остальные реплики обновляют по одной. На любом шаге откат меняет только вес, потому что прежняя версия ещё работает.">
+  <text x="665" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">4. Весь поток</text>
+  <rect x="665" y="62" width="60" height="128" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="668" y="65" width="54" height="122" rx="2" fill="var(--sF)" opacity=".85"/>
+  <text x="737" y="92" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">все звонки</text>
+  <text x="737" y="118" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">прежняя версия</text>
+  <text x="737" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">остаётся запущенной</text>
+  <line x1="695" y1="194" x2="695" y2="282" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar14b)"/>
+  <text x="705" y="240" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">сработало оповещение</text>
+  </g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Решение принимают на третьем шаге, где все реплики нагружены одинаково. Откат возможен всегда, потому что прежняя версия продолжает работать.</figcaption>
+</figure>
+
+<h4>Доля запросов для новой версии</h4>
+<p>В кластере долю задают веса в маршруте <code>HTTPRoute</code> из Gateway API. Вес выражает пропорцию, знаменателем служит сумма весов в правиле. Отдельное условие на заголовок направляет в новую версию только тестовые запросы.<a class="src" data-source="gateway-traffic-splitting" href="https://gateway-api.sigs.k8s.io/guides/user-guides/traffic-splitting/" target="_blank" rel="noreferrer">Gateway API, HTTP traffic splitting</a> Инструменты поэтапного выпуска могут менять те же веса по расписанию.</p>
+<p>Meridian отдаёт новой версии одну из трёх реплик, и четвёртая карта не требуется. Две прежние реплики справятся с потоком, даже если новая откажет. При весе 10 % на новую реплику приходится более чем втрое меньше запросов, чем при равной нагрузке. Её батч почти пуст, и задержка выглядит лучше, чем будет после выпуска. Этот шаг показывает только грубые ошибки. Сравнивать задержку можно при весе 33 %, когда каждая реплика получает около <data data-kind="computed" data-ref="ch-3/goodput">1 запроса/с</data>.</p>
+
+<h4>Сколько запросов нужно для решения</h4>
+<p>Число запросов зависит от того, какое ухудшение нужно заметить. В таблице прежняя версия укладывается в пределы в 99,6 % случаев. Первый столбец задаёт долю для новой версии. Расчёт допускает около 5 % ложных тревог и замечает ухудшение с вероятностью не менее 80 %. Время получено для потока <data data-kind="computed" data-ref="ch-3/goodput">3 запроса/с</data>.</p>
+
+<div class="tw" data-kind="computed" data-ref="canary_compare"><table>
+<thead><tr><th>В пределах</th><th>Вес</th><th>Запросов</th><th>Время</th></tr></thead>
+<tbody>
+<tr><th scope="row">98,0 %</th><td>10 %</td><td>485</td><td>27 мин</td></tr>
+<tr><th scope="row">98,0 %</th><td>33 %</td><td>522</td><td>9 мин</td></tr>
+<tr><th scope="row">99,0 %</th><td>10 %</td><td>1 777</td><td>99 мин</td></tr>
+<tr><th scope="row">99,0 %</th><td>33 %</td><td>2 043</td><td>34 мин</td></tr>
+<tr><th scope="row">99,4 %</th><td>10 %</td><td>9 903</td><td>550 мин</td></tr>
+<tr><th scope="row">99,4 %</th><td>33 %</td><td>12 298</td><td>205 мин</td></tr>
+</tbody></table></div>
+
+<p>Падение до 99 %, то есть до границы целевого уровня, видно за 34 минуты при весе 33 %. За это время опаздывает на 12 ответов больше, чем обычно. Отличить 99,4 % от 99,6 % удаётся лишь за три с лишним часа, и такую разницу мы не ищем. Расчёт предполагает независимые запросы. Запросы одного разговора зависят друг от друга, поэтому рассчитанное число следует считать нижней оценкой.</p>
+
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">canary_compare.py</span></figcaption>
+  <pre><code>"""Сколько запросов нужно пробному выпуску и чем опасны частые проверки."""
+from math import ceil, sqrt
+from random import Random
+from statistics import NormalDist
+
+RATE = 3.0                       # запросов/с на всю линию
+HEALTHY = 0.996                  # доля своевременных ответов прежней версии
+ALPHA, POWER = 0.05, 0.80        # ложная тревога и вероятность заметить ухудшение
+
+
+def needed(worse: float, weight: float) -&gt; int:
+    """Запросов к новой версии, чтобы заметить падение доли до worse."""
+    z = NormalDist().inv_cdf(1 - ALPHA) + NormalDist().inv_cdf(POWER)
+    ratio = (1 - weight) / weight
+    variance = worse * (1 - worse) + HEALTHY * (1 - HEALTHY) / ratio
+    return ceil(z**2 * variance / (HEALTHY - worse) ** 2)
+
+
+def score(late_new: int, n_new: int, late_old: int, n_old: int) -&gt; float:
+    """Насколько доля опозданий новой версии выше, в стандартных ошибках."""
+    pooled = (late_new + late_old) / (n_new + n_old)
+    error = sqrt(pooled * (1 - pooled) * (1 / n_new + 1 / n_old))
+    return (late_new / n_new - late_old / n_old) / error if error else 0.0
+
+
+def looks(share_new: float, checks: int, size: int, rng: Random) -&gt; list[float]:
+    """Значения критерия после каждой проверки; прежняя версия получает вдвое больше."""
+    late_new = late_old = 0
+    result = []
+    for i in range(1, checks + 1):
+        late_new += rng.binomialvariate(size, 1 - share_new)
+        late_old += rng.binomialvariate(2 * size, 1 - HEALTHY)
+        result.append(score(late_new, i * size, late_old, 2 * i * size))
+    return result
+
+
+if __name__ == "__main__":
+    print("доля новой, %  вес, %  запросов к новой  время, мин  опоздавших сверх нормы")
+    for worse in (0.98, 0.99, 0.994):
+        for weight in (0.10, 1 / 3):
+            n = needed(worse, weight)
+            print(f"{100 * worse:8.1f} {100 * weight:8.0f} {n:10d} {n / (RATE * weight) / 60:10.0f} "
+                  f"{n * (HEALTHY - worse):8.0f}")
+
+    rng, checks, size = Random(14), 20, 100
+    limit = NormalDist().inv_cdf(1 - ALPHA)
+    same = [looks(HEALTHY, checks, size, rng) for _ in range(4000)]
+    worse_runs = [looks(0.99, checks, size, rng) for _ in range(4000)]
+    strict = sorted(max(run) for run in same)[ceil((1 - ALPHA) * len(same))]
+
+    def alarms(runs: list[list[float]], bound: float, only_last: bool) -&gt; float:
+        return 100 * sum((run[-1] if only_last else max(run)) &gt; bound for run in runs) / len(runs)
+
+    once, often = alarms(same, limit, True), alarms(same, limit, False)
+    print(f"версии одинаковы, порог {limit:.2f}: одна проверка {once:.1f} %, "
+          f"{checks} проверок {often:.1f} % ложных откатов")
+    print(f"одна проверка замечает падение до 99 % в {alarms(worse_runs, limit, True):.0f} %")
+    print(f"порог {strict:.2f}: {checks} проверок {alarms(same, strict, False):.1f} % ложных, "
+          f"падение до 99 % замечено в {alarms(worse_runs, strict, False):.0f} %")
+    assert needed(0.99, 1 / 3) / (RATE / 3) &lt; needed(0.99, 0.10) / (RATE * 0.10)
+    assert once &lt; 7 and often &gt; 3 * ALPHA * 100
+    assert alarms(same, strict, False) &lt;= 100 * ALPHA</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def needed">строка 11</span><p>Формула для сравнения двух долей при неравных группах. Чем меньше разница, тем больше запросов, и зависимость здесь квадратичная.</p></div>
+    <div><span class="at" data-anchor="def score">строка 19</span><p>Критерий показывает, на сколько стандартных ошибок новая версия хуже прежней.</p></div>
+    <div><span class="at" data-anchor="strict = sorted">строка 49</span><p>Строгий порог подобран моделированием. При двадцати проверках одинаковых версий его превышают в 5 % случаев.</p></div>
+  </div>
+</figure>
+
+<h4>Частые проверки</h4>
+<p>Если смотреть на сравнение каждые несколько минут и останавливаться при первом превышении, ложных откатов становится больше. В расчёте две одинаковые версии сравнили 4 000 раз. Одна проверка в конце давала ложную тревогу в 5,2 % случаев, а двадцать промежуточных в 21,1 %. Избежать этого можно двумя способами. Можно назначить число запросов заранее и принять решение один раз. Такая проверка на 2 000 запросов замечает падение до 99 % в 86 % случаев. Можно проверять двадцать раз с порогом 2,45 вместо 1,64, тогда ложных тревог остаётся 5 %, а то же падение замечают в 77 % случаев.</p>
+<p>Правила по бюджету из <a href="#s-14-3" data-secref="14.3">раздела 14.3</a> действуют и во время выпуска, но для каждой версии отдельно. Они останавливают выпуск при тяжёлом сбое, не дожидаясь намеченного числа запросов.</p>
+
+<h4>Холодный кэш и привязка разговора</h4>
+<p>Кэш префиксов новой реплики пуст. Первые запросы вычисляют системную инструкцию заново, и TTFT у них выше. Эти запросы исключают из сравнения, а новой реплике сначала дают прогреться на втором шаге. Если меняется порядок сборки запроса, доля попаданий падает надолго, и это уже свойство версии (<a href="#s-7-1" data-secref="7.1">раздел 7.1</a>).</p>
+<p>Разговор целиком должен оставаться на одной версии. Иначе помощник посреди беседы изменит манеру речи, а кэш его истории придётся вычислять снова. Веса маршрута делят отдельные запросы, поэтому версию выбирают по идентификатору разговора, как в <a href="#ch-11" data-secref="11">главе 11</a>. Поле <code>sessionPersistence</code> в правиле <code>HTTPRoute</code> версии 1.7.1 помечено как устаревшее.<a class="src" data-source="gateway-httproute-types" href="https://github.com/kubernetes-sigs/gateway-api/blob/v1.7.1/apis/v1/httproute_types.go" target="_blank" rel="noreferrer">Gateway API v1.7.1, httproute_types.go</a></p>
+
+<h4>Откат к прежней версии</h4>
+<p>Если прежняя версия ещё запущена, для отката достаточно изменить веса маршрута. Дежурный сначала возвращает ей все запросы и только потом разбирается в причине. Если прежние реплики уже остановлены, откат превращается в новый запуск с загрузкой весов и прогревом. Поэтому последнюю прежнюю реплику не обновляют до следующего рабочего дня. Всё это время поток обслуживают две новые. Образ и веса прежней версии хранят на узлах до следующего выпуска. На изолированных площадках порядок другой, его описывает <a href="#s-16-5" data-secref="16.5">раздел 16.5</a>.</p>
+
+<h3 id="s-14-5"><span class="num">14.5</span>Отказы ускорителей</h3>
+
+<p>Отказ карты проявляется тремя способами. Процесс завершается с ошибкой, карта пропадает из системы или продолжает работать медленнее. Первые два случая драйвер отмечает кодом Xid. Сообщение попадает в журнал ядра, где его находят по строке <code>NVRM: Xid</code>.<a class="src" data-source="nvidia-xid-working" href="https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html" target="_blank" rel="noreferrer">NVIDIA, Working with Xid Errors</a> Третий случай виден только по метрикам.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 428" role="img" aria-label="Разбор отказа ускорителя: шесть видов сигналов и действие для каждого; перед сбросом, проверкой охлаждения и возвратом карты узел выводят из обслуживания" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar14c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">сигнал</text>
+  <text x="500" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">действие</text>
+  <rect x="486" y="222" width="382" height="196" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <rect x="20" y="32" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="52" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 43</text>
+  <text x="34" y="69" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ошибка в приложении, карта исправна</text>
+  <line x1="364" y1="56" x2="494" y2="56" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="32" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="52" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Ничего с картой не делать</text>
+  <text x="512" y="69" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">искать причину в программе</text>
+  <rect x="20" y="94" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="114" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 13, 31</text>
+  <text x="34" y="131" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">программа обратилась к недопустимому адресу</text>
+  <line x1="364" y1="118" x2="494" y2="118" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="94" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="114" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Перезапустить процесс</text>
+  <text x="512" y="131" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">при повторе на той же карте вывести узел</text>
+  <rect x="20" y="156" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="176" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 63 без Xid 48</text>
+  <text x="34" y="193" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">строка памяти заменена запасной</text>
+  <line x1="364" y1="180" x2="494" y2="180" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="156" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="176" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Назначить сброс карты</text>
+  <text x="512" y="193" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в ближайшее окно обслуживания</text>
+  <rect x="20" y="234" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="254" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 48, 64, 119, 120</text>
+  <text x="34" y="271" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">память или микропрограмма карты</text>
+  <line x1="364" y1="258" x2="494" y2="258" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="234" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="254" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Сбросить карту</text>
+  <text x="512" y="271" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">Xid 154 может потребовать перезагрузки узла</text>
+  <rect x="20" y="296" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="316" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Частота снижена из-за нагрева</text>
+  <text x="34" y="333" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кода Xid при этом нет</text>
+  <line x1="364" y1="320" x2="494" y2="320" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="296" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="316" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Проверить охлаждение</text>
+  <text x="512" y="333" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">затем диагностика DCGM</text>
+  <rect x="20" y="358" width="340" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="34" y="378" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Xid 79, Xid 48 вместе с 64</text>
+  <text x="34" y="395" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">карта пропала или строку не заменить</text>
+  <line x1="364" y1="382" x2="494" y2="382" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar14c)"/>
+  <rect x="498" y="358" width="358" height="48" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="512" y="378" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Вернуть карту поставщику</text>
+  <text x="512" y="395" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">после проверки NVIDIA Field Diagnostic</text>
+  <text x="476" y="214" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">сначала вывести узел</text>
+  <line x1="480" y1="214" x2="500" y2="220" stroke="currentColor" stroke-width="1.4"/>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Первые три сигнала не требуют срочного вывода узла. Для остальных карту освобождают от работы и только потом сбрасывают, проверяют или заменяют.</figcaption>
+</figure>
+
+<h4>Коды Xid и действия</h4>
+<p>NVIDIA публикует каталог кодов с рекомендованным действием.<a class="src" data-source="nvidia-xid-catalog" href="https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html" target="_blank" rel="noreferrer">NVIDIA, Xid Catalog</a> В таблице приведены коды, которые относятся к картам L40S. Для ошибок памяти каталог предписывает смотреть на сочетание кодов.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Xid</th><th>Что произошло</th><th>Действие</th></tr></thead>
+<tbody>
+<tr><th scope="row">13, 31</th><td>программа обратилась к недопустимому адресу памяти</td><td>перезапустить процесс, при повторе на той же карте провести диагностику</td></tr>
+<tr><th scope="row">43</th><td>приложение завершено из-за собственной ошибки</td><td>карту не трогать</td></tr>
+<tr><th scope="row">48</th><td>неисправимая ошибка памяти</td><td>сбросить карту</td></tr>
+<tr><th scope="row">63</th><td>строка памяти заменена запасной</td><td>сбросить карту в окно обслуживания</td></tr>
+<tr><th scope="row">64</th><td>заменить строку не удалось</td><td>сбросить карту и обратиться в поддержку, вместе с кодом 48 вернуть поставщику</td></tr>
+<tr><th scope="row">79</th><td>карта пропала с шины</td><td>обратиться в поддержку</td></tr>
+<tr><th scope="row">119, 120</th><td>не отвечает системный процессор карты (GPU System Processor, GSP)</td><td>сбросить карту, при повторе обратиться в поддержку</td></tr>
+<tr><th scope="row">154</th><td>драйвер назвал нужное действие</td><td>выполнить названное</td></tr>
+</tbody></table></div>
+
+<p>Код 64, в сообщении которого указано «already pending remapping», означает, что замена этой строки уже назначена и ждёт сброса. Отдельного действия он не требует, и карту из-за него не возвращают.</p>
+<p>Код 74 относится к соединениям NVLink, которых у L40S нет. Коды 94 и 95 выдают карты, которые умеют удерживать ошибку памяти в пределах одного процесса. Карты поколения Ada, к которому относится L40S, такого удержания не поддерживают.<a class="src" data-source="nvidia-memerr-gpus" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/supported-gpus.html" target="_blank" rel="noreferrer">NVIDIA, GPU Memory Error Management, Supported GPUs</a> На них неисправимая ошибка памяти касается всех процессов карты. Если в журнале есть код 154, его указание важнее действий для остальных кодов. То же действие показывает поле GPU Recovery Action в выводе nvidia-smi.<a class="src" data-source="nvidia-smi-recovery" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, nvidia-smi</a></p>
+
+<h4>Замена строк памяти</h4>
+<p>Память карты защищена кодом коррекции ошибок (error-correcting code, ECC). Когда строка памяти повреждена, карта заменяет её запасной. Замена вступает в силу после сброса, а всего их может быть до 512.<a class="src" data-source="nvidia-row-remapping" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/row-remapping.html" target="_blank" rel="noreferrer">NVIDIA, Row Remapping</a> Из-за одной замены карту не меняют. Метрика <code>DCGM_FI_DEV_ROW_REMAP_FAILED</code> сообщает, что очередная замена не удалась. Такую карту возвращают поставщику после того, как неисправность подтвердит программа NVIDIA Field Diagnostic.<a class="src" data-source="nvidia-rma-policy" href="https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html" target="_blank" rel="noreferrer">NVIDIA, RMA Policy Thresholds for Row-Remapping</a></p>
+
+<h4>Карта, которая замедлилась</h4>
+<p>Перегретая карта снижает частоту и продолжает отвечать. При аппаратной защите от перегрева частота падает в два раза и более.<a class="src" data-source="nvidia-smi-recovery" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, nvidia-smi</a> Кода Xid при этом нет, проверка готовности проходит, а загрузка карты в нашем расчёте достигает лишь 57 %. Замедление обнаруживают, сравнивая одинаковые карты под одинаковой нагрузкой. Если TPOT одной реплики заметно выше, смотрят на её частоту и счётчик времени перегрева. Затем проверяют поток воздуха. У L40S пассивное охлаждение, то есть воздух через неё гонят вентиляторы узла, как и через карты из <a href="#s-4-5" data-secref="4.5">раздела 4.5</a>.<a class="src" data-source="nvidia-l40s-thermal" href="https://www.nvidia.com/en-us/data-center/l40s/" target="_blank" rel="noreferrer">NVIDIA L40S</a></p>
+
+<h4>Правила в виде программы</h4>
+<p>Листинг применяет таблицу к строкам журнала и двум метрикам. Из нескольких действий он выбирает самое тяжёлое. Неизвестный код передаётся человеку. Примеры строк составлены для книги по формату из документации NVIDIA.</p>
+
+<figure class="code" data-fold="22">
+  <figcaption><span class="file">failure_triage.py</span></figcaption>
+  <pre><code>"""Решение по карте L40S из строк журнала ядра и метрик DCGM."""
+import re
+from collections import Counter, defaultdict
+from enum import IntEnum
+
+
+class Action(IntEnum):
+    """Действия по возрастанию тяжести: из нескольких выбирают последнее."""
+    IGNORE = 0
+    RESTART_PROCESS = 1
+    RESET_LATER = 2       # в ближайшее окно обслуживания
+    RESET_CARD = 3        # сначала вывести узел
+    REBOOT_NODE = 4       # сначала вывести узел
+    DIAGNOSE = 5          # вывести узел, решает человек
+    RETURN_CARD = 6       # вывести узел, обратиться к поставщику
+
+
+XID = {
+    13: Action.RESTART_PROCESS, 31: Action.RESTART_PROCESS, 43: Action.IGNORE,
+    48: Action.RESET_CARD, 63: Action.RESET_LATER, 64: Action.RESET_CARD,
+    79: Action.RETURN_CARD,
+    119: Action.RESET_CARD, 120: Action.RESET_CARD,
+}
+REPEATED = {13: Action.DIAGNOSE, 31: Action.DIAGNOSE, 119: Action.RETURN_CARD, 120: Action.RETURN_CARD}
+NAMED_BY_DRIVER = {       # Xid 154 называет действие словами
+    "none": Action.IGNORE, "Drain and Reset": Action.RESET_CARD,
+    "GPU Reset Required": Action.RESET_CARD, "node Reboot Required": Action.REBOOT_NODE,
+}
+LINE = re.compile(r"NVRM: Xid \((?:PCI:)?([0-9a-fA-F:.]+)\): (\d+)(.*)")
+NEW_ACTION = re.compile(r"to 0x[0-9a-f]+ \(([^)]+)\)")
+
+
+def by_log(lines: list[str]) -&gt; dict[str, tuple[list[int], Action]]:
+    """Коды и действие для каждой карты."""
+    codes: dict[str, list[int]] = defaultdict(list)
+    named: dict[str, Action] = {}
+    for line in lines:
+        if not (found := LINE.search(line)):
+            continue
+        card, code, rest = found[1], int(found[2]), found[3]
+        if code == 64 and "already pending" in rest:    # замена этой строки уже назначена
+            continue
+        codes[card].append(code)
+        if code == 154 and (text := NEW_ACTION.search(rest)):
+            named[card] = NAMED_BY_DRIVER.get(text[1], Action.DIAGNOSE)
+    return {card: (seen, max(decide(seen), named.get(card, Action.IGNORE))) for card, seen in codes.items()}
+
+
+def decide(seen: list[int]) -&gt; Action:
+    count = Counter(code for code in seen if code != 154)
+    if 48 in count and 64 in count:    # строку памяти заменить не удалось
+        return Action.RETURN_CARD
+    found = [XID.get(code, Action.DIAGNOSE) for code in count]
+    found += [REPEATED[code] for code, times in count.items() if times &gt; 1 and code in REPEATED]
+    return max(found, default=Action.IGNORE)
+
+
+def by_metrics(throttled_share: float, remap_failed: bool) -&gt; Action:
+    """Отказы без Xid: снижение частоты и неудачная замена строки."""
+    if remap_failed:
+        return Action.RETURN_CARD
+    return Action.DIAGNOSE if throttled_share &gt; 0.1 else Action.IGNORE
+
+
+def answer_seconds(tokens: int, ttft_s: float = 0.2, tpot_s: float = 0.02) -&gt; float:
+    return ttft_s + (tokens - 1) * tpot_s
+
+
+GRACE_S = 90              # terminationGracePeriodSeconds
+LOG = """\
+kernel: NVRM: Xid (PCI:0000:17:00): 31, pid=4121
+kernel: NVRM: Xid (PCI:0000:3b:00): 13, pid=977
+kernel: NVRM: Xid (PCI:0000:3b:00): 13, pid=1412
+kernel: NVRM: Xid (PCI:0000:5a:00): 79, GPU has fallen off the bus.
+kernel: NVRM: Xid (PCI:0000:65:00): 48, pid=2210
+kernel: NVRM: Xid (PCI:0000:65:00): 63, pid=2210
+kernel: NVRM: Xid (PCI:0000:98:00): 48, pid=3301
+kernel: NVRM: Xid (PCI:0000:98:00): 64, pid=3301
+kernel: NVRM: Xid (PCI:0000:b1:00): 119, pid=88
+kernel: NVRM: Xid (PCI:0000:b1:00): 154, GPU recovery action changed from 0x0 (none) to 0x2 (node Reboot Required)
+kernel: NVRM: Xid (PCI:0000:ca:00): 43, pid=5150
+kernel: NVRM: Xid (PCI:0000:d8:00): 63, pid=6021
+kernel: NVRM: Xid (PCI:0000:d8:00): 64, already pending remapping
+kernel: usb 1-2: new high-speed USB device
+"""
+
+if __name__ == "__main__":
+    decisions = by_log(LOG.splitlines())
+    for card, (seen, action) in decisions.items():
+        print(f"{card}  {'+'.join(map(str, seen)):8} {action.name}")
+    print("перегрев:", by_metrics(0.4, False).name)
+    print("строка не заменена:", by_metrics(0.0, True).name)
+
+    longest = 4096 - 1200
+    print(f"обычный ответ 40 токенов: {answer_seconds(40):.2f} с")
+    print(f"самый длинный ответ {longest} токенов: {answer_seconds(longest):.1f} с")
+    wait, route = 60, 10     # ожидание сервера и обновление маршрутов, с
+    print(f"пауза {route} с, сервер ждёт {wait} с, кластер {GRACE_S} с, "
+          f"запас {GRACE_S - wait - route} с")
+    card_days = 16_384 * 54 / (0.587 * 419)   # обучение Llama 3: карты, сутки, отказы
+    print(f"один отказ карты на {card_days:.0f} карто-суток, у трёх карт раз в "
+          f"{card_days / 3:.0f} сут.")
+    assert [a.name for _, a in decisions.values()] == [
+        "RESTART_PROCESS", "DIAGNOSE", "RETURN_CARD", "RESET_CARD", "RETURN_CARD", "REBOOT_NODE", "IGNORE",
+        "RESET_LATER"]
+    assert 30 &lt; answer_seconds(longest) &lt; wait</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="class Action">строка 7</span><p>Порядок значений задаёт тяжесть, поэтому функция <code>max</code> выбирает самое серьёзное действие.</p></div>
+    <div><span class="at" data-anchor="REPEATED = ">строка 24</span><p>Повтор на той же карте меняет вывод. Ошибка, которая следует за картой, говорит о неисправности оборудования.</p></div>
+    <div><span class="at" data-anchor="named[card] = ">строка 45</span><p>Действие из кода 154 читается из текста сообщения. Мы не позволяем ему смягчить собственный вывод, хотя каталог считает его главным.</p></div>
+    <div><span class="at" data-anchor="if 48 in count and 64 in count">строка 51</span><p>По отдельности оба кода требуют сброса, вместе они означают возврат карты.</p></div>
+  </div>
+</figure>
+
+<h4>Что замечает кластер</h4>
+<p>Плагин устройств NVIDIA (device plugin) сообщает Kubernetes о картах узла. Он следит за критическими кодами Xid и отмечает карту неисправной. Коды 13, 31, 43, 45, 68 и 109 он пропускает как ошибки приложений.<a class="src" data-source="device-plugin-health" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/internal/rm/health.go" target="_blank" rel="noreferrer">k8s-device-plugin v0.20.2, health.go</a> Kubernetes после этого не размещает на карте новые поды, но уже работающий под остаётся на ней.<a class="src" data-source="k8s-device-health" href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/" target="_blank" rel="noreferrer">Kubernetes, Device Plugins</a> Его должна остановить проверка живости из <a href="#s-12-3" data-secref="12.3">раздела 12.3</a>. Снять отметку плагин сам не умеет, поэтому после ремонта его перезапускают.<a class="src" data-source="device-plugin-server" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/internal/plugin/server.go" target="_blank" rel="noreferrer">k8s-device-plugin v0.20.2, server.go</a></p>
+<p>При динамическом выделении ресурсов (dynamic resource allocation, DRA) одну карту можно закрыть отметкой <code>DeviceTaintRule</code>. Эффект <code>NoSchedule</code> не пускает на неё новые поды, эффект <code>NoExecute</code> также удаляет работающие.<a class="src" data-source="k8s-device-taints" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/device-taints/" target="_blank" rel="noreferrer">Kubernetes, Device Taints and Tolerations</a> Остальные карты узла продолжают работу. Проверка исправности карт в самом драйвере DRA пока экспериментальная (<a href="#s-12-4" data-secref="12.4">раздел 12.4</a>). Программа node-problem-detector читает журнал ядра и превращает найденные строки в состояние узла, но шаблонов для сообщений NVIDIA в её стандартных правилах ядра нет.<a class="src" data-source="node-problem-detector" href="https://github.com/kubernetes/node-problem-detector/blob/master/README.md" target="_blank" rel="noreferrer">node-problem-detector, README</a> Их добавляют сами.</p>
+
+<h4>Как часто отказывают карты</h4>
+<p>Подробные данные опубликованы для обучения Llama 3. За <data data-kind="cited" data-ref="llama3-paper">54 дня</data> на кластере до 16 384 карт H100 произошло 419 незапланированных остановок, и 58,7 % из них вызвали карты.<a class="src" data-source="llama3-paper" href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noreferrer">The Llama 3 Herd of Models, раздел 3.3.4</a> Это один отказ примерно на 3 600 карто-суток, то есть раз в 1 200 суток для трёх карт. Перенести оценку на Meridian напрямую нельзя. Обучение держит карты под полной нагрузкой и останавливается целиком при отказе одной, а здесь другая модель карты, переменная нагрузка и независимые реплики. Из этих данных можно получить только порядок величины. Отказа карты у Meridian следует ждать раз в несколько лет, и прошлый порядок действий к тому времени забудется. Поэтому его записывают и раз в полгода проверяют на учениях.</p>
+
+<h4>Правила для Prometheus</h4>
+<p>Оповещения о сервере и о картах мы записываем в один ресурс <code>PrometheusRule</code> для Prometheus Operator v0.96.0. Файл сверен со схемой ресурса, но при сборке книги не исполнялся. Первая группа повторяет расчёт из <a href="#s-14-3" data-secref="14.3">раздела 14.3</a>, вторая следит за картами.</p>
+
+<figure class="code" data-fold="22" data-run="no">
+  <figcaption><span class="file">alert_rules.yaml</span></figcaption>
+  <pre><code>apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: meridian-voice
+spec:
+  groups:
+    - name: meridian-voice-objective
+      interval: 30s
+      rules:
+        - record: meridian:finished:rate5m
+          expr: sum(rate(vllm:request_success_total{model_name="meridian-voice"}[5m]))
+        # Границы 0.2 и 0.02 задаёт --custom-histogram-buckets.
+        - record: meridian:late:rate5m
+          expr: |
+            sum(rate(vllm:time_to_first_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:time_to_first_token_seconds_bucket{model_name="meridian-voice",le="0.2"}[5m]))
+            + sum(rate(vllm:request_time_per_output_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:request_time_per_output_token_seconds_bucket{model_name="meridian-voice",le="0.02"}[5m]))
+            + sum(rate(vllm:request_success_total{model_name="meridian-voice",finished_reason="error"}[5m]))
+        # За час потрачено не менее 2 % бюджета ошибок за 30 суток
+        - alert: MeridianVoiceBudgetFast
+          expr: |
+            avg_over_time(meridian:late:rate5m[1h]) &gt; 14.4 * 0.01 * avg_over_time(meridian:finished:rate5m[1h])
+            and meridian:late:rate5m &gt; 14.4 * 0.01 * meridian:finished:rate5m
+            and avg_over_time(meridian:late:rate5m[1h]) * 3600 &gt;= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 2% of the 30-day error budget was spent in an hour"
+        # За шесть часов потрачено не менее 5 % бюджета ошибок
+        - alert: MeridianVoiceBudgetSlow
+          expr: |
+            avg_over_time(meridian:late:rate5m[6h]) &gt; 6 * 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+            and avg_over_time(meridian:late:rate5m[30m]) &gt; 6 * 0.01 * avg_over_time(meridian:finished:rate5m[30m])
+            and avg_over_time(meridian:late:rate5m[6h]) * 6 * 3600 &gt;= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 5% of the error budget was spent in six hours"
+        # За трое суток потрачено не менее 10 % бюджета ошибок
+        - alert: MeridianVoiceBudgetTicket
+          expr: |
+            avg_over_time(meridian:late:rate5m[3d]) &gt; 0.01 * avg_over_time(meridian:finished:rate5m[3d])
+            and avg_over_time(meridian:late:rate5m[6h]) &gt; 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+          labels: {severity: ticket}
+          annotations:
+            summary: "At least 10% of the error budget was spent in three days"
+        # Метрики отдаёт меньше двух реплик
+        - alert: MeridianVoiceReplicasLost
+          expr: (count(vllm:num_requests_running{model_name="meridian-voice"}) or vector(0)) &lt; 2
+          for: 2m
+          labels: {severity: page}
+          annotations:
+            summary: "Fewer than two replicas report metrics"
+    - name: meridian-voice-cards
+      rules:
+        # Карта больше 10 % времени снижает частоту из-за нагрева
+        - alert: CardThermalThrottle
+          expr: rate(DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL[10m]) &gt; 0.1
+          for: 10m
+          labels: {severity: ticket}
+          annotations:
+            summary: "The card lowers its clocks because of heat more than 10% of the time"
+        # Последний код Xid
+        - alert: CardXid
+          expr: DCGM_FI_DEV_XID_ERROR &gt; 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "Last Xid code: {{ $value }}"
+        # Повреждённую строку памяти заменить не удалось
+        - alert: CardRowRemapFailed
+          expr: DCGM_FI_DEV_ROW_REMAP_FAILED &gt; 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "A damaged memory row could not be replaced"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="record: meridian:late:rate5m">строка 13</span><p>Плохие запросы в секунду равны числу всех запросов минус число уложившихся в предел. Внутренние ошибки сервера добавлены отдельным слагаемым.</p></div>
+    <div><span class="at" data-anchor="alert: MeridianVoiceBudgetFast">строка 21</span><p>Условие повторяет первое правило расчёта и требует не менее десяти плохих запросов за час.</p></div>
+    <div><span class="at" data-anchor="alert: MeridianVoiceReplicasLost">строка 47</span><p>Если реплика исчезла, исчезают и её метрики. Функция <code>vector(0)</code> нужна для случая, когда не отвечает ни одна.</p></div>
+    <div><span class="at" data-anchor="alert: CardXid">строка 63</span><p>Метрика хранит последний код. Повторение того же кода её не меняет, поэтому события считают по журналу ядра.</p></div>
+  </div>
+</figure>
+
+<p>Если линия не отвечает совсем, серверы перестают отдавать метрики, и считать долю опоздавших не по чему. Этот случай закрывают правило о числе реплик и счётчики шлюза. Правила для карт создают задачу и никого не будят. Если перегрев вредит пациентам, об этом сообщит правило по бюджету. Если не вредит, карту проверят утром.</p>
+
+<div class="warn"><b>Типичная ошибка</b>После кода 79 узел перезагружают, карта снова видна, и её возвращают в работу без проверки. Причина осталась прежней, и карта пропадёт опять, возможно одновременно с отказом другой реплики. Узел возвращают только после диагностики и записи о причине.</div>
+
+<h3 id="s-14-6"><span class="num">14.6</span>Вывод узла из обслуживания</h3>
+
+<dl class="def">
+<dt>Вывод из обслуживания <span class="en">(drain)</span></dt>
+<dd>Освобождение узла от работы. Узел закрывают для новых подов. Работающие поды завершаются и запускаются на других узлах, если там есть место.</dd>
+<dt>Бюджет прерываний <span class="en">(PodDisruptionBudget)</span></dt>
+<dd>Ресурс Kubernetes, который ограничивает, сколько подов приложения можно остановить одновременно при плановых работах.</dd>
+</dl>
+
+<p>Сброс карты требует, чтобы ею не пользовался ни один процесс, поэтому узел сначала освобождают.<a class="src" data-source="nvidia-gpu-triage" href="https://docs.nvidia.com/deploy/gpu-debug-guidelines/gpu-node-triage.html" target="_blank" rel="noreferrer">NVIDIA GPU Debug Guidelines, Node Triage</a> Порядок одинаков для ремонта, обновления драйвера и замены карты.</p>
+
+<ol>
+<li>Убедиться, что остальные реплики исправны и другой узел сейчас не обслуживают.</li>
+<li>Выполнить <code>kubectl drain --ignore-daemonsets</code> с именем узла. Команда закрывает узел для новых подов и выселяет работающие с учётом бюджета прерываний.<a class="src" data-source="k8s-drain" href="https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/" target="_blank" rel="noreferrer">Kubernetes, Safely Drain a Node</a></li>
+<li>Дождаться, пока сервер закончит начатые ответы и завершится.</li>
+<li>Сбросить карту, перезагрузить узел или заменить карту по решению из <a href="#s-14-5" data-secref="14.5">раздела 14.5</a>.</li>
+<li>Запустить диагностику <code>dcgmi diag -r 3</code>. Она занимает около 30 минут.<a class="src" data-source="nvidia-gpu-triage" href="https://docs.nvidia.com/deploy/gpu-debug-guidelines/gpu-node-triage.html" target="_blank" rel="noreferrer">NVIDIA GPU Debug Guidelines, Node Triage</a></li>
+<li>Перезапустить плагин устройств, открыть узел командой <code>kubectl uncordon</code> и выполнить проверку запуска из <a href="#s-5-7" data-secref="5.7">раздела 5.7</a>.</li>
+</ol>
+
+<h4>Бюджет прерываний</h4>
+<p>Для трёх реплик мы задаём <code>minAvailable: 2</code>. Тогда второй узел нельзя вывести, пока реплика с первого не заработала снова. Если указать три, прерывания запрещены совсем и вывод узла никогда не закончится.<a class="src" data-source="k8s-pdb-config" href="https://kubernetes.io/docs/tasks/run-application/configure-pdb/" target="_blank" rel="noreferrer">Kubernetes, Specifying a Disruption Budget</a> Бюджет действует только на плановое выселение. Отказ карты он не предотвращает и не учитывает заранее, поэтому перед плановыми работами дежурный сам убеждается, что запас есть. Пока один узел выведен, а второй отказал, единственная реплика получает все <data data-kind="computed" data-ref="ch-3/goodput">3 запроса/с</data> и работает на пределе.</p>
+<p>Свободной четвёртой карты у Meridian нет, и выселенный под ждёт возвращения узла. Это нормальное состояние на время работ.</p>
+
+<h4>Сколько ждать начатые ответы</h4>
+<p>По умолчанию vLLM обрывает начатые ответы сразу после сигнала <code>TERM</code>. Параметр <code>--shutdown-timeout</code> задаёт, сколько секунд сервер ждёт их окончания.<a class="src" data-source="vllm-arg-utils" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> Kubernetes через время <code>terminationGracePeriodSeconds</code> останавливает процесс принудительно. По умолчанию оно равно <data data-kind="cited" data-ref="k8s-pod-termination">30 с</data>.<a class="src" data-source="k8s-pod-termination" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/" target="_blank" rel="noreferrer">Kubernetes, Termination of Pods</a></p>
+<p>Время ожидания вычисляют по самому длинному ответу. Обычный ответ Meridian из 40 токенов готов за <data data-kind="computed" data-ref="failure_triage">0,98 с</data>. Предел длины равен 4 096 токенам вместе с запросом, и после запроса из 1 200 токенов ответ не превысит 2 896 токенов. При TPOT на границе целевого уровня он займёт <data data-kind="computed" data-ref="failure_triage">58,1 с</data>. Стандартных <data data-kind="cited" data-ref="k8s-pod-termination">30 с</data> для такого ответа недостаточно.</p>
+<p>Мы ждём <data data-kind="computed" data-ref="failure_triage">60 с</data>. Ещё <data data-kind="computed" data-ref="failure_triage">10 с</data> под продолжает принимать запросы до сигнала, чтобы шлюз успел исключить его из маршрутов. Эту паузу задаёт обработчик <code>preStop</code>, а её длина принята как допущение. Для <code>terminationGracePeriodSeconds</code> мы берём 90, то есть <data data-kind="computed" data-ref="failure_triage">20 с</data> сверх этой суммы. Те же значения стоят в манифесте из <a href="#s-12-3" data-secref="12.3">раздела 12.3</a>. Если приложение ограничит длину ответа, оба времени можно сократить.</p>
+
+<h4>Модель на двух узлах</h4>
+<p>Если модель разделена между двумя узлами, как в <a href="#s-10-7" data-secref="10.7">разделе 10.7</a>, вывод одного узла останавливает всю группу. Поэтому реплику сначала снимают с маршрута целиком, дожидаются конца ответов и только потом выводят узел. Бюджет прерываний считают в группах, и для запаса нужна вторая группа, то есть ещё два узла. Как Kubernetes запускает и перезапускает группу, описано в <a href="#s-12-5" data-secref="12.5">разделе 12.5</a>.</p>
+
+<h3 id="s-14-7" data-level="3"><span class="num">14.7</span>Вглубь: недетерминированность и сравнение версий</h3>
+
+<h4 data-level="3">Откуда берутся различия</h4>
+<p data-level="3">Сложение чисел с плавающей точкой зависит от порядка. В Python выражение (0.1 + 0.2) + 0.3 равно 0.6000000000000001, а 0.1 + (0.2 + 0.3) равно 0.6. Вычислительные ядра карты делят суммы на части, и способ деления зависит от размера батча. Размер батча определяют чужие запросы, поэтому логиты одного и того же запроса слегка меняются от запуска к запуску. Если два самых вероятных токена почти равны, меняется выбранный токен, и дальше тексты расходятся.</p>
+<p data-level="3">Нулевая температура от этого не защищает. В опыте Thinking Machines модель Qwen3 235B тысячу раз ответила на один запрос при температуре 0 и дала 80 разных текстов. Первые 102 токена совпали у всех, расхождение началось на 103-м. С ядрами, результат которых не зависит от размера батча, все тексты совпали.<a class="src" data-source="thinking-nondeterminism" href="https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/" target="_blank" rel="noreferrer">Thinking Machines, Defeating Nondeterminism in LLM Inference</a></p>
+
+<h4 data-level="3">Что предлагает vLLM</h4>
+<p data-level="3">Документация vLLM 0.36.0 не обещает воспроизводимости по умолчанию и объясняет это скоростью. Для работающего сервера она предлагает независимость от батча (batch invariance) и ограничивает её одинаковым оборудованием и одинаковой версией.<a class="src" data-source="vllm-reproducibility" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/reproducibility.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Reproducibility</a> Режим включает переменная <code>VLLM_BATCH_INVARIANT=1</code>. Он имеет статус бета-версии и может снизить производительность. В списке проверенных моделей есть Qwen3-8B, но нет Qwen3-8B-FP8, которую использует Meridian.<a class="src" data-source="vllm-batch-invariance" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/batch_invariance.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Batch Invariance</a></p>
+<p data-level="3">Насколько этот режим замедляет сервер, показывает тот же опыт Thinking Machines. Тысяча запросов к Qwen3 8B заняла <data data-kind="cited" data-ref="thinking-nondeterminism">26 с</data> при обычных ядрах vLLM и <data data-kind="cited" data-ref="thinking-nondeterminism">42 с</data> при улучшенных детерминированных. С тех пор ядра менялись, и для версии 0.36.0 это замедление нужно измерить заново. На рабочей линии мы режим не включаем. Он полезен при поиске ошибки, когда нужно повторить конкретный ответ.</p>
+
+<h4 data-level="3">Как сравнивать версии</h4>
+<p data-level="3">Между двумя версиями сервера одинаковых текстов ждать нельзя даже при одинаковых весах. Небольшая вероятность расхождения накапливается с длиной ответа. Если на каждом токене она равна 0,1 %, ответ из 40 токенов совпадёт в 96 % случаев, а из 1 000 токенов в 37 %. Проверка на точное совпадение отвергла бы исправную версию.</p>
+<p data-level="3">Поэтому сравнивают результаты заданий на большой выборке. Сначала прежнюю версию запускают дважды и измеряют, как часто она расходится сама с собой. Это уровень шума. Затем новую версию сравнивают с прежней по методу из <a href="#s-9-5" data-secref="9.5">раздела 9.5</a>. Различие засчитывают, если новая версия чаще ошибается, и одного изменения текста для этого мало. Ответы сравнивают по полям, которые использует приложение, например по причине обращения, определённой для записи медсестре.</p>
+<p data-level="3">Для задержки действует то же правило. Одна пара замеров ничего не доказывает, и решение опирается на число запросов из <a href="#s-14-4" data-secref="14.4">раздела 14.4</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Средний TTFT трёх реплик равен <data data-kind="computed" data-ref="naive_alerts">113 мс</data>, загрузка самой занятой карты 57 %. Можно ли считать, что целевой уровень соблюдён?</summary>
+<div class="ans"><p>Нет. В расчёте при таких значениях опаздывают 10,4 % запросов, то есть бюджет тратится в десять раз быстрее допустимого. Среднее скрывает одну медленную карту за двумя исправными, а загрузка показывает лишь занятость. Нужна доля запросов в пределах, вычисленная по гистограммам всех реплик.</p></div>
+</details>
+<details>
+<summary>Пробный выпуск получил 10 % запросов, и его TPOT ниже, чем у прежней версии. Достаточно ли этого для полного выпуска?</summary>
+<div class="ans"><p>Нет. При таком весе новая реплика обслуживает меньше одновременных запросов, и её шаг короче. Сравнивать нужно при одинаковой нагрузке на реплику, на числе запросов, назначенном заранее. Кроме того, до выпуска должны быть пройдены ворота качества, потому что задержка ничего не говорит о содержании ответов.</p></div>
+</details>
+<details>
+<summary>В журнале узла появились Xid 48 и Xid 64 для одной карты. Что делает дежурный?</summary>
+<div class="ans"><p>Он убеждается, что две другие реплики исправны, выводит узел и дожидается конца начатых ответов. Это сочетание означает неисправимую ошибку памяти, для которой не удалось подставить запасную строку. Сброса недостаточно, и карту возвращают поставщику, когда неисправность подтвердит программа NVIDIA Field Diagnostic.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Дежурного вызывает доля запросов вне целевого уровня. Метрики сервера, карты и узла объясняют причину.</li>
+<li>Процентили реплик не усредняют. Складывают гистограммы, а их границы задают равными пределам целевого уровня.</li>
+<li>Пороги 14,4 и 6 относятся к периоду 30 суток. При другом периоде их пересчитывают, а при малом потоке добавляют искусственные запросы.</li>
+<li>Версии сравнивают при равной нагрузке на реплику и на заранее назначенном числе запросов. Прежнюю версию останавливают последней.</li>
+<li>Действие с картой определяют коды Xid и их сочетания. Замедление из-за нагрева кодом Xid не сопровождается.</li>
+<li>Время вывода узла вычисляют по самому длинному ответу. Стандартные настройки vLLM обрывают ответы сразу.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-3-7" data-secref="3.7">Раздел 3.7: испытание сервера перед запуском</a>
+<a href="#s-9-5" data-secref="9.5">Раздел 9.5: ворота качества</a>
+<a href="#s-12-3" data-secref="12.3">Раздел 12.3: проверки состояния пода</a>
+<a href="#s-13-3" data-secref="13.3">Раздел 13.3: сигналы для масштабирования</a>
+<a href="#s-15-4" data-secref="15.4">Раздел 15.4: квоты арендаторов</a>
+</p>
+</div>
+</section>

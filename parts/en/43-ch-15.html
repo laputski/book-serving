@@ -1,0 +1,1140 @@
+<!-- ────────────────────────── CHAPTER 15 ────────────────────────── -->
+<section class="chapter" id="ch-15">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter fifteen</p>
+    <span class="strata" role="img" aria-label="Layers A, C and G: workload and service levels, model server and scheduler, security, tenants and cost">
+      <i data-s="A"></i><i></i><i data-s="C"></i><i></i><i></i><i></i><i data-s="G"></i>
+    </span>
+  </div>
+  <h2 id="s-15"><span class="num">15</span>Multi-tenancy</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>show by calculation how a burst from one tenant delays all the others;</li>
+<li>divide card time between tenants with virtual counters and weights;</li>
+<li>set a quota in tokens and answer an excess with code 429 and a Retry-After header;</li>
+<li>place several LoRA (low-rank adaptation) adapters on one server and calculate the memory they need;</li>
+<li>divide the cost of a fleet so that the bills add up to its price.</li>
+</ul>
+</div>
+
+<h3 id="s-15-1"><span class="num">15.1</span>The task: five business units at Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Case CF4 · Orion Telecom</a></span>
+  <span class="tag">five business units</span>
+  <span class="tag">one fleet of models</span>
+  <span class="tag">costs by consumption</span>
+  <span>a telecom operator</span>
+</div>
+
+<p>Five business units of Orion share eight replicas of Qwen3 8B in FP8 format (eight-bit floating point), one per NVIDIA L4 card. It is the fleet of <a href="#s-11-1" data-secref="11.1">Section 11.1</a>. The case file requires costs to be divided by actual consumption. It gives no latency requirements and no load, so the request rate, the size of the burst and the number of adapters are our assumptions.</p>
+
+<p>To the server these units are tenants. Each has its own applications, its own request lengths and its own schedule, while the cards are shared. The table gives the mean request sizes from <a href="#s-7-1" data-secref="7.1">Section 7.1</a>. The second column holds the tokens that are not in the prefix cache, the third the tokens of the answer, and the last shows how much card time one request takes. <a href="#s-15-3" data-secref="15.3">Section 15.3</a> explains how this time was obtained.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Unit</th><th>Uncached</th><th>Answer</th><th>Card time</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>150</td><td>80</td><td><data data-kind="computed" data-ref="fair_scheduler">232 ms</data></td></tr>
+<tr><th scope="row">enterprise</th><td>400</td><td>250</td><td><data data-kind="computed" data-ref="fair_scheduler">721 ms</data></td></tr>
+<tr><th scope="row">home internet</th><td>250</td><td>120</td><td><data data-kind="computed" data-ref="fair_scheduler">350 ms</data></td></tr>
+<tr><th scope="row">wholesale</th><td>800</td><td>400</td><td><data data-kind="computed" data-ref="fair_scheduler">1,164 ms</data></td></tr>
+<tr><th scope="row">network operations</th><td>4,200</td><td>300</td><td><data data-kind="computed" data-ref="fair_scheduler">1,094 ms</data></td></tr>
+</tbody></table></div>
+
+<p>A wholesale request occupies a card five times as long as a consumer request. Neither the number of requests nor the number of tokens alone therefore shows how much a unit has received. Orion has three problems to solve. A burst from one unit must not spoil the service of the others, each unit must get its own variant of the model, and the cost of the fleet must be divided without a remainder.</p>
+
+<h3 id="s-15-2"><span class="num">15.2</span>A shared queue and a noisy tenant</h3>
+
+<dl class="def">
+<dt>Tenant</dt>
+<dd>A group of users that shares a server with other groups and is accounted for separately.</dd>
+<dt>Noisy tenant</dt>
+<dd>A tenant whose load worsens the service of the others.</dd>
+</dl>
+
+<p>A single shared queue passes the burst of one tenant on to all the others. We calculated this for a network outage. Each unit sends one request per second on average. At second 60 network operations sends another 400 long logs for analysis within <data data-kind="computed" data-ref="naive_fifo">10 s</data>. The whole fleet has one queue, served by the FIFO rule (first in, first out). The step time comes from <a href="#s-6-1" data-secref="6.1">Section 6.1</a>. The table gives the time to first token (TTFT) of requests that arrived in the first minute after the burst began.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_fifo"><table>
+<thead><tr><th>Unit</th><th>No burst</th><th>With burst</th><th>Largest</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>0.05 s</td><td>31.0 s</td><td>53.4 s</td></tr>
+<tr><th scope="row">enterprise</th><td>0.07 s</td><td>30.6 s</td><td>53.7 s</td></tr>
+<tr><th scope="row">home internet</th><td>0.06 s</td><td>30.2 s</td><td>53.2 s</td></tr>
+<tr><th scope="row">wholesale</th><td>0.09 s</td><td>31.4 s</td><td>53.4 s</td></tr>
+<tr><th scope="row">network operations</th><td>0.45 s</td><td>22.6 s</td><td>54.3 s</td></tr>
+</tbody></table></div>
+
+<p>Four units did not change their load, yet their clients wait half a minute on average for the first token. Every new request joins the queue behind hundreds of logs. The last log gets its first token <data data-kind="computed" data-ref="naive_fifo">64 s</data> after the burst began, and the queue is common to all for the whole of that time.</p>
+
+<p>The burst also harms its neighbours through the cache. The logs and their answers write 1,800,000 tokens into it, while the cache of the whole fleet holds 686,592. In our calculation the shared beginnings of prompts are protected from eviction. On a real server the blocks of other people's dialogues will be evicted, and the next questions of those dialogues will have to be computed again.</p>
+
+<p>The settings of the servers themselves do not divide the queue by tenant. vLLM 0.36.0 has two scheduling policies, order of arrival and priority.<a class="src" data-source="vllm-request-queue" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/request_queue.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_queue.py</a> SGLang 1.0.1 offers more policies, but none of them keeps an account per tenant.<a class="src" data-source="sglang-schedule-policies" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/schedule_policies/policy.py" target="_blank" rel="noreferrer">SGLang 1.0.1, schedule_policies/policy.py</a> Priority suits work that always matters more than other work. If network operations is given a low priority, its logs will wait during an outage until the queue of the others is empty. Under constant load this leads to starvation (<a href="#s-6-8" data-secref="6.8">Section 6.8</a>).</p>
+
+<div class="warn"><b>Common mistake</b>Every tenant is given the same limit on requests per minute. One log occupies a card for <data data-kind="computed" data-ref="fair_scheduler">1,094 ms</data> and a consumer request for <data data-kind="computed" data-ref="fair_scheduler">232 ms</data>. Under the same limit the first unit receives almost five times as much card time, and the limit protects the fleet only from the shortest requests.</div>
+
+<h3 id="s-15-3"><span class="num">15.3</span>Fair sharing</h3>
+
+<dl class="def">
+<dt>Fair sharing</dt>
+<dd>A rule under which tenants with waiting requests receive shares of service that are equal or proportional to their weights.</dd>
+<dt>Virtual token counter <span class="en">(VTC)</span></dt>
+<dd>The accumulated cost of serving a tenant, by which the scheduler chooses the next request.</dd>
+</dl>
+
+<p>A scheduler with virtual counters takes the next request from the tenant that has received least so far. The algorithm is described in the paper "Fairness in Serving Large Language Models".<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024</a> Each tenant has its own queue and its own counter. When a request is admitted, the cost of its prompt tokens is added to the counter, and then the cost of each answer token. The counter grows as the answer is generated, so the length of the answer need not be known in advance.</p>
+
+<p>A tenant that has been silent for a long time needs a separate correction. Without it the counter would lag behind, and on its return the tenant would take all the cards until it caught up with the rest. The counter of a returning tenant is therefore raised to the smallest value among those already waiting. Idle time earns no credit for the future. The cards do not stand idle as long as any queue holds a request.</p>
+
+<h4>What a token costs</h4>
+
+<p>A prompt token and an answer token occupy a card for different times, and the counter has to reflect this. By the step model a prefill token adds <data data-kind="computed" data-ref="fair_scheduler">0.0613 ms</data>. An answer token adds <data data-kind="computed" data-ref="ch-6/naive_static_batching">1.65 ms</data> for its sequence and a share of the constant part of the step. When all 24 places are taken, this share is 27.3 / 24, and the total is <data data-kind="computed" data-ref="fair_scheduler">2.79 ms</data>. An answer token costs as much as 45 prompt tokens.</p>
+
+<p>The authors of the paper count an answer token as twice a prompt token and refer to the prices of OpenAI.<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024, section 5</a> For Orion such weights would distort the picture. With them a log of 4,200 uncached tokens would cost three times a wholesale request, although it takes slightly less card time. The weights should be derived from measurements of one's own model on one's own card.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="fair_scheduler">
+<svg viewBox="0 0 880 330" role="img" aria-label="In one queue 277 requests of network operations stand among the requests of the other units, while with separate queues home internet is chosen next because its counter is the smallest among those waiting" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar15a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="26" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">One queue</text>
+  <text x="20" y="60" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">order of arrival</text>
+  <rect x="180" y="42" width="19.2" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="199.2" y="42" width="18" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="217.2" y="42" width="14.4" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="231.6" y="42" width="19.2" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="250.8" y="42" width="332.4" height="26" rx="2" fill="var(--sG)" fill-opacity="0.16" stroke="var(--sG)" stroke-width="1.3"/>
+  <text x="417" y="59" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">277 requests of network operations</text>
+  <text x="180" y="85" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16, 15, 12 and 16 requests of the other units</text>
+  <path d="M589.2,55 L752,55" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15a)"/>
+  <rect x="756" y="30" width="104" height="50" rx="4" fill="var(--sC)" fill-opacity="0.1" stroke="var(--sC)" stroke-width="1.4"/>
+  <text x="808" y="51" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">the oldest</text>
+  <text x="808" y="67" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <path d="M20,104 L860,104" stroke="var(--line)" stroke-width="1.3"/>
+  <text x="20" y="130" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">A queue per unit</text>
+  <text x="545" y="130" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Counter above the smallest</text>
+  <text x="20" y="163" font-family="Inter,sans-serif" font-size="12" fill="currentColor">consumer</text>
+  <rect x="180" y="148" width="1.2" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="191.2" y="163" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">1</text>
+  <rect x="545" y="151" width="114" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="665" y="163" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">19.00 s</text>
+  <text x="20" y="197" font-family="Inter,sans-serif" font-size="12" fill="currentColor">enterprise</text>
+  <text x="190" y="197" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0</text>
+  <text x="551" y="197" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">0.00 s</text>
+  <text x="20" y="231" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">home internet</text>
+  <rect x="180" y="216" width="3.6" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="193.6" y="231" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">3</text>
+  <rect x="545" y="219" width="113.88" height="16" rx="2" fill="var(--sC)" fill-opacity="0.3" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="664.88" y="231" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">18.98 s</text>
+  <text x="20" y="265" font-family="Inter,sans-serif" font-size="12" fill="currentColor">wholesale</text>
+  <rect x="180" y="250" width="1.2" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="191.2" y="265" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">1</text>
+  <rect x="545" y="253" width="117.36" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="668.36" y="265" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">19.56 s</text>
+  <text x="20" y="299" font-family="Inter,sans-serif" font-size="12" fill="currentColor">network operations</text>
+  <rect x="180" y="284" width="340.8" height="22" rx="2" fill="var(--sG)" fill-opacity="0.16" stroke="var(--sG)" stroke-width="1.3"/>
+  <text x="350.4" y="299" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">284</text>
+  <rect x="545" y="287" width="144.48" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="695.48" y="299" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">24.08 s</text>
+  <text x="215" y="197" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">nobody waits, nothing to choose</text>
+  <rect x="756" y="194" width="104" height="66" rx="4" fill="var(--sC)" fill-opacity="0.1" stroke="var(--sC)" stroke-width="1.4"/>
+  <text x="808" y="214" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">the smallest</text>
+  <text x="808" y="230" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">counter among</text>
+  <text x="808" y="246" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">those waiting</text>
+  <path d="M722,227 L752,227" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15a)"/>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Waiting requests <data data-kind="computed" data-ref="fair_scheduler">18 s</data> after the burst began, with one queue and with virtual counters. The length of the bars is proportional to the number of requests and to the card time received. Requests of the shared queue are grouped by unit.</figcaption>
+</figure>
+
+<p>The diagram shows why the counter of enterprise holds nobody up. It is the smallest, but this unit has no requests at the moment, and the choice is made among the others. The counter of network operations is the largest, so its logs go last.</p>
+
+<h4>The result for Orion</h4>
+
+<p>We repeated the calculation with the same load and virtual counters. The table compares the mean TTFT with one queue and with counters, and the last column gives the largest value with counters.</p>
+
+<div class="tw" data-kind="computed" data-ref="fair_scheduler"><table>
+<thead><tr><th>Unit</th><th>One queue</th><th>Counters</th><th>Largest</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>31.03 s</td><td>0.23 s</td><td>1.54 s</td></tr>
+<tr><th scope="row">enterprise</th><td>30.60 s</td><td>0.31 s</td><td>0.97 s</td></tr>
+<tr><th scope="row">home internet</th><td>30.16 s</td><td>0.27 s</td><td>1.22 s</td></tr>
+<tr><th scope="row">wholesale</th><td>31.37 s</td><td>0.96 s</td><td>3.16 s</td></tr>
+<tr><th scope="row">network operations</th><td>22.63 s</td><td>27.84 s</td><td>65.53 s</td></tr>
+</tbody></table></div>
+
+<p>The mean TTFT of the four units fell from thirty seconds to one second or less. The unit that created the burst pays for it. Its last log gets the first token after <data data-kind="computed" data-ref="fair_scheduler">76 s</data> instead of <data data-kind="computed" data-ref="fair_scheduler">64 s</data>.</p>
+
+<p>The counters do not protect the pace of an answer. The mean time per output token (TPOT) of consumer rose from <data data-kind="computed" data-ref="fair_scheduler">38 ms</data> without the burst to <data data-kind="computed" data-ref="fair_scheduler">84 ms</data>. Requests of all units take places in the step, and its duration is common to them. To limit TPOT as well, the number of concurrent requests of the noisy tenant has to be limited (<a href="#s-15-4" data-secref="15.4">Section 15.4</a>).</p>
+
+<div class="tabs" data-tabs>
+<div role="tablist" aria-label="One queue and virtual counters">
+<button role="tab" aria-selected="false" data-level="2">Naive</button>
+<button role="tab" aria-selected="true">Considered</button>
+<button role="tab" aria-selected="false" data-level="2">The difference</button>
+</div>
+<div role="tabpanel" data-title="Naive" data-level="2">
+<p>The program models eight cards with one queue and compares TTFT without the burst and with it.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">naive_fifo.py</span></figcaption>
+<pre><code>"""One queue for the whole fleet: a burst from one business unit delays all the others."""
+import heapq
+import random
+from collections import defaultdict, deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, the step model of Chapter 6
+CARDS, PLACES, BUDGET, LIMIT = 8, 24, 2_048, 1_024            # the fleet and the server settings of Orion
+CACHE = 1_341 * 64                                            # tokens of KV cache on a card, Chapter 7
+SHARED = 450 + 1_100 + 650 + 1_700 + 1_800                    # the shared beginnings of the five units stay cached
+# Assumption, Chapters 7 and 11: prompt tokens outside the cache, answer tokens.
+UNITS = {"consumer": (150, 80), "enterprise": (400, 250), "home internet": (250, 120),
+         "wholesale": (800, 400), "network operations": (4_200, 300)}
+NOISY = "network operations"
+RATE, LENGTH = 1.0, 240               # assumptions: requests/s of each unit, length of the run, s
+START, SPREAD, LOGS = 60, 10, 400     # assumption: at 60 s, 400 logs arrive within 10 s
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    left: int = 0                     # prefill still to be done
+    first: float = 0.0
+    finished: float = 0.0
+
+    def __post_init__(self) -&gt; None:
+        self.left, self.answer = UNITS[self.unit]
+        self.size = self.left + self.answer                   # cache space beyond the shared beginning
+
+
+class Card:
+    def __init__(self) -&gt; None:
+        self.joining: list[Request] = []                      # prefill not finished
+        self.answering, self.steps, self.used = 0, 0, SHARED
+        self.ends: defaultdict[int, list[Request]] = defaultdict(list)    # number of the last step
+        self.busy = False
+
+    def step(self, queue: deque[Request]) -&gt; float:
+        """Requests in progress first, then new ones from the queue while budget, places and cache last."""
+        left = BUDGET - self.answering
+        prefill = 0
+
+        def compute(r: Request) -&gt; None:
+            nonlocal left, prefill
+            part = min(r.left, left, LIMIT)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+
+        for r in self.joining:
+            compute(r)
+        while (queue and left &gt; 0 and len(self.joining) + self.answering &lt; PLACES
+               and self.used + queue[0].size &lt;= CACHE):
+            r = queue.popleft()                               # always the oldest request
+            self.used += r.size
+            self.joining.append(r)
+            compute(r)
+        running = len(self.joining) + self.answering
+        return STEP + PER_SEQUENCE * running + PER_TOKEN * prefill if running else 0.0
+
+    def finish_step(self, now: float) -&gt; list[Request]:
+        self.steps += 1
+        ended = self.ends.pop(self.steps, [])
+        for r in ended:
+            r.finished, self.used = now, self.used - r.size
+        ready = [r for r in self.joining if r.left == 0]
+        self.joining = [r for r in self.joining if r.left &gt; 0]
+        self.answering += len(ready) - len(ended)
+        for r in ready:                                       # the step produced the first token
+            r.first = now
+            self.ends[self.steps + r.answer - 1].append(r)
+        return ended
+
+
+def load(logs: int) -&gt; list[Request]:
+    rng = random.Random(15)
+    requests = []
+    for unit in UNITS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            requests.append(Request(unit, now * 1_000))
+            now += rng.expovariate(RATE)
+    requests += [Request(NOISY, (START + SPREAD * i / logs) * 1_000) for i in range(logs)]
+    return sorted(requests, key=lambda r: r.arrived)
+
+
+def simulate(requests: list[Request]) -&gt; list[Request]:
+    cards = [Card() for _ in range(CARDS)]
+    queue: deque[Request] = deque()
+    events: list[tuple[float, int, Request | Card]] = [(r.arrived, i, r) for i, r in enumerate(requests)]
+    number = len(events)
+    done: list[Request] = []
+    while events:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            queue.append(item)
+            card = min(cards, key=lambda c: c.busy)           # an idle card if there is one
+            if card.busy:
+                continue
+        else:
+            card = item
+            done += card.finish_step(now)
+        duration = card.step(queue)
+        card.busy = duration &gt; 0
+        if card.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, card))
+    return done
+
+
+def ttft(done: list[Request], unit: str) -&gt; tuple[float, float]:
+    """Mean and largest TTFT in seconds for requests of the first minute after the burst begins."""
+    waits = [(r.first - r.arrived) / 1_000 for r in done
+             if r.unit == unit and START &lt;= r.arrived / 1_000 &lt; START + 60]
+    return sum(waits) / len(waits), max(waits)
+
+
+if __name__ == "__main__":
+    print(f"assumptions: {RATE:.0f} request/s per unit; from second {START}, {LOGS} logs arrive within {SPREAD} s")
+    calm, burst = simulate(load(0)), simulate(load(LOGS))
+    for unit in UNITS:
+        (mean, top), (slow, worst) = ttft(calm, unit), ttft(burst, unit)
+        print(f"{unit}: TTFT without the burst {mean:.2f} s, largest {top:.2f} s; "
+              f"with the burst {slow:.1f} s, largest {worst:.1f} s")
+        assert slow &gt; 20 * mean
+    end = max(r.first for r in burst if r.unit == NOISY and r.arrived &lt; (START + SPREAD) * 1_000) / 1_000
+    print(f"the last log got its first token {end - START:.0f} s after the burst began")
+    written = LOGS * sum(UNITS[NOISY])
+    print(f"the burst wrote {written:,} tokens to the cache, the cache of the fleet holds {CARDS * CACHE:,}, "
+          f"{written / (CARDS * CACHE):.1f} times fewer")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="SHARED = 450">line 10</span><p>The shared beginnings stay in the cache of every card all the time. This simplification favours the shared queue.</p></div>
+<div><span class="at" data-anchor="r = queue.popleft()">line 53</span><p>The scheduler does not look at whose request it is. If the oldest one does not fit in the cache, all the others wait too.</p></div>
+<div><span class="at" data-anchor="card = min(cards, key=lambda c: c.busy)">line 96</span><p>The whole fleet has one queue, and a request goes to the card that finishes its step first.</p></div>
+<div><span class="at" data-anchor="if r.unit == unit and START &lt;=">line 112</span><p>Only requests of the first minute of the burst are counted, otherwise the calm time would smooth the mean.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="Considered">
+<p>The program adds a queue and a counter for each unit and leaves the cards and the load as they were.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">fair_scheduler.py</span></figcaption>
+<pre><code>"""A queue for each business unit and virtual counters: the unit that has received least goes next."""
+import heapq
+import random
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, the step model of Chapter 6
+CARDS, PLACES, BUDGET, LIMIT = 8, 24, 2_048, 1_024            # the fleet and the server settings of Orion
+CACHE = 1_341 * 64                                            # tokens of KV cache on a card, Chapter 7
+SHARED = 450 + 1_100 + 650 + 1_700 + 1_800                    # the shared beginnings of the five units stay cached
+# Cost of a token in card time, ms: an answer token also carries a share of the constant step time.
+INPUT, OUTPUT = PER_TOKEN, STEP / PLACES + PER_SEQUENCE
+# Assumption, Chapters 7 and 11: prompt tokens outside the cache, answer tokens.
+UNITS = {"consumer": (150, 80), "enterprise": (400, 250), "home internet": (250, 120),
+         "wholesale": (800, 400), "network operations": (4_200, 300)}
+NOISY, SECOND = "network operations", "wholesale"
+RATE, LENGTH = 1.0, 240               # assumptions: requests/s of each unit, length of the run, s
+START, SPREAD, LOGS = 60, 10, 400     # assumption: at 60 s, 400 logs arrive within 10 s
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    left: int = 0                     # prefill still to be done
+    first: float = 0.0
+    finished: float = 0.0
+
+    def __post_init__(self) -&gt; None:
+        self.left, self.answer = UNITS[self.unit]
+        self.size = self.left + self.answer                   # cache space beyond the shared beginning
+
+
+class Fifo:
+    """One queue in order of arrival; the account is kept only for comparison."""
+
+    def __init__(self) -&gt; None:
+        self.waiting: dict[str, deque[Request]] = {unit: deque() for unit in UNITS}
+        self.service = defaultdict[str, float](float)         # card time received, ms
+
+    def push(self, r: Request) -&gt; None:
+        self.waiting[r.unit].append(r)
+
+    def choose(self) -&gt; str | None:
+        """The unit whose request goes next."""
+        waiting = [u for u, q in self.waiting.items() if q]
+        return min(waiting, key=lambda u: self.waiting[u][0].arrived, default=None)
+
+    def charge(self, unit: str, cost: float) -&gt; None:
+        self.service[unit] += cost
+
+
+class Fair(Fifo):
+    """Virtual Token Counter: the smallest counter among the units with waiting requests."""
+
+    def __init__(self, weights: dict[str, float] | None = None) -&gt; None:
+        super().__init__()
+        self.weights = weights or {}
+        self.counter = dict.fromkeys(UNITS, 0.0)
+        self.last = NOISY                                     # who was served last
+
+    def push(self, r: Request) -&gt; None:
+        if not self.waiting[r.unit]:                          # the unit is back: idle time earns no credit
+            others = [self.counter[u] for u, q in self.waiting.items() if q]
+            level = min(others) if others else self.counter[self.last]
+            self.counter[r.unit] = max(self.counter[r.unit], level)
+        super().push(r)
+
+    def choose(self) -&gt; str | None:
+        waiting = [u for u, q in self.waiting.items() if q]
+        return min(waiting, key=lambda u: self.counter[u], default=None)
+
+    def charge(self, unit: str, cost: float) -&gt; None:
+        super().charge(unit, cost)
+        self.counter[unit] += cost / self.weights.get(unit, 1.0)
+        self.last = unit
+
+
+class Card:
+    def __init__(self) -&gt; None:
+        self.joining: list[Request] = []                      # prefill not finished
+        self.answering: Counter[str] = Counter()
+        self.steps, self.used, self.busy = 0, SHARED, False
+        self.ends: defaultdict[int, list[Request]] = defaultdict(list)    # number of the last step
+
+    def step(self, queue: Fifo) -&gt; float:
+        """Requests in progress first, then those the queue chooses while budget, places and cache last."""
+        left = BUDGET - self.answering.total()
+        prefill = 0
+
+        def compute(r: Request) -&gt; None:
+            nonlocal left, prefill
+            part = min(r.left, left, LIMIT)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+
+        for r in self.joining:
+            compute(r)
+        while left &gt; 0 and len(self.joining) + self.answering.total() &lt; PLACES and (unit := queue.choose()):
+            r = queue.waiting[unit][0]
+            if self.used + r.size &gt; CACHE:
+                break
+            queue.waiting[unit].popleft()
+            queue.charge(unit, INPUT * r.left)                # prefill is charged at admission
+            self.used += r.size
+            self.joining.append(r)
+            compute(r)
+        for unit, count in self.answering.items():
+            queue.charge(unit, OUTPUT * count)                # each step gives every answer one token
+        running = len(self.joining) + self.answering.total()
+        return STEP + PER_SEQUENCE * running + PER_TOKEN * prefill if running else 0.0
+
+    def finish_step(self, now: float) -&gt; list[Request]:
+        self.steps += 1
+        ended = self.ends.pop(self.steps, [])
+        for r in ended:
+            r.finished, self.used = now, self.used - r.size
+            self.answering[r.unit] -= 1
+        for r in [r for r in self.joining if r.left == 0]:    # the step produced the first token
+            r.first = now
+            self.joining.remove(r)
+            self.answering[r.unit] += 1
+            self.ends[self.steps + r.answer - 1].append(r)
+        self.answering = +self.answering
+        return ended
+
+
+def load(units: list[str], bursts: dict[str, int]) -&gt; list[Request]:
+    """The steady stream of each unit and the bursts; the stream of a unit does not depend on the others."""
+    requests = []
+    rng = random.Random(15)
+    for unit in UNITS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            requests += [Request(unit, now * 1_000)] if unit in units else []
+            now += rng.expovariate(RATE)
+    for unit, count in bursts.items():
+        requests += [Request(unit, (START + SPREAD * i / count) * 1_000) for i in range(count)]
+    return sorted(requests, key=lambda r: r.arrived)
+
+
+def simulate[Q: Fifo](queue: Q, requests: list[Request], count: int = CARDS,
+                      until: float = 1e9) -&gt; tuple[list[Request], Q]:
+    cards = [Card() for _ in range(count)]
+    events: list[tuple[float, int, Request | Card]] = [(r.arrived, i, r) for i, r in enumerate(requests)]
+    number = len(events)
+    while events and events[0][0] &lt;= until * 1_000:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            queue.push(item)
+            card = min(cards, key=lambda c: c.busy)           # an idle card if there is one
+            if card.busy:
+                continue
+        else:
+            card = item
+            card.finish_step(now)
+        duration = card.step(queue)
+        card.busy = duration &gt; 0
+        if card.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, card))
+    return [r for r in requests if r.finished], queue
+
+
+def quality(done: list[Request], unit: str) -&gt; tuple[float, float, float]:
+    """Mean and largest TTFT in seconds and mean TPOT in ms for the first minute of the burst."""
+    seen = [r for r in done if r.unit == unit and START &lt;= r.arrived / 1_000 &lt; START + 60]
+    waits = [(r.first - r.arrived) / 1_000 for r in seen]
+    return sum(waits) / len(waits), max(waits), sum((r.finished - r.first) / (r.answer - 1) for r in seen) / len(seen)
+
+
+def last_log(done: list[Request]) -&gt; float:
+    return max(r.first for r in done if r.unit == NOISY and r.arrived &lt; (START + SPREAD) * 1_000) / 1_000 - START
+
+
+if __name__ == "__main__":
+    print(f"cost of a token: prompt {INPUT:.4f} ms, answer {OUTPUT:.2f} ms, ratio {OUTPUT / INPUT:.0f}")
+    for unit, (prompt, answer) in UNITS.items():
+        print(f"{unit}: a request costs {INPUT * prompt + OUTPUT * answer:,.0f} ms of card time, "
+              f"with weights 1 and 2 {prompt + 2 * answer:,}")
+    units = list(UNITS)
+    quiet = [u for u in units if u != NOISY]
+    calm = simulate(Fifo(), load(units, {}))[0]
+    fifo = simulate(Fifo(), load(units, {NOISY: LOGS}))[0]
+    fair = simulate(Fair(), load(units, {NOISY: LOGS}))[0]
+    pools = {k: simulate(Fifo(), load(quiet, {}), CARDS - k)[0] + simulate(Fifo(), load([NOISY], {NOISY: LOGS}), k)[0]
+             for k in (2, 3)}
+    for title, done in (("no burst", calm), ("one queue", fifo), ("counters", fair),
+                        *((f"separate {k} cards", done) for k, done in pools.items())):
+        print(f"{title}:")
+        for unit in units:
+            mean, top, pace = quality(done, unit)
+            print(f"  {unit}: TTFT {mean:.2f} s, largest {top:.2f} s, TPOT {pace:.0f} ms")
+        if done is not calm:
+            print(f"  the last log got its first token after {last_log(done):.0f} s")
+    assert all(quality(fair, u)[0] &lt; 1 &lt; 30 &lt; quality(fifo, u)[0] for u in quiet)
+    for title, queue in (("one queue", Fifo()), ("counters", Fair())):
+        q = simulate(queue, load(units, {NOISY: LOGS}), until=START + 18)[1]
+        print(f"after 18 s, {title}: waiting " + ", ".join(f"{u} {len(w)}" for u, w in q.waiting.items()))
+        if isinstance(q, Fair):
+            low = min(q.counter.values())
+            print(f"  the next unit is {q.choose()}, counters above the smallest: "
+                  + ", ".join(f"{u} {(c - low) / 1_000:.2f} s" for u, c in q.counter.items()))
+    both = load(units, {NOISY: LOGS, SECOND: LOGS})
+    for weight in (1.0, 2.0):
+        got: dict[int, dict[str, float]] = {}
+        gaps = []
+        for moment in range(0, 121, 15):                      # card time received by each moment
+            again = [Request(r.unit, r.arrived) for r in both]
+            got[moment] = dict(simulate(Fair({NOISY: weight}), again, until=START + moment)[1].service)
+            one, two = ((got[moment][u] - got[0][u]) / 1_000 for u in (NOISY, SECOND))
+            gaps.append(abs(one / weight - two))
+            if moment == 90:
+                print(f"two bursts, weight {weight:.0f} : 1, card time in 90 s: {NOISY} {one:.0f} s, "
+                      f"{SECOND} {two:.0f} s, ratio {one / two:.2f}")
+        print(f"  largest gap after weighting in 120 s: {max(gaps):.0f} s")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="INPUT, OUTPUT = PER_TOKEN">line 12</span><p>The cost of a token is derived from the step model for a full card. On a half-empty card an answer token costs more, but then there is no queue either.</p></div>
+<div><span class="at" data-anchor="self.counter[r.unit] = max(">line 66</span><p>The counter is raised on return. Without this line a unit that had been silent for an hour would get an hour of advantage.</p></div>
+<div><span class="at" data-anchor="self.counter[unit] += cost / self.weights">line 75</span><p>A tenant with weight 2 pays half for the same service and therefore receives twice as much.</p></div>
+<div><span class="at" data-anchor="queue.charge(unit, INPUT * r.left)">line 103</span><p>Only uncached tokens are charged, because the others take almost no card time.</p></div>
+<div><span class="at" data-anchor="queue.charge(unit, OUTPUT * count)">line 108</span><p>The cost of an answer grows with every step, and the scheduler sees a long answer before it ends.</p></div>
+<div><span class="at" data-anchor="pools = {k: simulate">line 184</span><p>For comparison the fleet is split in two, and the logs get two or three cards of their own.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="The difference" data-level="2">
+<p>The naive variant keeps only the order of arrival. It is fair to single requests, but a tenant with a hundred requests receives a hundred times as much as a tenant with one.</p>
+<p>In the second variant the order of arrival applies only within the queue of one tenant. Between tenants the counter decides. The cards do the same amount of work, and only its order changes.</p>
+</div>
+</div>
+
+<h4>Weights of tenants</h4>
+
+<p>Equal shares are not always wanted. If network operations pays for more resources, its weight is increased and its counter grows more slowly. We calculated two simultaneous bursts of 400 requests, from network operations and from wholesale. With equal weights they received <data data-kind="computed" data-ref="fair_scheduler">287 s</data> and <data data-kind="computed" data-ref="fair_scheduler">312 s</data> of card time in <data data-kind="computed" data-ref="fair_scheduler">90 s</data>. With weights 2 : 1 they received <data data-kind="computed" data-ref="fair_scheduler">388 s</data> and <data data-kind="computed" data-ref="fair_scheduler">205 s</data>, a ratio of 1.89.</p>
+
+<p data-level="2">Exact equality at every moment does not occur. An admitted request is not interrupted, and it goes on adding to the counter of its tenant for a long time. Within two minutes the gap between two units with equal weights reached <data data-kind="computed" data-ref="fair_scheduler">64 s</data> of card time. The authors of the algorithm proved that for two tenants with waiting requests the gap is bounded by a constant and does not accumulate over time.<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024, theorem 4.4</a></p>
+
+<h4>Where the scheduler stands</h4>
+
+<p>The counters belong where the requests to all replicas are visible, that is in the router. llm-d 1.1.0 has flow control for this. The router keeps a separate queue for each pair of tenant and priority and holds requests back while the pool of replicas as a whole is saturated.<a class="src" data-source="llmd-flow-control" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/router/flow-control.md" target="_blank" rel="noreferrer">llm-d 1.1.0, Flow Control</a> The feature is off by default. The tenant is named in the header <code>x-llm-d-inference-fairness-id</code>. The gateway must remove this header from outside requests and set its own, otherwise a client can use somebody else's name.</p>
+
+<p>A plugin sets the rule for choosing between queues. The plugin <code>round-robin-fairness-policy</code> gives the queues the same number of requests and ignores the size of a request.<a class="src" data-source="llmd-round-robin" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin/README.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, round robin</a> The closest to virtual counters is the plugin <code>weighted-fair-share-fairness-policy</code>. It takes weights for tenants and a cost for prompt and answer tokens, 1 and 2 by default.<a class="src" data-source="llmd-weighted-fair" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/README.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, weighted fair share</a> It charges the cost only when a request completes, so it reacts to a burst with a delay. In version 1.1.0 the plugin has alpha status and needs experimental plugins to be allowed explicitly.</p>
+
+<p>Fairness is lost if the router hands requests over too early. A request that already stands in the queue of vLLM is served in order of arrival. Only a few requests should therefore wait at a replica, and the rest should stay in the router.</p>
+
+<h3 id="s-15-4"><span class="num">15.4</span>Token quotas and admission control</h3>
+
+<dl class="def">
+<dt>Quota</dt>
+<dd>The largest usage allowed to a tenant in a given time.</dd>
+<dt>Admission control</dt>
+<dd>The decision to accept, postpone or refuse a request before any computation.</dd>
+<dt>Token bucket</dt>
+<dd>A counter that is refilled at a constant rate up to a set limit and reduced by the usage of each request.</dd>
+</dl>
+
+<p>A quota is needed even with a fair scheduler. Counters set the order but do not shorten the queue, and 400 logs still wait inside the system. A quota limits the usage of a tenant and tells the client at once when to come back. It should be counted in tokens, because requests differ greatly in size.</p>
+
+<p>The difficulty is that the length of the answer is unknown at admission. The gateway sees the prompt and the field <code>max_tokens</code>, which is an upper bound. There are two ways to account for the answer. The first charges usage when the answer is finished. The second reserves the prompt together with <code>max_tokens</code> at admission and refunds the unused part after the answer.</p>
+
+<p>We compared the two on the same burst of 400 logs. The quota of network operations is <data data-kind="computed" data-ref="token_quota">12,600 tokens/s</data>, twice its usual usage, and the bucket holds <data data-kind="computed" data-ref="token_quota">378,000 tokens</data>, thirty seconds of it. These are assumptions. The client repeats a refused request when the stated time has passed. The table gives the number of logs admitted in the first <data data-kind="computed" data-ref="token_quota">10 s</data>, the number of refusals and the time of the last answer.</p>
+
+<div class="tw" data-kind="computed" data-ref="token_quota"><table>
+<thead><tr><th>Method</th><th>Admitted</th><th>Refusals</th><th>Last</th></tr></thead>
+<tbody>
+<tr><th scope="row">charge after the answer</th><td>400</td><td>0</td><td>27 s</td></tr>
+<tr><th scope="row">reservation, <code>max_tokens</code> 300</th><td>79</td><td>337</td><td>188 s</td></tr>
+<tr><th scope="row">reservation, <code>max_tokens</code> 1,000</th><td>71</td><td>344</td><td>210 s</td></tr>
+<tr><th scope="row">reservation, <code>max_tokens</code> 8,000</th><td>35</td><td>373</td><td>432 s</td></tr>
+</tbody></table></div>
+
+<p>Charging after the answer did not stop the burst. The first answer lasts <data data-kind="computed" data-ref="token_quota">17 s</data>, all the logs arrived within ten, and by then not one token had been charged. The quota took effect later and in a different way. The bucket went into a debt of 2,016,315 tokens, and for the next <data data-kind="computed" data-ref="token_quota">160 s</data> network operations cannot send anything. The fleet has already received the whole burst.</p>
+
+<p>The reservation kept usage within the bucket, but its accuracy depends on the client. With <code>max_tokens</code> at 8,000 the bucket is filled with promises that nobody uses, and half as many logs are admitted. Clients should state a limit close to the real length of the answer, and the gateway should supply a sensible value when the field is empty.</p>
+
+<p>Agent Router 1.3.0 (formerly Envoy AI Gateway) uses the first method.<a class="src" data-source="agent-router-readme" href="https://github.com/envoyproxy/ai-gateway/blob/v1.3.0/README.md" target="_blank" rel="noreferrer">Agent Router 1.3.0, README</a><a class="src" data-source="agent-router-rate-limit" href="https://github.com/envoyproxy/ai-gateway/blob/v1.3.0/site/docs/capabilities/traffic/usage-based-ratelimiting.md" target="_blank" rel="noreferrer">Agent Router 1.3.0, Usage-based Rate Limiting</a> It can count prompt tokens, cached tokens and answer tokens separately and identifies the tenant by a header. Usage is charged after the answer, and answers in progress are not interrupted. This protects against constant overuse but not against a short burst, so a limit on concurrent requests per tenant is needed beside it.</p>
+
+<h4>How to refuse a request</h4>
+
+<p>A tenant that has exceeded its quota is answered with code 429 (Too Many Requests). The standard allows a Retry-After header to be added.<a class="src" data-source="rfc-6585" href="https://www.rfc-editor.org/rfc/rfc6585#section-4" target="_blank" rel="noreferrer">RFC 6585, section 4</a> The header gives a date or a number of seconds after which the request is worth repeating.<a class="src" data-source="rfc-9110-retry" href="https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3" target="_blank" rel="noreferrer">RFC 9110, section 10.2.3</a> The bucket knows this time exactly, because it is refilled at a constant rate.</p>
+
+<p>The same time for all refusals creates a new burst. When every client is told the time at which there will be enough for one request, all return together and only the first succeeds. In our calculation this gave 27,825 refusals instead of 344. Our program gives each following refusal a later time, from <data data-kind="computed" data-ref="token_quota">1 s</data> to <data data-kind="computed" data-ref="token_quota">174 s</data>.</p>
+
+<p>Code 503 says something else. It means that the server itself is overloaded and that everybody should reduce the load. vLLM 0.36.0 uses it to refuse requests above the limit <code>--max-num-queued-reqs</code>. The limit counts running and waiting requests together and is common to all tenants.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> During an outage the logs will fill it, and the other units will be refused as well. The quota is therefore checked earlier, at the gateway, which knows the tenant by its access key (<a href="#s-16-2" data-secref="16.2">Section 16.2</a>).</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">token_quota.py</span></figcaption>
+<pre><code>"""A quota in tokens: a bucket per tenant, max_tokens reserved at admission and refunded after the answer."""
+import heapq
+import math
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, the step model of Chapter 6
+PROMPT, CACHED, ANSWER = 6_000, 1_800, 300                    # a network operations request, Chapter 7
+LOGS, SPREAD = 400, 10                # assumption: this many logs arrive within 10 s
+RATE = 2 * (PROMPT + ANSWER)          # assumption: tokens/s, twice the usual stream of 1 request/s
+DEPTH = 30 * RATE                     # assumption: 30 s of quota in store
+TIME = ((PROMPT - CACHED) * PER_TOKEN + ANSWER * (STEP + 17 * PER_SEQUENCE)) / 1_000    # s, 17 logs on a card
+
+
+@dataclass
+class Bucket:
+    """A token bucket: it fills at a constant rate up to a limit."""
+    rate: float = RATE
+    depth: float = DEPTH
+    level: float = DEPTH
+    seen: float = 0.0
+    turn: float = 0.0                                         # until when the quota is already promised
+    held: dict[int, int] = field(default_factory=dict)
+
+    def refill(self, now: float) -&gt; None:
+        self.level = min(self.depth, self.level + (now - self.seen) * self.rate)
+        self.seen = now
+
+    def admit(self, key: int, now: float, need: int, queued: bool = True) -&gt; int:
+        """0 if the request is admitted; otherwise the number of seconds for the Retry-After header."""
+        self.refill(now)
+        if need &gt; self.depth:
+            raise ValueError("the request exceeds the whole bucket: a retry will not help, this is a 400 error")
+        if self.level &gt;= need:
+            self.level -= need
+            self.held[key] = need
+            return 0
+        ready = now + (need - self.level) / self.rate
+        if queued:                                            # the next refusal gets a later time
+            self.turn = max(ready, self.turn + need / self.rate)
+            ready = self.turn
+        return max(1, math.ceil(ready - now))
+
+    def settle(self, key: int, now: float, used: int) -&gt; None:
+        """After the answer the reservation is replaced by the real usage."""
+        self.refill(now)
+        self.level = min(self.depth, self.level + self.held.pop(key) - used)
+
+
+@dataclass
+class ChargeLater(Bucket):
+    """Usage is charged after the answer; admission looks only at what has been charged."""
+
+    def admit(self, key: int, now: float, need: int, queued: bool = True) -&gt; int:
+        self.refill(now)
+        if self.level &gt; 0:
+            self.held[key] = 0
+            return 0
+        return math.ceil(-self.level / self.rate) + 1
+
+
+def run(bucket: Bucket, max_tokens: int, queued: bool = True) -&gt; tuple[Counter[int], int, float, int]:
+    """A client repeats a refused request after Retry-After; returns admissions by second, refusals, end, peak."""
+    events: list[tuple[float, int, int]] = [(SPREAD * i / LOGS, 1, i) for i in range(LOGS)]
+    admitted, refused, active, peak, now = Counter[int](), 0, 0, 0, 0.0
+    while events:
+        now, kind, i = heapq.heappop(events)
+        if kind == 0:
+            bucket.settle(i, now, PROMPT + ANSWER)
+            active -= 1
+        elif wait := bucket.admit(i, now, PROMPT + max_tokens, queued):
+            refused += 1
+            heapq.heappush(events, (now + wait, 1, i))
+        else:
+            admitted[int(now)] += 1
+            active += 1
+            peak = max(peak, active)
+            heapq.heappush(events, (now + TIME, 0, i))
+    return admitted, refused, now, peak
+
+
+if __name__ == "__main__":
+    print(f"quota: {RATE:,} tokens/s, bucket {DEPTH:,} tokens; one answer lasts {TIME:.0f} s")
+    cases: list[tuple[str, Callable[[], Bucket], int, bool]] = [
+        ("charge after the answer", ChargeLater, 1_000, True), ("reservation, max_tokens 1,000", Bucket, 1_000, True),
+        ("reservation, max_tokens 300", Bucket, 300, True), ("reservation, max_tokens 8,000", Bucket, 8_000, True),
+        ("reservation, same Retry-After", Bucket, 1_000, False)]
+    for title, kind, limit, queued in cases:
+        admitted, refused, end, peak = run(kind(), limit, queued)
+        first = sum(n for second, n in admitted.items() if second &lt; SPREAD)
+        print(f"{title}: in the first {SPREAD} s {first} admitted ({first * (PROMPT + ANSWER):,} tokens), "
+              f"{refused:,} refusals, up to {peak} at once, last answer after {end:.0f} s")
+        assert sum(admitted.values()) == LOGS
+    bucket = Bucket()
+    waits = [bucket.admit(i, SPREAD * i / LOGS, PROMPT + 1_000) for i in range(LOGS)]
+    refusals = [w for w in waits if w]
+    late = ChargeLater()
+    run(late, 1_000)
+    debt = -late.level
+    print(f"charging after the answer leaves a debt of {debt:,.0f} tokens, paid off after {debt / RATE:.0f} s")
+    print(f"429 Too Many Requests, Retry-After: first refusal {refusals[0]} s, last {refusals[-1]} s")
+    bucket.settle(0, SPREAD, PROMPT + ANSWER)
+    print(f"refund of one reservation: {PROMPT + 1_000:,} - {PROMPT + ANSWER:,} = {1_000 - ANSWER} tokens")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="RATE = 2 * (PROMPT + ANSWER)">line 11</span><p>The quota counts all prompt tokens, cached ones included. The client can then check it on its own side.</p></div>
+<div><span class="at" data-anchor="if need &gt; self.depth:">line 33</span><p>Such a request will never pass. Code 429 would make the client repeat it endlessly.</p></div>
+<div><span class="at" data-anchor="self.turn = max(ready, self.turn">line 41</span><p>Each refusal gets a place after the previous one, and the clients return one at a time.</p></div>
+<div><span class="at" data-anchor="self.level + self.held.pop(key) - used">line 48</span><p>The whole reservation is returned, and the real usage from the usage field is charged.</p></div>
+<div><span class="at" data-anchor="if self.level &gt; 0:">line 57</span><p>When usage is charged after the answer, the bucket does not see requests in progress.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-5"><span class="num">15.5</span>LoRA adapters on one server</h3>
+
+<dl class="def">
+<dt>LoRA <span class="en">(low-rank adaptation)</span></dt>
+<dd>A way of fine-tuning that leaves the weights of the model unchanged and stores the correction to each matrix as a product of two narrow matrices.</dd>
+<dt>Adapter</dt>
+<dd>A set of such narrow matrices for one task or one tenant.</dd>
+<dt>Adapter slot</dt>
+<dd>A place in accelerator memory prepared for one adapter.</dd>
+</dl>
+
+<p>Adapters let five units use five variants of the model while the card holds one copy of the weights. The matrix of a layer with input 4,096 and output 12,288 gets a correction of two matrices, 4,096 × r and r × 12,288.<a class="src" data-source="lora-paper" href="https://arxiv.org/abs/2106.09685" target="_blank" rel="noreferrer">Hu et al., 2021</a> The number r is called the rank. Five separately fine-tuned models would need five sets of weights, and each would have to be served on cards of its own.</p>
+
+<p>The size of an adapter follows from the matrix sizes of Qwen3 8B and is proportional to the rank. The table gives the size of one adapter in BF16 format (sixteen-bit floating point), the time to read it from disk and the share of the KV cache (key-value cache) that five slots will take.</p>
+
+<div class="tw" data-kind="computed" data-ref="lora_slots"><table>
+<thead><tr><th>Rank</th><th>Adapter</th><th>From disk</th><th>Five slots</th><th>Cache share</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>43.6 MB</td><td>6.4 ms</td><td>218 MB</td><td>1.7%</td></tr>
+<tr><th scope="row">16</th><td>87.3 MB</td><td>12.8 ms</td><td>436 MB</td><td>3.4%</td></tr>
+<tr><th scope="row">32</th><td>174.6 MB</td><td>25.7 ms</td><td>873 MB</td><td>6.9%</td></tr>
+<tr><th scope="row">64</th><td>349.2 MB</td><td>51.3 ms</td><td>1,746 MB</td><td>13.8%</td></tr>
+</tbody></table></div>
+
+<p>An adapter of rank 16 takes 1.3% of the size of the linear layers of the model. The slots share the memory of the card with the KV cache, so spare slots and an inflated rank reduce the number of concurrent requests. vLLM 0.36.0 allocates all slots at start-up, and each is sized for the largest rank allowed.<a class="src" data-source="vllm-lora-layers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/lora/layers/base_linear.py" target="_blank" rel="noreferrer">vLLM 0.36.0, lora/layers/base_linear.py</a> If one adapter of five has rank 64 and the others rank 8, memory is spent as if all had rank 64.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="lora_slots">
+<svg viewBox="0 0 880 340" role="img" aria-label="Five adapters lie on disk and in CPU memory, on the card they fill five slots next to one copy of the base weights, and one step serves requests with different adapters" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar15b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="20" y="20" width="150" height="206" rx="4" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="34" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Disk</text>
+  <text x="34" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--lora-modules</text>
+  <rect x="34" y="76" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="91" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 1</text>
+  <rect x="34" y="104" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 2</text>
+  <rect x="34" y="132" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="147" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 3</text>
+  <rect x="34" y="160" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="175" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 4</text>
+  <rect x="34" y="188" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="203" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 5</text>
+  <rect x="240" y="20" width="150" height="206" rx="4" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="254" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">CPU memory</text>
+  <text x="254" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--max-cpu-loras</text>
+  <rect x="254" y="76" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="91" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 1</text>
+  <rect x="254" y="104" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 2</text>
+  <rect x="254" y="132" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="147" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 3</text>
+  <rect x="254" y="160" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="175" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 4</text>
+  <rect x="254" y="188" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="203" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">adapter 5</text>
+  <path d="M174,140 L236,140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15b)"/>
+  <text x="205" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">12.8 ms</text>
+  <path d="M394,140 L484,140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15b)"/>
+  <text x="427" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">2.7 ms</text>
+  <rect x="460" y="20" width="400" height="300" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.6"/>
+  <text x="476" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">L4 card</text>
+  <text x="476" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--max-loras</text>
+  <rect x="488" y="76" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="91" font-family="Inter,sans-serif" font-size="11" fill="currentColor">1  consumer</text>
+  <rect x="488" y="104" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="119" font-family="Inter,sans-serif" font-size="11" fill="currentColor">2  enterprise</text>
+  <rect x="488" y="132" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="147" font-family="Inter,sans-serif" font-size="11" fill="currentColor">3  home internet</text>
+  <rect x="488" y="160" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="175" font-family="Inter,sans-serif" font-size="11" fill="currentColor">4  wholesale</text>
+  <rect x="488" y="188" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="203" font-family="Inter,sans-serif" font-size="11" fill="currentColor">5  network operations</text>
+  <rect x="684" y="76" width="160" height="134" rx="4" fill="var(--sB)" fill-opacity="0.2" stroke="var(--sB)" stroke-width="1.4"/>
+  <text x="764" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">base weights</text>
+  <text x="764" y="149" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">one copy</text>
+  <text x="764" y="168" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">linear layers 6.95 GB</text>
+  <text x="476" y="240" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">One step for requests of different units</text>
+  <rect x="476" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="510" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <text x="510" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">base + 4</text>
+  <rect x="551" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="585" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <text x="585" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">base + 1</text>
+  <rect x="626" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="660" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <text x="660" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">base + 5</text>
+  <rect x="701" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="735" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <text x="735" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">base + 1</text>
+  <rect x="776" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="810" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">request</text>
+  <text x="810" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">base + 3</text>
+  <text x="20" y="262" font-family="Inter,sans-serif" font-size="12" fill="currentColor">An adapter of rank 16 takes 87.3 MB,</text>
+  <text x="20" y="281" font-family="Inter,sans-serif" font-size="12" fill="currentColor">all five slots together 436 MB.</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Placement of five adapters of rank 16. The card holds one copy of the base weights, and each request of a step adds its own adapter.</figcaption>
+</figure>
+
+<h4>How many slots are needed</h4>
+
+<p>Requests with different adapters run in one step. The base weights are multiplied by the whole batch at once, and the correction for each sequence is computed with its own matrices.<a class="src" data-source="punica" href="https://arxiv.org/abs/2310.18547" target="_blank" rel="noreferrer">Punica, 2023</a> The number of slots sets the limit. If the adapter of a request is not on the card and every slot holds the adapter of a running request, the request waits.<a class="src" data-source="vllm-lora-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py#L1145" target="_blank" rel="noreferrer">vLLM 0.36.0, sched/scheduler.py</a></p>
+
+<p>We calculated one card of Orion with five adapters and different numbers of slots. One card receives an eighth of the stream, <data data-kind="computed" data-ref="lora_slots">0.625 requests/s</data>. A free slot is given away by the LRU rule (least recently used is evicted first). The table gives the share of requests that had to wait for a slot and the waiting time.</p>
+
+<div class="tw" data-kind="computed" data-ref="lora_slots"><table>
+<thead><tr><th>Slots</th><th>Wait for a slot</th><th>Mean</th><th>Largest</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>80.1%</td><td>38.8 s</td><td>256 s</td></tr>
+<tr><th scope="row">2</th><td>59.5%</td><td>8.8 s</td><td>104 s</td></tr>
+<tr><th scope="row">3</th><td>31.0%</td><td>1.7 s</td><td>49 s</td></tr>
+<tr><th scope="row">4</th><td>6.9%</td><td>0.1 s</td><td>13 s</td></tr>
+<tr><th scope="row">5</th><td>0.0%</td><td>0.0 s</td><td>0 s</td></tr>
+</tbody></table></div>
+
+<p>With one slot the card serves the units in turn, and batching across them is impossible. This is the default of vLLM 0.36.0, where <code>--max-loras</code> is 1 and <code>--max-lora-rank</code> is 16.<a class="src" data-source="vllm-lora-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/lora.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/lora.py</a> For Orion we choose five slots. At rank 16 they take 2,960 tokens from the cache, and the waiting disappears.</p>
+
+<p>The copying time is small by comparison. An adapter of rank 16 moves from CPU memory to the card in <data data-kind="computed" data-ref="lora_slots">2.7 ms</data>. In vLLM, however, loading from disk runs in the same thread that executes the steps, and all sequences stop for that time.<a class="src" data-source="vllm-lora-manager" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/lora/worker_manager.py" target="_blank" rel="noreferrer">vLLM 0.36.0, lora/worker_manager.py</a> The parameter <code>--max-cpu-loras</code> is therefore set to at least the number of all adapters. Each of them is then read from disk once.</p>
+
+<p>In SGLang 1.0.1 the number of slots is set by <code>--max-device-loras</code>, 8 by default, and one of them is needed for requests to the base model.<a class="src" data-source="sglang-lora-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/lora.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, LoRA Serving</a> Five adapters and the base model need six slots.</p>
+
+<h4>Rules for adapters</h4>
+
+<p>An adapter is chosen with the field <code>model</code> of the request, and the server shows it in the list of models beside the base one.<a class="src" data-source="vllm-lora" href="https://docs.vllm.ai/en/v0.36.0/features/lora/" target="_blank" rel="noreferrer">vLLM 0.36.0, LoRA Adapters</a> The server does not check whether the client may use this adapter. The gateway has to check that the access key matches the model name.</p>
+
+<p>Loading adapters at run time is convenient but dangerous. In vLLM it is off, and the documentation allows it only in an isolated, trusted environment.<a class="src" data-source="vllm-multitenant" href="https://docs.vllm.ai/en/v0.36.0/usage/security/#multi-tenant-deployments" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a><a class="src" data-source="vllm-lora" href="https://docs.vllm.ai/en/v0.36.0/features/lora/" target="_blank" rel="noreferrer">vLLM 0.36.0, LoRA Adapters</a> Orion lists its adapters at start-up and releases a new version of an adapter in the same way as a new version of the model (<a href="#s-14-4" data-secref="14.4">Section 14.4</a>).</p>
+
+<p>Adapters divide the prefix cache. Keys and values depend on the weights, and the name of the adapter is part of the block hash.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a> Two units with the same instructions but different adapters store them twice. In addition, LoRA in vLLM 0.36.0 does not work together with the speculative decoding of <a href="#ch-8" data-secref="8">Chapter 8</a>.<a class="src" data-source="vllm-features" href="https://docs.vllm.ai/en/v0.36.0/features/" target="_blank" rel="noreferrer">vLLM 0.36.0, feature compatibility</a></p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">lora_slots.py</span></figcaption>
+<pre><code>"""LoRA adapters on one card: how much memory a slot takes and how often a request waits for an adapter."""
+import heapq
+import random
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
+
+HIDDEN, HEADS, KV_HEADS, HEAD, INNER, LAYERS = 4_096, 32, 8, 128, 12_288, 36     # config.json of Qwen3 8B
+# Linear layers of a block: input and output of the matrix.
+MATRICES = {"q_proj": (HIDDEN, HEADS * HEAD), "k_proj": (HIDDEN, KV_HEADS * HEAD),
+            "v_proj": (HIDDEN, KV_HEADS * HEAD), "o_proj": (HEADS * HEAD, HIDDEN),
+            "gate_proj": (HIDDEN, INNER), "up_proj": (HIDDEN, INNER), "down_proj": (INNER, HIDDEN)}
+BF16, FP8 = 2, 1                                              # bytes per number
+KV_TOKEN, KV_TOKENS = 147_456, 1_341 * 64                     # bytes per token and tokens in the cache of a card
+DISK, PCIE = 6.8e9, 32e9                                      # bytes/s, Chapter 7
+# Assumptions: answers of the units in tokens, stream of a unit on one card of eight, step time.
+ANSWERS = {"consumer": 80, "enterprise": 250, "home internet": 120,
+           "wholesale": 400, "network operations": 300}
+RATE, LENGTH, STEP = 1.0 / 8, 20_000, 0.038                   # requests/s, s, s
+
+
+def adapter_bytes(rank: int) -&gt; int:
+    """Matrix A (input x rank) and matrix B (rank x output) for each linear layer."""
+    return sum((a + b) * rank for a, b in MATRICES.values()) * LAYERS * BF16
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    loaded: bool = False              # the adapter had to be copied into a slot
+
+
+class Slots:
+    """Slots on the GPU: LRU, but the slot of an adapter in use cannot be freed."""
+
+    def __init__(self, count: int) -&gt; None:
+        self.count = count
+        self.ready: OrderedDict[str, None] = OrderedDict()    # from least to most recent
+        self.running: Counter[str] = Counter()
+
+    def take(self, r: Request) -&gt; bool:
+        if r.unit not in self.ready:
+            if len(self.ready) == self.count:
+                victim = next((u for u in self.ready if not self.running[u]), None)
+                if victim is None:
+                    return False                              # every slot is in use, the request waits
+                del self.ready[victim]
+            self.ready[r.unit] = None
+            r.loaded = True
+        self.ready.move_to_end(r.unit)
+        self.running[r.unit] += 1
+        return True
+
+
+def simulate(count: int) -&gt; tuple[float, float, float, float]:
+    """Shares of requests that copy an adapter and that wait for a slot, mean and largest wait, s."""
+    rng = random.Random(15)
+    events: list[tuple[float, int, bool, Request]] = []
+    for unit in ANSWERS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            events.append((now, len(events), True, Request(unit, now)))
+            now += rng.expovariate(RATE)
+    heapq.heapify(events)
+    total = number = len(events)
+    slots, waiting, waits, loads = Slots(count), deque[Request](), [], 0
+    while events:
+        now, _, arrival, r = heapq.heappop(events)
+        if arrival:
+            waiting.append(r)
+        else:
+            slots.running[r.unit] -= 1
+        for r in list(waiting):                               # a request without a slot is skipped, others are tried
+            if slots.take(r):
+                waiting.remove(r)
+                waits.append(now - r.arrived)
+                loads += r.loaded
+                heapq.heappush(events, (now + ANSWERS[r.unit] * STEP, number := number + 1, False, r))
+    return loads / total, sum(w &gt; 0 for w in waits) / total, sum(waits) / total, max(waits)
+
+
+if __name__ == "__main__":
+    base = sum(a * b for a, b in MATRICES.values()) * LAYERS * FP8
+    print(f"linear layers in FP8: {base / 1e9:.2f} GB, KV cache per card: {KV_TOKEN * KV_TOKENS / 1e9:.2f} GB")
+    for rank in (8, 16, 32, 64):
+        size = adapter_bytes(rank)
+        print(f"rank {rank}: adapter {size / 1e6:.1f} MB, {size / base:.1%} of the linear layers; "
+              f"from disk {size / DISK * 1e3:.1f} ms, from CPU memory {size / PCIE * 1e3:.1f} ms; "
+              f"5 slots {5 * size / 1e6:,.0f} MB = {5 * size / KV_TOKEN:,.0f} tokens of KV cache, "
+              f"{5 * size / KV_TOKEN / KV_TOKENS:.1%}")
+    print(f"stream per card {RATE * len(ANSWERS):.3f} requests/s, step {STEP * 1e3:.0f} ms")
+    for count in range(1, 6):
+        loads, share, mean, top = simulate(count)
+        print(f"slots {count}: {loads:.1%} of requests copy an adapter, {share:.1%} wait for a slot, "
+              f"mean wait {mean:.1f} s, largest {top:.0f} s")
+    assert share == 0 and adapter_bytes(64) == 8 * adapter_bytes(8)
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="MATRICES = {&quot;q_proj&quot;">line 9</span><p>The sizes come from the file config.json. The embedding table and the output layer are left out, because vLLM does not adapt them by default.</p></div>
+<div><span class="at" data-anchor="return sum((a + b) * rank">line 23</span><p>The matrix a × b is replaced by two matrices with the common side r, so the input and the output are added.</p></div>
+<div><span class="at" data-anchor="victim = next((u for u in self.ready">line 44</span><p>The slot of a running request cannot be freed, otherwise the answer would continue with a foreign adapter.</p></div>
+<div><span class="at" data-anchor="for r in list(waiting):">line 73</span><p>The scheduler of vLLM does the same. A request without a slot stays in the queue and does not hold up those behind it.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-6"><span class="num">15.6</span>Internal chargeback</h3>
+
+<p>Internal chargeback divides the price of the fleet between the units by recorded usage. We take the price of eight cards for a day as 100 conventional units. <a href="#s-17-2" data-secref="17.2">Section 17.2</a> deals with real prices.</p>
+
+<h4>What to record about each request</h4>
+
+<p>The source is the <code>usage</code> field of every answer. It contains <code>prompt_tokens</code>, <code>completion_tokens</code> and details of the tokens taken from the cache.<a class="src" data-source="vllm-usage-protocol" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/serve/engine/protocol.py" target="_blank" rel="noreferrer">vLLM 0.36.0, serve/engine/protocol.py</a> vLLM 0.36.0 reports the details only with the parameter <code>--enable-prompt-tokens-details</code>. The parameter <code>--enable-force-include-usage</code> adds usage to streamed answers too, even if the client did not ask for it. Both are off by default.<a class="src" data-source="vllm-cli-args" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/common/cli_args.py" target="_blank" rel="noreferrer">vLLM 0.36.0, common/cli_args.py</a> The gateway adds the name of the tenant, the name of the model and the time to the record and writes it to a log.</p>
+
+<p>Server metrics are not suitable for billing. The token counters of vLLM 0.36.0 are labelled only with the model name and the engine number, and the tenant is missing.<a class="src" data-source="vllm-metrics-labels" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py#L513" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> They are needed for reconciliation. The sum of tokens in the log for a day should match the growth of the counters, and a difference points to lost records.</p>
+
+<p>A label with the name of the user should not be added to metrics. Every combination of labels creates a separate time series in Prometheus, and its documentation warns explicitly against user identifiers.<a class="src" data-source="prometheus-labels" href="https://prometheus.io/docs/practices/naming/" target="_blank" rel="noreferrer">Prometheus, Metric and label naming</a> Five business units multiply the number of series by five, while tens of thousands of employees overload the storage. The llm-d 1.1.0 router limits the number of values of the tenant label, 1,000 by default, and records the rest under the name <code>other</code>.<a class="src" data-source="llmd-epp-metrics" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/docs/metrics.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, Metrics</a></p>
+
+<h4>How to divide the costs</h4>
+
+<p>Usage is converted into card time with the token costs of <a href="#s-15-3" data-secref="15.3">Section 15.3</a>. By convention we count a cached token as ten times cheaper than a computed one, because it takes almost no card time but does take memory. Under our assumptions about the number of requests the usage of a day equals <data data-kind="computed" data-ref="chargeback">24.7%</data> of the card time. Answers make up <data data-kind="computed" data-ref="chargeback">90.4%</data> of this usage, uncached prompt tokens <data data-kind="computed" data-ref="chargeback">8.6%</data> and cached tokens <data data-kind="computed" data-ref="chargeback">1.0%</data>.</p>
+
+<p>The cost of a token was derived for a full batch, so usage shows the share of capacity that was used. By the clock the cards are busy for longer, because at this load the batch is only partly filled. We call the whole remainder idle time, which covers both the time without requests and the free places in the batch.</p>
+<p>Three quarters of the price falls on idle time, and the rule for dividing it affects a bill more than the cost of a token does. We compared three rules. Under the first all tokens cost the same. Under the second idle time is divided in proportion to usage. Under the third each unit orders a share of the fleet in advance and pays for idle time by that share. We took the ordered shares to be 20, 20, 15, 15 and 30%.</p>
+
+<div class="tw" data-kind="computed" data-ref="chargeback"><table>
+<thead><tr><th>Unit</th><th>Per token</th><th>By usage</th><th>By order</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>19.06</td><td>22.06</td><td>20.51</td></tr>
+<tr><th scope="row">enterprise</th><td>15.33</td><td>21.37</td><td>20.34</td></tr>
+<tr><th scope="row">home internet</th><td>14.29</td><td>16.63</td><td>15.40</td></tr>
+<tr><th scope="row">wholesale</th><td>12.70</td><td>17.25</td><td>15.56</td></tr>
+<tr><th scope="row">network operations</th><td>38.62</td><td>22.69</td><td>28.19</td></tr>
+<tr><th scope="row">sum</th><td>100.00</td><td>100.00</td><td>100.00</td></tr>
+</tbody></table></div>
+
+<p>An equal price per token inflates the bill of network operations. Its long prompts produce the most tokens, but most of them are computed quickly or taken from the cache. Dividing idle time by usage corrects this, yet the bill of a unit then depends on its neighbours. If they reduce their load, its share grows although it has changed nothing.</p>
+
+<p>For Orion we propose the third rule. A fleet of this size is kept for the sake of bursts, and whoever ordered the headroom pays for it. The ordered share serves both as the weight in the scheduler and as the basis of the quota, so a unit receives what it pays for. The bill of network operations is 28.19 units, of which 5.61 are for usage and 22.59 for idle time. The sum of the rounded parts differs from the total by one hundredth.</p>
+
+<div class="warn"><b>Common mistake</b>The units are billed for usage alone, and idle time is left on a common budget. In our calculation this distributes 24.71 units of 100, and nobody has a reason to give up spare headroom. The bill for idle time must have a recipient, even if it is the service that runs the fleet.</div>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">chargeback.py</span></figcaption>
+<pre><code>"""Chargeback: usage records become shares whose sum is the cost of the fleet."""
+import random
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN, PLACES = 27.3, 1.65, 0.0613, 24    # the step model of Chapter 6
+UNCACHED, OUTPUT = PER_TOKEN, STEP / PLACES + PER_SEQUENCE    # ms of card time per token, Section 15.3
+CACHED = UNCACHED / 10                # a convention: a repeat takes almost no card time but holds cache memory
+FLEET, CARDS, DAY = 100.0, 8, 86_400  # conventional units per day, cards, seconds
+
+
+@dataclass(frozen=True)
+class Unit:
+    requests: int                     # assumption: requests per day
+    prompt: int                       # prompt tokens, Chapter 7
+    shared: int                       # of these the shared beginning
+    answer: int                       # mean answer length
+    reserve: float                    # assumption: the share of the fleet the unit ordered in advance
+
+
+UNITS = {"consumer": Unit(160_000, 600, 450, 80, 0.20),
+         "enterprise": Unit(50_000, 1_500, 1_100, 250, 0.20),
+         "home internet": Unit(80_000, 900, 650, 120, 0.15),
+         "wholesale": Unit(25_000, 2_500, 1_700, 400, 0.15),
+         "network operations": Unit(35_000, 6_000, 1_800, 300, 0.30)}
+
+
+def journal() -&gt; Iterator[tuple[str, dict[str, int]]]:
+    """The gateway writes a line per answer: who asked and what the server returned in usage."""
+    rng = random.Random(15)
+    for name, u in UNITS.items():
+        for _ in range(u.requests):
+            hit = rng.random() &lt; 0.97                         # assumption: in 3% of cases the beginning was evicted
+            yield name, {"prompt_tokens": u.prompt, "cached_tokens": u.shared if hit else 0,
+                         "completion_tokens": rng.randint(u.answer // 2, u.answer * 3 // 2)}
+
+
+def rounded(parts: dict[str, float], total: float) -&gt; dict[str, float]:
+    """Rounding to hundredths that keeps the sum (the largest remainder method)."""
+    cents = {k: int(v * 100) for k, v in parts.items()}
+    rest = round(total * 100) - sum(cents.values())
+    for k in sorted(parts, key=lambda k: parts[k] * 100 - cents[k], reverse=True)[:rest]:
+        cents[k] += 1
+    return {k: c / 100 for k, c in cents.items()}
+
+
+if __name__ == "__main__":
+    tokens = Counter[str]()
+    time, kinds = defaultdict[str, float](float), defaultdict[str, float](float)
+    for name, usage in journal():
+        cached, output = usage["cached_tokens"], usage["completion_tokens"]
+        fresh = usage["prompt_tokens"] - cached
+        tokens[name] += usage["prompt_tokens"] + output
+        for kind, cost in (("cached", cached * CACHED), ("uncached", fresh * UNCACHED), ("answer", output * OUTPUT)):
+            time[name] += cost / 1_000                        # seconds of card time
+            kinds[kind] += cost / 1_000
+    capacity = CARDS * DAY
+    used = sum(time.values())
+    price = FLEET / capacity                                  # conventional units per second of a card
+    print(f"fleet: {capacity:,} s of card time per day, usage at a full batch {used:,.0f} s, {used / capacity:.1%}")
+    print("usage: " + ", ".join(f"{k} {v / used:.1%}" for k, v in kinds.items()))
+    idle = FLEET - used * price
+    print(f"usage costs {used * price:.2f} units, idle time {idle:.2f}")
+    by_tokens = rounded({n: FLEET * t / sum(tokens.values()) for n, t in tokens.items()}, FLEET)
+    by_use = rounded({n: FLEET * t / used for n, t in time.items()}, FLEET)
+    by_reserve = rounded({n: t * price + idle * UNITS[n].reserve for n, t in time.items()}, FLEET)
+    for n in UNITS:
+        print(f"{n}: {tokens[n] / 1e6:.1f} million tokens, card {time[n]:,.0f} s; flat per token {by_tokens[n]:.2f}, "
+              f"idle by usage {by_use[n]:.2f}, idle by reservation {by_reserve[n]:.2f} "
+              f"(usage {time[n] * price:.2f} + idle {idle * UNITS[n].reserve:.2f})")
+    for title, bill in (("flat per token", by_tokens), ("by usage", by_use), ("by reservation", by_reserve)):
+        assert round(sum(bill.values()), 2) == FLEET
+        print(f"{title}: sum {sum(bill.values()):.2f}")
+    assert abs(sum(u.reserve for u in UNITS.values()) - 1) &lt; 1e-9
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="CACHED = UNCACHED / 10">line 9</span><p>The step model would give a cached token a cost of zero. We chose one tenth, and it should be agreed with the units before the first bill.</p></div>
+<div><span class="at" data-anchor="hit = rng.random() &lt; 0.97">line 34</span><p>On a miss the whole prompt is computed again. The unit pays for the miss even if a neighbour caused the eviction.</p></div>
+<div><span class="at" data-anchor="def rounded(parts">line 39</span><p>With ordinary rounding the sum of five bills can differ from the price of the fleet by a few hundredths.</p></div>
+<div><span class="at" data-anchor="by_reserve = rounded(">line 67</span><p>The rule for idle time is a single line. It is easy to show to the finance department and easy to change.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-7" data-level="3"><span class="num">15.7</span>In depth: the limits of isolation</h3>
+
+<p data-level="3">A scheduler and quotas divide performance but create no security boundary. The vLLM 0.36.0 documentation says explicitly that tenants of one process are not isolated, that their requests are scheduled together and use the same caches.<a class="src" data-source="vllm-multitenant" href="https://docs.vllm.ai/en/v0.36.0/usage/security/#multi-tenant-deployments" target="_blank" rel="noreferrer">vLLM 0.36.0, Multi-Tenant Deployments</a> For tenants that have to be isolated it recommends a separate server for each tenant and a gateway in front that authenticates clients and binds the cache salt to the tenant. A cache salt alone does not isolate tenants.</p>
+
+<h4 data-level="3">What remains shared</h4>
+
+<p data-level="3">A shared cache reveals the requests of others through response time, and a salt helps against this (<a href="#s-7-7" data-secref="7.7">Section 7.7</a>). A shared step reveals less but is noticeable too. The TPOT of a tenant depends on how many sequences are on the card and how much prefill others have there, and from changes of pace the tenant can judge the load of its neighbours. A salt does not hide this. We found no setting in the documentation of the two servers that removes it.</p>
+
+<p data-level="3">Nor does a salt protect against eviction. The blocks of all tenants lie in one memory and are evicted in a common order, so a burst of logs evicts the dialogues of others whatever the salt. The hit rate of the neighbours falls, their TTFT grows, and more uncached tokens appear in their usage records. A limit on the concurrent requests of the noisy tenant helps, because it also limits how much is written to the cache.</p>
+
+<p data-level="3">Adapters do not form a boundary either. All of them are loaded into one process, and a flaw in its code opens access to any of them. A failure of the process interrupts the answers of all tenants.</p>
+
+<h4 data-level="3">Harder boundaries</h4>
+
+<p data-level="3">Each further boundary isolates more and costs more. The table lists the measures and what stays shared under each of them.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Boundary</th><th>What it divides</th><th>What is shared</th></tr></thead>
+<tbody>
+<tr><th scope="row">counters and quotas</th><td>queue and card time</td><td>step, cache, process</td></tr>
+<tr><th scope="row">cache salt</th><td>cache hits</td><td>step, cache memory, process</td></tr>
+<tr><th scope="row">MIG instance</th><td>memory and units of the card</td><td>card and node</td></tr>
+<tr><th scope="row">separate replicas</th><td>process, cache and card</td><td>node, network, gateway</td></tr>
+</tbody></table></div>
+
+<p data-level="3">MIG (multi-instance GPU) is not available to this fleet, because the L4 card does not support it. <a href="#s-12-7" data-secref="12.7">Section 12.7</a> discusses the conditions for using it. Orion is left with a choice between a shared fleet and separate replicas.</p>
+
+<h4 data-level="3">The price of separate pools</h4>
+
+<p data-level="3">We calculated the same burst for a fleet in which network operations has cards of its own. The table gives the mean TTFT of consumer and of network operations and the time after which the last log got its first token.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="fair_scheduler"><table>
+<thead><tr><th>Fleet</th><th>Consumer</th><th>Network</th><th>Last</th></tr></thead>
+<tbody>
+<tr><th scope="row">shared, counters</th><td>0.23 s</td><td>27.84 s</td><td>76 s</td></tr>
+<tr><th scope="row">6 and 2 cards</th><td>0.05 s</td><td>125.00 s</td><td>247 s</td></tr>
+<tr><th scope="row">5 and 3 cards</th><td>0.06 s</td><td>78.06 s</td><td>160 s</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Separate cards protect the neighbours almost completely, and their TTFT stays as it was without the burst. But with two cards the analysis of the outage takes three times as long, although the other six cards are lightly loaded. A shared fleet gives free places to whoever has a queue, while a divided one leaves them empty. <a href="#s-17-3" data-secref="17.3">Section 17.3</a> shows how such a loss of utilisation affects the price of a token.</p>
+
+<p data-level="3">Orion therefore starts with a shared fleet, counters, quotas and a salt for each unit. Separate replicas are needed when a contract or a law forbids processing the data of a unit in one process with the data of others. Performance alone does not require such a decision.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details><summary>A router uses virtual counters, but during a burst from one unit the TTFT of the others still grows to tens of seconds. At each vLLM replica 40 requests are waiting. What is the cause?</summary><div class="ans"><p>The router hands requests to the replicas too early. In the queue of vLLM they are served in order of arrival, and the counters no longer affect them. The number of requests the router passes to a replica has to be limited, so that the waiting takes place in the router's own queues.</p></div></details>
+<details><summary>Five adapters of rank 16 run on a vLLM server with default settings. The card is lightly loaded, but requests often wait. What should be changed, and how much memory will it take?</summary><div class="ans"><p>By default a batch can contain only one adapter. The value of <code>--max-loras</code> should be raised to 5 and <code>--max-cpu-loras</code> should be no smaller. Five slots of rank 16 will take <data data-kind="computed" data-ref="lora_slots">436 MB</data>, which is <data data-kind="computed" data-ref="lora_slots">3.4%</data> of the space set aside for the KV cache.</p></div></details>
+<details><summary>Home internet halved its load, and the bill of enterprise rose although its usage is unchanged. By which rule is idle time divided, and how can this be avoided?</summary><div class="ans"><p>Idle time is divided in proportion to usage. When one unit uses less, the shares of the others grow, and so does their part of the idle time. If idle time is divided by shares ordered in advance, the bill of enterprise depends only on its own usage and on a small change in the total idle time.</p></div></details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>With one queue a burst of 400 logs raised the mean TTFT of consumer from <data data-kind="computed" data-ref="naive_fifo">0.05 s</data> to <data data-kind="computed" data-ref="naive_fifo">31.0 s</data>. With virtual counters it did not exceed <data data-kind="computed" data-ref="fair_scheduler">0.96 s</data> for any of the four other units.</li>
+<li>Fairness is measured in card time. For Qwen3 8B on an L4 an answer token costs as much as 45 prompt tokens.</li>
+<li>A quota that reserves <code>max_tokens</code> stops a burst at admission. Charging after the answer notices it when the fleet is already busy.</li>
+<li>There should be at least as many slots as adapters needed at the same time. An adapter of rank 16 for Qwen3 8B takes <data data-kind="computed" data-ref="lora_slots">87.3 MB</data>.</li>
+<li>A bill consists of usage and idle time. The rule for idle time has to be written down, and the bills must add up to the price of the fleet.</li>
+<li>One process has no security boundary between tenants. Only separate replicas provide one.</li>
+</ul>
+<p class="seealso"><b>See also</b> <a href="#s-6-8" data-secref="6.8">Section 6.8: queue order and starvation</a> <a href="#s-7-7" data-secref="7.7">Section 7.7: tenant isolation and the hash salt</a> <a href="#s-11-2" data-secref="11.2">Section 11.2: cache-aware routing</a> <a href="#s-16-2" data-secref="16.2">Section 16.2: the trust boundaries of a model server</a> <a href="#s-17-3" data-secref="17.3">Section 17.3: card utilisation as the main multiplier of cost</a></p>
+</div>
+</section>

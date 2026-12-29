@@ -1,0 +1,53 @@
+# Kubernetes 1.38. Пространство имён model содержит только сервер модели.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: model
+spec:
+  podSelector: {}                 # все поды пространства имён
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:      # оба условия в одном элементе списка, поэтому нужны оба
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: metrics-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: metrics-collector
+      ports:
+        - protocol: TCP
+          port: 8000              # тот же порт, что у API: пути политика не различает

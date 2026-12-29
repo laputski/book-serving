@@ -1,0 +1,782 @@
+<!-- ────────────────────────── CHAPTER 9 ────────────────────────── -->
+<section class="chapter" id="ch-9">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter nine</p>
+    <span class="strata" role="img" aria-label="Layers B and D: the model, the KV cache and memory">
+      <i></i><i data-s="B"></i><i></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-9"><span class="num">9</span>Quantisation and quality checks</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>calculate which model fits a card, and in which format;</li>
+<li>explain how the scale, the zero point and the size of a group determine the quantisation error;</li>
+<li>choose a format of the weights and of the cache for your card and your server;</li>
+<li>write a quantisation recipe from which the same weights can be produced again;</li>
+<li>build a paired quality check and work out how many tasks it needs.</li>
+</ul>
+</div>
+
+<h3 id="s-9-1"><span class="num">9.1</span>The task: a model for a 24 GiB card</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Case CF6 · Helix Manufacturing</a></span>
+  <span class="tag">24 GiB L4 cards</span>
+  <span class="tag">a larger model</span>
+  <span class="tag">no outside network</span>
+  <span>a maker of hydraulic assemblies</span>
+</div>
+
+<p>At the isolated Helix plants an L4 card runs Qwen3 8B with weights in FP8 (eight-bit floating point). According to <a href="#s-2-5" data-secref="2.5">Section 2.5</a> it holds 24 requests of average length. Helix wants more from the same cards and is considering two ways to get it. One raises the number of simultaneous requests, the other makes room for a larger model. The answer still has to start in under <data data-kind="required" data-ref="CF6">2 s</data> in 95% of cases.</p>
+
+<p>Either way less memory must be used, so we look at weights in INT4 (four-bit integer). Besides Qwen3 8B the calculation covers two models of the same family. Qwen3 14B has the same structure and is almost twice as large.<a class="src" data-source="qwen3-14b-config" href="https://huggingface.co/Qwen/Qwen3-14B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 14B, config.json</a> Qwen3 30B-A3B is a mixture-of-experts model (MoE). Each of its layers has 128 experts, which are small separate networks, and eight of them process any given token.<a class="src" data-source="qwen3-30b-config" href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 30B-A3B, config.json</a></p>
+
+<p>The table comes from the listing <code>format_memory.py</code> in Section 9.3. It shows the weights, the number of 3,500-token requests with a 16-bit KV cache (key-value cache) and the prefill time for 3,200 tokens. The last column gives the decode limit in tokens per second for a lone request and for each request at full load.</p>
+
+<div class="tw" data-kind="computed" data-ref="format_memory"><table>
+<thead><tr><th>Model</th><th>Weights</th><th>Requests</th><th>Prefill</th><th>Decode</th></tr></thead>
+<tbody>
+<tr><th scope="row">Qwen3 8B, FP8</th><td>8.8 GiB</td><td>24</td><td>0.20 s</td><td>35 and 15</td></tr>
+<tr><th scope="row">Qwen3 8B, INT4</th><td>5.7 GiB</td><td>30</td><td>0.39 s</td><td>56 and 15</td></tr>
+<tr><th scope="row">Qwen3 14B, FP8</th><td>15.2 GiB</td><td>10</td><td>0.37 s</td><td>20 and 15</td></tr>
+<tr><th scope="row">Qwen3 14B, INT4</th><td>9.2 GiB</td><td>21</td><td>0.73 s</td><td>34 and 15</td></tr>
+<tr><th scope="row">Qwen3 30B-A3B, INT4</th><td>15.5 GiB</td><td>15</td><td>0.18 s</td><td>127 and 20</td></tr>
+</tbody></table></div>
+
+<p>Four-bit weights give Qwen3 8B only six more requests and double its prefill time. By default vLLM runs such weights with 16-bit activations. The Humming kernels can also quantise the activations to eight bits, but that is another scheme, W4A8, and it needs a quality check of its own.<a class="src" data-source="vllm-marlin" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantization</a> In FP16 (sixteen-bit floating point) an L4 performs <data data-kind="cited" data-ref="nvidia-l4-fp16">121 trillion</data> operations per second, half of its FP8 rate.<a class="src" data-source="nvidia-l4-fp16" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA, Ada GPU Architecture, Appendix D</a> For the same reason Qwen3 14B in INT4 can process only two prompts in two seconds.</p>
+
+<p>Our candidate is Qwen3 30B-A3B in INT4. In FP8 its weights take at least <data data-kind="computed" data-ref="format_memory">29.0 GiB</data> and do not fit the card. In INT4 they leave <data data-kind="computed" data-ref="format_memory">5.04 GiB</data> for the cache. The model has almost four times as many parameters as Qwen3 8B, but only a tenth of them take part in computing any one token, so prefill does not slow down.</p>
+
+<p>Fifteen places are enough for a plant. In <a href="#s-4-1" data-secref="4.1">Section 4.1</a> we assumed that a plant sends <data data-kind="computed" data-ref="ch-4/workload_fit">0.15 requests/s</data>. An answer of 300 tokens takes <data data-kind="computed" data-ref="format_memory">15 s</data> at full load, so on average 2.3 requests are in progress at once. The card has six times as many places, which is enough even if the start of a shift brings several times the usual flow.</p>
+
+<p>The speeds in the table are upper bounds of the kind derived in <a href="#s-1-4" data-secref="1.4">Section 1.4</a>. For the model with experts we also assumed that requests choose experts uniformly at random. The load test of <a href="#ch-3" data-secref="3">Chapter 3</a> will show the real speed. A calculation of memory leaves one question open, which is whether the answers of the INT4 model are still good enough.</p>
+
+<h3 id="s-9-2"><span class="num">9.2</span>How weights are quantised</h3>
+
+<p>Quantisation replaces each number with an integer of few bits and stores a multiplier that restores the original magnitude. The difference between the original and the restored number is the quantisation error. Four decisions determine it.</p>
+
+<dl class="def">
+<dt>Scale</dt>
+<dd>The multiplier applied to the integer when the value is restored. It equals the step between neighbouring levels. It is usually chosen so that the value of largest magnitude lands on the outermost level.</dd>
+<dt>Zero point</dt>
+<dd>The integer that stands for zero. In symmetric quantisation it is zero itself. In asymmetric quantisation it is shifted so that the levels cover the range from the smallest value to the largest.</dd>
+<dt>Granularity</dt>
+<dd>The number of values that share a scale. There may be one scale for the whole tensor, one per channel, which is a row of the matrix, or one per group of neighbouring weights in a row, for example 128 of them.</dd>
+<dt>Rounding</dt>
+<dd>The simplest way takes the nearest level for each weight on its own. The methods described below also consider how the error of a weight changes the output of the layer.</dd>
+</dl>
+
+<p>One scale for a whole tensor suits four bits badly. There are only sixteen levels, and a single large value stretches the step for all the others.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to choose the scale">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="0">
+      <figcaption><span class="file">naive_quantisation.py</span></figcaption>
+      <pre><code>"""The naive approach: one scale for the whole tensor, four bits per weight."""
+import random
+
+
+def quantise(weights: list[float], bits: int = 4) -&gt; tuple[list[int], float]:
+    top = 2 ** (bits - 1) - 1                         # 7 for four bits
+    scale = max(abs(w) for w in weights) / top
+    return [round(w / scale) for w in weights], scale
+
+
+def report(name: str, weights: list[float], ordinary: int) -&gt; int:
+    levels, scale = quantise(weights)
+    zeros = sum(q == 0 for q in levels[:ordinary])
+    print(f"{name}: scale {scale:.4f}, zeros {zeros} of {ordinary}, "
+          f"levels in use {len(set(levels[:ordinary]))}")
+    return zeros
+
+
+if __name__ == "__main__":
+    rng = random.Random(9)
+    tensor = [rng.gauss(0, 0.02) for _ in range(1_024)]
+    report("no outlier", tensor, 1_024)
+    lost = report("one outlier", tensor + [1.2], 1_024)
+    assert lost == 1_024                              # every ordinary weight has become zero</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="26">
+      <figcaption><span class="file">quantise_weights.py</span></figcaption>
+      <pre><code>"""Scale, zero point and granularity: the error of quantisation on synthetic weights."""
+import random
+from collections.abc import Iterable
+from math import sqrt
+
+Matrix = list[list[float]]
+
+
+def round_trip(values: list[float], bits: int, symmetric: bool = True) -&gt; list[float]:
+    """Quantise with one scale and restore: what the model computes with afterwards."""
+    if symmetric:
+        low, high = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+        scale, zero = max(abs(v) for v in values) / high, 0
+    else:
+        low, high = 0, 2**bits - 1
+        bottom, top = min(0.0, *values), max(0.0, *values)
+        scale = (top - bottom) / high
+        zero = round(-bottom / scale)                 # the integer that stands for 0.0
+    return [(min(high, max(low, round(v / scale) + zero)) - zero) * scale for v in values]
+
+
+def by_group(row: list[float], size: int, bits: int, symmetric: bool = True) -&gt; list[float]:
+    pieces = (round_trip(row[i:i + size], bits, symmetric) for i in range(0, len(row), size))
+    return [v for piece in pieces for v in piece]
+
+
+def error(before: Iterable[float], after: Iterable[float]) -&gt; float:
+    """Root-mean-square error as a share of the root-mean-square value."""
+    pairs = list(zip(before, after, strict=True))
+    return sqrt(sum((a - b) ** 2 for a, b in pairs) / sum(a * a for a, _ in pairs))
+
+
+def flat(matrix: Matrix) -&gt; list[float]:
+    return [v for row in matrix for v in row]
+
+
+def synthetic(rng: random.Random) -&gt; Matrix:
+    """64 output channels of 1,024 weights, unequal spread, one outlier per 1,000 weights."""
+    spread = [0.01 * 4 ** rng.random() for _ in range(64)]
+    return [[rng.gauss(0, s) * (8 if rng.random() &lt; 0.001 else 1) for _ in range(1_024)] for s in spread]
+
+
+if __name__ == "__main__":
+    rng = random.Random(9)
+    w = synthetic(rng)
+    results = {}
+    for bits in (8, 4):
+        size = len(w) * len(w[0])
+        results["tensor", bits] = error(flat(w), round_trip(flat(w), bits)), bits + 16 / size
+        results["channel", bits] = error(flat(w), flat([round_trip(r, bits) for r in w])), bits + 16 / 1_024
+        for group in (128, 32):
+            restored = flat([by_group(r, group, bits) for r in w])
+            results[f"group {group}", bits] = error(flat(w), restored), bits + 16 / group
+    for (name, bits), (e, cost) in results.items():
+        print(f"{bits} bits, {name}: error {e:.1%}, {cost:.3f} bits per weight")
+
+    skewed = [abs(rng.gauss(0, 1)) for _ in range(4_096)]   # one-sided values
+    for symmetric in (True, False):
+        loss = error(skewed, round_trip(skewed, 4, symmetric))
+        print(f"one-sided, symmetric scale {symmetric}: error {loss:.1%}")
+
+    others = [rng.gauss(0, 0.02) for _ in range(127)]
+    for largest in (0.05, 0.1, 0.2, 0.4):             # the largest value of the group
+        restored = round_trip([*others, largest], 4)[:127]
+        print(f"largest {largest}: step {largest / 7:.4f}, "
+              f"error of the other 127 {error(others, restored):.0%}")
+
+    errors = [results[name, 4][0] for name in ("tensor", "channel", "group 128", "group 32")]
+    assert errors == sorted(errors, reverse=True)     # a smaller group gives a smaller error</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="scale, zero = max(abs(v)">line 13</span><p>In symmetric quantisation the value of largest magnitude sets the scale, and the zero point is zero.</p></div>
+        <div><span class="at" data-anchor="zero = round(-bottom / scale)">line 18</span><p>In asymmetric quantisation the levels cover the range from the smallest value to the largest, and zero needs an integer of its own.</p></div>
+        <div><span class="at" data-anchor="pieces = (round_trip(row[i:i + size]">line 23</span><p>Each group of a row gets its own scale, so an outlier harms only its neighbours in the group.</p></div>
+        <div><span class="at" data-anchor="error(flat(w), restored), bits + 16 / group">line 53</span><p>A scale is stored in 16 bits. The smaller the group, the more bits each weight costs.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>In the naive version the outlier made the scale 17 times larger, and all 1,024 ordinary weights became zero. Without the outlier the same weights use 14 levels.</p>
+    <p>The considered version stores a scale for each group. An outlier still enlarges the step, but only within its own group. The price is memory: the scale of a group of 128 weights adds an eighth of a bit to each weight.</p>
+  </div>
+</div>
+
+<p>The listing <code>quantise_weights.py</code> creates a matrix of 64 channels with unequal spread and rare outliers. The error in the table is a percentage of the root-mean-square value of the weights. The numbers belong to a synthetic matrix and show only the order of the options.</p>
+
+<div class="tw" data-kind="computed" data-ref="quantise_weights"><table>
+<thead><tr><th>One scale for</th><th>8 bits</th><th>4 bits</th><th>Bits per weight</th></tr></thead>
+<tbody>
+<tr><th scope="row">the whole tensor</th><td>5.8%</td><td>78.3%</td><td>4.000</td></tr>
+<tr><th scope="row">a channel of 1,024 weights</th><td>2.0%</td><td>36.4%</td><td>4.016</td></tr>
+<tr><th scope="row">a group of 128 weights</th><td>1.0%</td><td>17.4%</td><td>4.125</td></tr>
+<tr><th scope="row">a group of 32 weights</th><td>0.6%</td><td>11.4%</td><td>4.500</td></tr>
+</tbody></table></div>
+
+<p>The last column refers to four bits. Eight bits with a scale per channel give a smaller error than four bits with the smallest group. This is why a scale per channel is usually enough for eight-bit formats, while four-bit formats divide a row into groups. A zero point helps when the values lie on one side of zero. For such values it reduces the error from <data data-kind="computed" data-ref="quantise_weights">14.8%</data> to <data data-kind="computed" data-ref="quantise_weights">6.8%</data>.</p>
+
+<p>Either the weights alone are quantised, or the weights and the activations together. The notation W4A16 means four-bit weights with 16-bit activations, and W8A8 means eight bits for both. The first saves memory while the arithmetic stays 16-bit. The second also speeds up prefill if the card can compute in eight bits. The scale of the activations is static when it is found in advance from sample texts, and dynamic when the server computes it for each token at run time.</p>
+
+<p>Three methods reduce the error further than plain rounding does. Each needs sample texts on which the activations are recorded.</p>
+
+<dl class="def">
+<dt>GPTQ</dt>
+<dd>It quantises the weights of a layer in turn and corrects those not yet processed so that the output of the layer changes as little as possible. For this it uses approximate second derivatives.<a class="src" data-source="gptq" href="https://arxiv.org/abs/2210.17323" target="_blank" rel="noreferrer">Frantar et al., GPTQ, 2022</a></dd>
+<dt>AWQ</dt>
+<dd>It uses the activations to find the channels that matter most for the output and enlarges their weights before rounding. An inverse multiplier preserves the result of the layer.<a class="src" data-source="awq" href="https://arxiv.org/abs/2306.00978" target="_blank" rel="noreferrer">Lin et al., AWQ, 2023</a></dd>
+<dt>SmoothQuant</dt>
+<dd>It prepares a model for eight-bit activations. An equivalent transformation moves the spread from the activations into the weights, because weights are easier to quantise.<a class="src" data-source="smoothquant" href="https://arxiv.org/abs/2211.10438" target="_blank" rel="noreferrer">Xiao et al., SmoothQuant, 2022</a></dd>
+</dl>
+
+<h3 id="s-9-3"><span class="num">9.3</span>Formats of the weights and the cache</h3>
+
+<p>A format determines how many bits a weight takes together with its share of the scale. The number formats E4M3 and FP4 (four-bit floating point) are described in <a href="#s-4-7" data-secref="4.7">Section 4.7</a>. Here we compare how they are stored and how much memory they leave for the cache of Qwen3 8B. The number of requests assumes a 16-bit cache.</p>
+
+<div class="tw" data-kind="computed" data-ref="format_memory"><table>
+<thead><tr><th>Format</th><th>One scale for</th><th>Bits per weight</th><th>Weights</th><th>Requests</th></tr></thead>
+<tbody>
+<tr><th scope="row">FP8</th><td>a channel</td><td>8</td><td>8.79 GiB</td><td>24</td></tr>
+<tr><th scope="row">INT8</th><td>a channel</td><td>8</td><td>8.79 GiB</td><td>24</td></tr>
+<tr><th scope="row">INT4</th><td>128 weights, 16 bits</td><td>4.125</td><td>5.65 GiB</td><td>30</td></tr>
+<tr><th scope="row">NVFP4</th><td>16 weights, 8 bits</td><td>4.5</td><td>5.96 GiB</td><td>30</td></tr>
+<tr><th scope="row">MXFP4</th><td>32 weights, 8 bits</td><td>4.25</td><td>5.76 GiB</td><td>30</td></tr>
+<tr><th scope="row">Q8_0</th><td>32 weights, 16 bits</td><td>8.5</td><td>8.11 GiB</td><td>25</td></tr>
+<tr><th scope="row">Q4_K_M</th><td>two levels</td><td>4.91</td><td>4.68 GiB</td><td>32</td></tr>
+</tbody></table></div>
+
+<p>INT8 (eight-bit integer) takes as much memory as FP8. Groups of 128 weights in INT4 follow the W4A16 scheme of the compressed-tensors library, which llm-compressor uses.<a class="src" data-source="compressed-tensors-schemes" href="https://github.com/vllm-project/compressed-tensors/blob/0.21.0/src/compressed_tensors/quantization/quant_scheme.py" target="_blank" rel="noreferrer">compressed-tensors 0.21.0, quant_scheme.py</a> In the first five rows the embedding matrix and the output matrix stay in 16 bits. GGUF files quantise these as well, so Q8_0 is smaller than FP8 even though it spends more bits per weight.</p>
+
+<p>GGUF files consist of blocks whose layout is defined in the source code of llama.cpp. A Q8_0 block holds 32 eight-bit numbers and one 16-bit scale. A Q4_K block holds 256 four-bit numbers divided into eight parts. Each part has a six-bit scale and a six-bit minimum, and the block as a whole has two 16-bit multipliers for them.<a class="src" data-source="ggml-blocks" href="https://github.com/ggml-org/llama.cpp/blob/b13793/ggml/src/ggml-common.h" target="_blank" rel="noreferrer">llama.cpp b13793, ggml-common.h</a> The name Q4_K_M denotes a mixture. Most matrices are stored in Q4_K, while in about half of the layers the value matrices of attention and the output matrices of the feed-forward networks are stored in the six-bit Q6_K.<a class="src" data-source="llama-quant" href="https://github.com/ggml-org/llama.cpp/blob/b13793/src/llama-quant.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, llama-quant.cpp</a> A parameter therefore takes 4.91 bits on average.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="format_memory">
+<svg viewBox="0 0 880 304" role="img" aria-label="Bars for Qwen3 8B in five combinations of formats: weights take from 15.26 GiB in BF16 to 4.68 GiB in Q4_K_M, the cache of one request shrinks only with an eight-bit cache, and the bytes read per step follow the weights" xmlns="http://www.w3.org/2000/svg">
+  <text x="210" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Weights in memory</text>
+  <text x="450" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Cache of one request</text>
+  <text x="640" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Read per step</text>
+  <text x="210" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">8.19 billion parameters</text>
+  <text x="450" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">3,500 tokens</text>
+  <text x="640" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">weights and cache, one request</text>
+  <text x="196" y="71" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">BF16</text>
+  <text x="196" y="86" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16-bit cache</text>
+  <rect x="210" y="58" width="146.5" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="362.5" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">15.26 GiB</text>
+  <rect x="450" y="58" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0.48 GiB</text>
+  <rect x="640" y="58" width="145.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="785.3" y="58" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="796" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">15.63 GB</text>
+  <text x="196" y="115" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">FP8</text>
+  <text x="196" y="130" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16-bit cache</text>
+  <rect x="210" y="102" width="84.4" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="300.4" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8.79 GiB</text>
+  <rect x="450" y="102" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0.48 GiB</text>
+  <rect x="640" y="102" width="78.6" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="718.6" y="102" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="729.4" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8.68 GB</text>
+  <text x="196" y="159" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">FP8</text>
+  <text x="196" y="174" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">8-bit cache</text>
+  <rect x="210" y="146" width="84.4" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="300.4" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8.79 GiB</text>
+  <rect x="450" y="146" width="41.1" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="497.1" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0.24 GiB</text>
+  <rect x="640" y="146" width="78.6" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="718.6" y="146" width="2.4" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="727" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8.44 GB</text>
+  <text x="196" y="203" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">INT4</text>
+  <text x="196" y="218" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16-bit cache</text>
+  <rect x="210" y="190" width="54.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="270.3" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5.65 GiB</text>
+  <rect x="450" y="190" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0.48 GiB</text>
+  <rect x="640" y="190" width="46.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="686.3" y="190" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="697.1" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5.32 GB</text>
+  <text x="196" y="247" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Q4_K_M</text>
+  <text x="196" y="262" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16-bit cache</text>
+  <rect x="210" y="234" width="45.0" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="261" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">4.68 GiB</text>
+  <rect x="450" y="234" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0.48 GiB</text>
+  <rect x="640" y="234" width="44.8" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="684.8" y="234" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="695.6" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5.17 GB</text>
+  <rect x="210" y="282" width="12" height="12" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="228" y="292" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">weights</text>
+  <rect x="290" y="282" width="12" height="12" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="308" y="292" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">KV cache</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The format of the weights reduces the memory they take and the bytes read per decode step but leaves the cache of a request unchanged. An eight-bit cache halves the memory of a request and hardly changes what a lone request reads.</figcaption>
+</figure>
+
+<p>The top row of the diagram is BF16 (sixteen-bit floating point with a wide range), the format in which the original weights are published. The format of the weights reduces the memory they occupy and the bytes that decode reads at every step. The cache does not depend on it. Prefill time is determined by arithmetic, so it depends on the format in which the card computes. On the Ada generation four-bit weights with 16-bit activations do not speed prefill up, and compared with FP8 they make it twice as slow. Among NVIDIA cards, the Blackwell and Rubin generations can compute in NVFP4 and MXFP4, so on an L4 these formats only save memory.</p>
+
+<div class="warn"><b>Common mistake</b>Running a W4A4 checkpoint on a card that cannot compute in FP4 and expecting the advertised speed. By default vLLM keeps the four-bit weights, uses 16-bit activations and reports this in a log warning. The variable <code>VLLM_STRICT_QUANT_SCHEME=1</code> forbids the substitution.<a class="src" data-source="vllm-marlin" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantization</a></div>
+
+<h4>Quantising the cache</h4>
+
+<p>When the aim is more places for requests, the cache is the thing to quantise. With an FP8 cache the card holds 48 requests to Qwen3 8B, whereas moving the weights to INT4 gives only 30. All three servers keep the cache in 16 bits unless told otherwise. The exceptions are models for which the server or the checkpoint itself sets a lower precision.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Server</th><th>Option</th><th>Values</th><th>Restrictions</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td><code>--kv-cache-dtype</code></td><td>fp8_e4m3 (also called fp8), fp8_e5m2, nvfp4 and others</td><td>nvfp4 needs the Blackwell generation</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td><code>--kv-cache-dtype</code></td><td>fp8_e4m3, fp8_e5m2, mxfp8, nvfp4, fp4_mx_block16</td><td>the four-bit options are experimental</td></tr>
+<tr><th scope="row">llama.cpp b13793</th><td><code>--cache-type-k</code>, <code>--cache-type-v</code></td><td>f16, bf16, f8_e4m3, q8_0, q4_0 and others</td><td>quantised values (V) need Flash Attention</td></tr>
+</tbody></table></div>
+
+<p>A cache in FP8 needs a scale. If none is given, vLLM and SGLang set it to 1. vLLM recommends finding the scales from sample texts with llm-compressor and keeping sensitive layers at their original precision with <code>--kv-cache-dtype-skip-layers</code>.<a class="src" data-source="vllm-quantized-kv" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/quantized_kvcache/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantized KV Cache</a> SGLang takes a file of scales through <code>--quantization-param-path</code>, and its documentation warns of accuracy problems without one.<a class="src" data-source="sglang-kv-dtype" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> It also warns that the server may become much slower if its attention code cannot read the compressed cache directly.<a class="src" data-source="sglang-quantized-kv" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/quantized_kv_cache.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Quantized KV Cache</a> In llama.cpp the types of the keys and of the values are set separately.<a class="src" data-source="llama-cache-type" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>For Helix we leave the cache of the candidate in 16 bits. Fifteen places are enough, and an eight-bit cache would be a second change that could make the answers worse. If places run short, it raises their number to 31, and that configuration is checked separately.</p>
+
+<figure class="code" data-fold="26">
+  <figcaption><span class="file">format_memory.py</span></figcaption>
+  <pre><code>"""What each format takes on a 24 GiB card: weights, cache, bytes read, sequences."""
+from dataclasses import dataclass
+from math import ceil
+
+GIB = 2**30
+ROOM = (24 * 0.92 - 1.5) * GIB                        # Chapter 2: share 0.92, buffers 1.5 GiB
+REQUEST = ceil(3_500 / 64) * 64                       # tokens of one Helix request in whole blocks
+BANDWIDTH, FP8_RATE, FP16_RATE = 300e9, 242e12, 121e12        # NVIDIA L4
+ARRIVING = 48_000 / 11 / (8 * 3_600)                  # requests per second at one plant, Chapter 4
+
+
+def bits_with_scale(bits: int, scale_bits: int, group: int) -&gt; float:
+    return bits + scale_bits / group
+
+
+GROUP = 128                                           # weights that share a scale in the W4A16 scheme
+INT4 = bits_with_scale(4, 16, GROUP)
+FORMATS = {"BF16": 16.0, "FP8": 8.0, "INT8": 8.0, "INT4": INT4,
+           "NVFP4": bits_with_scale(4, 8, 16), "MXFP4": bits_with_scale(4, 8, 32)}
+BLOCKS = {"Q8_0": (32 * 8 + 16) / 32, "Q4_K": (256 * 4 + 12 * 8 + 2 * 16) / 256,
+          "Q6_K": (256 * 6 + 16 * 8 + 16) / 256}
+# GGUF files of Qwen3 8B: bytes in memory, and bytes without the embedding table (Chapter 1)
+GGUF: dict[str, tuple[float, float]] = {
+    "Q8_0": (8_709_518_112, 8_042_336_256), "Q4_K_M": (5_027_783_488, 4_671_766_528),
+}
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    converted: int                                    # parameters stored in the new format
+    kept: int                                         # parameters left in 16 bits
+    head: int                                         # output matrix, read at every step
+    cache: int                                        # bytes of 16-bit cache per token
+    attention: int                                    # operations per pair of tokens
+    experts: int = 0                                  # parameters of the experts within converted
+
+    def weights(self, bits: float) -&gt; float:
+        return self.converted * bits / 8 + self.kept * 2
+
+    def read(self, bits: float, sequences: int = 1) -&gt; float:
+        """Weight bytes per step; each sequence picks 8 experts of 128 at random."""
+        touched = 1 - (1 - 8 / 128) ** sequences
+        return (self.converted - self.experts * (1 - touched)) * bits / 8 + self.head * 2
+
+    def prefill(self, tokens: int, rate: float) -&gt; float:
+        active = self.converted - self.experts * (1 - 8 / 128)
+        return (2 * active * tokens + 2 * self.head + self.attention * tokens * (tokens + 1) / 2) / rate
+
+
+QWEN_8B = Model("Qwen3 8B", 6_945_767_424, 1_244_967_936, 4_096 * 151_936, 147_456, 4 * 36 * 32 * 128)
+QWEN_14B = Model("Qwen3 14B", 13_212_057_600, 1_556_249_600, 5_120 * 151_936, 163_840, 4 * 40 * 40 * 128)
+QWEN_30B = Model("Qwen3 30B-A3B", 29_896_998_912, 635_123_712, 2_048 * 151_936, 98_304, 4 * 48 * 32 * 128,
+                 experts=48 * 128 * 3 * 2_048 * 768)
+
+
+def sequences(weights: float, cache: int, bits: int = 16) -&gt; int:
+    return max(0, int((ROOM - weights) // (REQUEST * cache * bits / 16)))
+
+
+def main() -&gt; None:
+    listed = ", ".join(f"{k} {v:g}" for k, v in (FORMATS | BLOCKS).items())
+    print(f"bits per weight: {listed}; INT4 group: {GROUP}")
+    rows = {k: (QWEN_8B.weights(b), QWEN_8B.read(b)) for k, b in FORMATS.items()} | GGUF
+    for name, (weights, read) in rows.items():
+        full, half = (sequences(weights, QWEN_8B.cache, bits) for bits in (16, 8))
+        step, step8 = ((read + 3_350 * QWEN_8B.cache / k) / 1e9 for k in (1, 2))
+        print(f"{name}: weights {weights / GIB:.2f} GiB, left {(ROOM - weights) / GIB:.2f} GiB, "
+              f"sequences {full} and {half}, "
+              f"read per step {step:.2f} and {step8:.2f} GB")
+    for bits in (16, 8):
+        print(f"cache {bits} bits: {REQUEST * QWEN_8B.cache * bits / 16 / GIB:.2f} GiB per request")
+
+    loads = [(m, label, rate) for m in (QWEN_8B, QWEN_14B, QWEN_30B)
+             for label, rate in (("FP8", FP8_RATE), ("INT4", FP16_RATE))]
+    for model, label, rate in loads:
+        weights = model.weights(FORMATS[label])
+        n = sequences(weights, model.cache)
+        prefill = model.prefill(3_200, rate)
+        line = f"{model.name} {label}: weights {weights / GIB:.1f} GiB, sequences {n}"
+        if n:
+            alone, shared = (BANDWIDTH / (model.read(FORMATS[label], k) + k * 3_350 * model.cache) for k in (1, n))
+            line += (f", prefill {prefill:.2f} s, {int(2 / prefill)} in 2 s, "
+                     f"decode {alone:.0f} and {shared:.0f} tokens/s")
+        print(line)
+    print(f"Qwen3 30B-A3B: BF16 {QWEN_30B.weights(16) / GIB:.1f} GiB, "
+          f"cache {QWEN_30B.cache / 1024:.0f} KiB per token, "
+          f"INT4 leaves {(ROOM - QWEN_30B.weights(INT4)) / GIB:.2f} GiB, "
+          f"sequences with an 8-bit cache: "
+          f"{sequences(QWEN_30B.weights(INT4), QWEN_30B.cache, 8)}")
+    seconds = (QWEN_30B.read(INT4, 15) + 15 * 3_350 * QWEN_30B.cache) / BANDWIDTH
+    print(f"answer of 300 tokens at full load: {300 * seconds:.0f} s, "
+          f"requests in progress: {ARRIVING * 300 * seconds:.1f}")
+    print("bits per parameter, whole file: " + ", ".join(
+        f"{k} {size * 8 / (QWEN_8B.converted + QWEN_8B.kept):.2f}" for k, (size, _) in GGUF.items()))
+    q4, q8 = (3_350 * QWEN_8B.cache + GGUF[k][1] for k in ("Q4_K_M", "Q8_0"))
+    print(f"Q4_K_M and Q8_0: file ratio {GGUF['Q8_0'][0] / GGUF['Q4_K_M'][0]:.2f}, "
+          f"read ratio {q8 / q4:.2f}")
+    assert sequences(QWEN_8B.weights(8), QWEN_8B.cache) == 24          # the answer of Chapter 2
+    assert sequences(QWEN_30B.weights(8), QWEN_30B.cache) == 0         # FP8 does not fit the card
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="return bits + scale_bits / group">line 13</span><p>The scale is stored next to the weights, and its bits are shared by the whole group.</p></div>
+    <div><span class="at" data-anchor="return self.converted * bits / 8 + self.kept * 2">line 39</span><p>The embeddings, the output matrix, the norms and the router of the experts stay in 16 bits, which is two bytes per parameter.</p></div>
+    <div><span class="at" data-anchor="touched = 1 - (1 - 8 / 128)">line 43</span><p>One request reads the weights of 8 experts out of 128. The more requests in the batch, the more experts have to be read per step.</p></div>
+    <div><span class="at" data-anchor="assert sequences(QWEN_8B.weights(8)">line 99</span><p>The assertion ties the listing to Chapter 2: for FP8 it must give the same 24 requests.</p></div>
+  </div>
+</figure>
+
+<h3 id="s-9-4"><span class="num">9.4</span>The quantisation recipe</h3>
+
+<p>A recipe records every decision that shapes the quantised weights. The llm-compressor tool reads it from a YAML file, applies it to the original model and saves weights that vLLM can load. The recipe for the Helix candidate sets the GPTQ method, the W4A16 scheme with symmetric groups of 128 weights and the list of excluded layers.</p>
+
+<p>The fields of the recipe match version 0.16.0.<a class="src" data-source="llmcompressor-gptq" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/src/llmcompressor/modifiers/gptq/base.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, gptq/base.py</a> We chose symmetric quantisation because of the server. The llm-compressor example for this very model notes that vLLM does not support asymmetric weights in models with experts.<a class="src" data-source="llmcompressor-qwen3-moe" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/examples/awq/qwen3_moe_example.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, qwen3_moe_example.py</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">recipe.yaml</span></figcaption>
+  <pre><code># Qwen3 30B-A3B for the Helix nodes: four-bit weights, 16-bit activations.
+# llm-compressor 0.16.0
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets: ["Linear"]
+      # the output matrix and the router of the experts stay in 16 bits
+      ignore: ["lm_head", "re:.*mlp.gate$"]
+      dampening_frac: 0.01
+      actorder: "weight"
+      config_groups:
+        group_0:
+          targets: ["Linear"]
+          weights:
+            num_bits: 4
+            type: "int"
+            symmetric: true
+            strategy: "group"
+            group_size: 128</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="GPTQModifier:">line 5</span><p>The name of the modifier selects the method. GPTQ requires calibration samples.</p></div>
+    <div><span class="at" data-anchor="ignore: [">line 8</span><p>The prefix <code>re:</code> marks a regular expression. It matches the router of the experts in every layer.</p></div>
+    <div><span class="at" data-anchor="actorder:">line 10</span><p>GPTQ processes the columns in order of importance. The order applies only during quantisation and does not slow the server.</p></div>
+    <div><span class="at" data-anchor="group_size: 128">line 19</span><p>One scale for 128 weights gives the 4.125 bits per weight calculated in Section 9.3.</p></div>
+  </div>
+</figure>
+
+<h4>Which layers are left alone</h4>
+
+<p>The output matrix (lm_head) turns the state of the last layer into token probabilities. An error there changes these probabilities directly, so the matrix is kept in 16 bits. The router of the experts, called gate in the weight files, decides which eight experts process a token. An error in it may send the token to other experts, and the authors of llm-compressor exclude it as sensitive to quantisation.<a class="src" data-source="llmcompressor-moe" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/examples/quantizing_moe/qwen_example.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, quantizing_moe</a> This costs almost no memory: the routers of all layers hold 12.6 million of the 30.5 billion parameters.</p>
+
+<h4>Calibration data</h4>
+
+<p>Calibration runs sample texts through the model and records the activations from which the method chooses scales and rounding. The llm-compressor documentation advises using data that resembles real requests and starting with 128–256 samples.<a class="src" data-source="llmcompressor-dataset" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/steps/choosing-dataset.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, choosing-dataset</a> The vLLM guide suggests 512 samples of 2,048 tokens.<a class="src" data-source="vllm-int4" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/llm_compressor/int4/" target="_blank" rel="noreferrer">vLLM 0.36.0, INT4 W4A16</a> A model with experts adds a difficulty, because a rarely chosen expert may not receive a single token. By default llm-compressor therefore sends all tokens to all experts during calibration.<a class="src" data-source="llmcompressor-oneshot" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/guides/entrypoints/oneshot.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, oneshot</a> FP8 weights with dynamic activations need no calibration.</p>
+
+<h4>What is recorded with the weights</h4>
+
+<p>Quantisation can be repeated only if all of its inputs are known. Five records are kept with the weights: the revision and hash of the original weights, the recipe file, the versions of llm-compressor and compressed-tensors, the calibration set with its revision and random seed, and the hash of the resulting weights. llm-compressor saves the quantisation parameters in config.json and puts the recipe next to it. Whoever runs the job records the rest. <a href="#s-16-3" data-secref="16.3">Section 16.3</a> explains how a signature confirms where weights came from.</p>
+
+<h4>Published quantised weights</h4>
+
+<p>Quantised weights of popular models have already been published. For Qwen3 30B-A3B there are FP8 and GPTQ INT4 versions from the authors of the model, NVFP4 from NVIDIA and W4A16 from Red Hat. The last was made with the same main parameters as our recipe and takes 16.7 GB.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a></p>
+
+<p>Published weights are a good choice when the source revision and the recipe are known, the format suits the card and the original model has not been fine-tuned. You quantise a model yourself if it has been fine-tuned, or if the published version failed the check on your own tasks. Helix starts with the published W4A16 weights and keeps its own recipe in case they are rejected. The licence terms of derived weights are covered in <a href="#s-16-4" data-secref="16.4">Section 16.4</a>. The quality check is required in both cases.</p>
+
+<h3 id="s-9-5"><span class="num">9.5</span>The quality gate</h3>
+
+<p>A quality gate releases a quantised model only if the loss of quality stays within a margin fixed in advance. General methods of evaluating models are described in <a href="https://fde.ragworld.org/#s-12-10" target="_blank" rel="noreferrer">Section 12.10 of Forward Deployed Engineering</a>. The task here is narrower: to find out whether the same model has become worse after quantisation.</p>
+
+<h4>Why one figure is not enough</h4>
+
+<p>Perplexity measures how confidently a model predicts the next token of ordinary text. It can stay almost the same when the abilities of the model have already suffered, as the authors of a task set for compressed models found.<a class="src" data-source="compressed-truth" href="https://arxiv.org/abs/2310.01382" target="_blank" rel="noreferrer">Jaiswal et al., Compressing LLMs, 2023</a></p>
+
+<p>An average over public benchmarks hides losses too. Red Hat published results for Qwen3 8B before and after conversion to INT4. The average over the first OpenLLM set rose from <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">64.21</data> to <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">64.64</data>. On the harder MMLU-Pro benchmark the same model fell from <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">34.57</data> to <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">25.71</data>.<a class="src" data-source="redhat-qwen3-8b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-8B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-quantized.w4a16</a> Our candidate loses little on MMLU, from <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">77.67</data> to <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">76.11</data>, but on the BBH reasoning set it drops from <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">34.81</data> to <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">28.12</data>.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a> These figures cannot tell us what will happen to explanations of rejected parts. That takes tasks from the plant itself.</p>
+
+<h4>Paired comparison</h4>
+
+<p>The original and the quantised model solve the same tasks. For each task we record whether each model answered correctly. Only the pairs that differ say anything about a loss: a task is lost if the original is right and the candidate is wrong, and gained in the opposite case. McNemar's exact test checks whether such a split into lost and gained tasks could have arisen by chance.<a class="src" data-source="contingencytables" href="https://github.com/cran/contingencytables/blob/master/R/McNemar_exact_cond_test_paired_2x2.R" target="_blank" rel="noreferrer">Fagerland et al., contingencytables, McNemar</a></p>
+
+<p>That test alone does not justify a release. If it finds no difference, there may simply have been too few tasks. We therefore calculate a confidence interval for the loss and compare its upper bound with the margin. Clinical trials use the same approach to show that a new drug is not inferior to an existing one (non-inferiority), and there too the margin is fixed before the trial.<a class="src" data-source="ich-e9" href="https://www.ema.europa.eu/en/documents/scientific-guideline/ich-e-9-statistical-principles-clinical-trials-step-5_en.pdf" target="_blank" rel="noreferrer">ICH E9, Section 3.3.2</a></p>
+
+<p>The gate makes one of three decisions. A candidate passes if the upper bound of the loss is within the margin in every category. It is rejected if a loss is proven or if a critical category is not confirmed. Otherwise more tasks are added.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 284" role="img" aria-label="A candidate passes from the recipe through start-up, paired tasks and the check of the tails to release; any check can reject it, which leads to a new recipe, and too little data leads to more tasks" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar9a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="14" y="92" width="148" height="60" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <text x="88" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Recipe</text>
+  <text x="88" y="137" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">recipe.yaml</text>
+  <path d="M163,122 L189,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="190" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="264" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Start-up</text>
+  <text x="264" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">format and memory</text>
+  <path d="M339,122 L365,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="366" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="440" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Paired tasks</text>
+  <text x="440" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">in every category</text>
+  <path d="M515,122 L541,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="542" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="616" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Tails</text>
+  <text x="616" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">loops, length, JSON</text>
+  <path d="M691,122 L717,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="718" y="92" width="148" height="60" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="792" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Release</text>
+  <text x="792" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">to some of the users</text>
+  <path d="M264,153 L264,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <path d="M440,153 L440,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <path d="M616,153 L616,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="190" y="214" width="500" height="56" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.6"/>
+  <text x="440" y="238" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Reject</text>
+  <text x="440" y="257" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">record the check, the category and the bound of the loss</text>
+  <path d="M189,242 L88,242 L88,153" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <text x="96" y="200" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">new recipe</text>
+  <path d="M478,91 L478,56 L402,56 L402,91" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar9a)"/>
+  <text x="440" y="44" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">too little data: add tasks</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> A candidate reaches release only after passing all three checks. A failure in any of them sends the work back to the recipe together with the recorded reason.</figcaption>
+</figure>
+
+<p>At start-up the server log shows whether the server accepted the intended format and took the calculated amount of memory. Release to some of the users is described in <a href="#s-14-4" data-secref="14.4">Section 14.4</a>.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">quality_gate.py</span></figcaption>
+  <pre><code>"""The quality gate: paired comparison of the original and the quantised model."""
+from dataclasses import dataclass
+from math import ceil, comb, sqrt
+from statistics import NormalDist
+
+Z95 = NormalDist().inv_cdf(0.95)                      # one-sided 95% bound
+
+
+@dataclass(frozen=True)
+class Paired:
+    category: str
+    tasks: int
+    lost: int                                         # the original is right, the candidate is wrong
+    gained: int                                       # the candidate is right, the original is wrong
+    margin: float                                     # the largest acceptable loss, a share of tasks
+    critical: bool = False
+
+
+def loss_bounds(p: Paired) -&gt; tuple[float, float]:
+    """Wald interval of the paired difference with the Bonett–Price adjustment."""
+    n = p.tasks + 2
+    lost, gained = (p.lost + 1) / n, (p.gained + 1) / n
+    half = Z95 * sqrt((lost + gained - (lost - gained) ** 2) / n)
+    return lost - gained - half, lost - gained + half
+
+
+def mcnemar(lost: int, gained: int) -&gt; float:
+    """Exact two-sided p-value: would a fair coin split the differing tasks like this?"""
+    n = lost + gained
+    return min(1.0, 2 * sum(comb(n, k) for k in range(min(lost, gained) + 1)) / 2**n)
+
+
+def decide(results: list[Paired]) -&gt; tuple[str, list[str]]:
+    verdict, reasons = "release", []
+    for p in results:
+        low, high = loss_bounds(p)
+        if high &lt;= p.margin:
+            continue
+        if low &gt; 0 or p.critical:                     # a proven loss, or an unproven critical category
+            verdict = "reject"
+        elif verdict == "release":
+            verdict = "collect more tasks"
+        reasons.append(f"{p.category}: loss up to {high:.1%}, allowed {p.margin:.0%}")
+    return verdict, reasons
+
+
+def tasks_for_margin(margin: float, differing: float, power: float = 0.8) -&gt; int:
+    """Tasks needed to confirm the margin when the true loss is zero."""
+    return ceil((Z95 + NormalDist().inv_cdf(power)) ** 2 * differing / margin**2)
+
+
+def power(tasks: int, lost: float, gained: float) -&gt; float:
+    """Probability that McNemar's test finds the loss at the 5% level."""
+    total, differing = 0.0, lost + gained
+    for n in range(tasks + 1):
+        p_n = comb(tasks, n) * differing**n * (1 - differing) ** (tasks - n)
+        if p_n &lt; 1e-12:
+            continue
+        for k in range(n // 2 + 1):                   # k tasks gained, n - k lost
+            if mcnemar(n - k, k) &gt; 0.05:
+                break
+            total += p_n * comb(n, k) * (gained / differing) ** k * (lost / differing) ** (n - k)
+    return total
+
+
+# Invented counts that show how the gate decides
+EXAMPLE = [Paired("reason for rejection", 600, 27, 24, 0.03),
+           Paired("long inspection log", 300, 19, 6, 0.03),
+           Paired("structured answer", 300, 4, 5, 0.03),
+           Paired("pressure safety", 300, 2, 1, 0.02, critical=True)]
+
+if __name__ == "__main__":
+    pooled = Paired("all tasks", sum(p.tasks for p in EXAMPLE), sum(p.lost for p in EXAMPLE),
+                    sum(p.gained for p in EXAMPLE), 0.03)
+    for p in (pooled, *EXAMPLE):
+        low, high = loss_bounds(p)
+        print(f"{p.category}: {p.tasks} tasks, {p.lost} / {p.gained}, loss {(p.lost - p.gained) / p.tasks:.1%}, "
+              f"from {low:.1%} to {high:.1%}, p = {mcnemar(p.lost, p.gained):.3f}")
+    for name, results in (("average only", [pooled]), ("by category", EXAMPLE)):
+        verdict, reasons = decide(results)
+        print(f"{name}: {verdict}", *reasons, sep="; ")
+    for margin in (0.01, 0.02, 0.03, 0.05):
+        print(f"margin {margin:.0%}: " + ", ".join(
+            f"{tasks_for_margin(margin, d)} tasks ({d:.0%})" for d in (0.05, 0.10, 0.20)))
+    print(f"no differing task in 100: loss up to {loss_bounds(Paired('', 100, 0, 0, 0))[1]:.1%}, "
+          f"in 200: {loss_bounds(Paired('', 200, 0, 0, 0))[1]:.1%}")
+    for loss in (0.03, 0.05, 0.08, 0.10):             # 10% of tasks differ
+        found = [f"{power(n, 0.05 + loss / 2, 0.05 - loss / 2):.0%}" for n in (200, 600)]
+        print(f"true loss {loss:.0%}: found by 200 tasks in {found[0]}, "
+              f"by 600 tasks in {found[1]} of cases")
+    even = loss_bounds(Paired("", 200, 10, 10, 0))
+    print(f"200 tasks, 10 lost and 10 gained: {even[0]:.1%} … {even[1]:.1%}")
+    assert decide([pooled])[0] == "release" and decide(EXAMPLE)[0] == "reject"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="lost, gained = (p.lost + 1) / n">line 22</span><p>The adjustment adds one lost and one gained task. Without it, the interval would have zero width whenever all answers agree.</p></div>
+    <div><span class="at" data-anchor="return min(1.0, 2 * sum(comb">line 30</span><p>McNemar's test looks only at the tasks that differ and compares their split with tosses of a fair coin.</p></div>
+    <div><span class="at" data-anchor="if low &gt; 0 or p.critical:">line 39</span><p>A critical category rejects the candidate even when no loss is proven, because here the absence of a loss has to be confirmed.</p></div>
+    <div><span class="at" data-anchor="assert decide([pooled])[0]">line 93</span><p>The same answers pass when they are averaged and fail when they are split by category.</p></div>
+  </div>
+</figure>
+
+<p>The interval uses the Wald formula with the Bonett–Price adjustment. We take a one-sided bound at 95% confidence, because only a loss matters here.<a class="src" data-source="contingencytables-bp" href="https://github.com/cran/contingencytables/blob/master/R/Wald_CI_BonettPrice_paired_2x2.R" target="_blank" rel="noreferrer">Fagerland et al., contingencytables, Bonett–Price</a> The categories, task counts and margins in the example are invented to show how the gate works. The size of each category follows its name. The second column gives lost and gained tasks, the third the upper bound of the loss.</p>
+
+<div class="tw" data-kind="computed" data-ref="quality_gate"><table>
+<thead><tr><th>Category</th><th>Tasks</th><th>Bound</th><th>Margin</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><th scope="row">all 1,500 tasks together</th><td>52 / 36</td><td>2.1%</td><td>3%</td><td>passes</td></tr>
+<tr><th scope="row">reason for rejection, 600</th><td>27 / 24</td><td>2.5%</td><td>3%</td><td>passes</td></tr>
+<tr><th scope="row">long inspection log, 300</th><td>19 / 6</td><td>7.1%</td><td>3%</td><td>reject</td></tr>
+<tr><th scope="row">structured answer, 300</th><td>4 / 5</td><td>1.5%</td><td>3%</td><td>passes</td></tr>
+<tr><th scope="row">pressure safety, 300</th><td>2 / 1</td><td>1.5%</td><td>2%</td><td>passes</td></tr>
+</tbody></table></div>
+
+<p>The average would have let the candidate through. The categories show that on long logs the model lost 19 tasks and gained 6, and that this loss is proven. Safety has a stricter margin, because wrong advice about an assembly under pressure endangers the operator. The customer chooses the margins with the plant's process engineers before the check is run.</p>
+
+<h4>How many tasks are needed</h4>
+
+<p>The number of tasks depends on the margin and on the share of answers that differ. The table shows how many tasks confirm the margin with a probability of 80% when there is no real loss. The columns are shares of differing answers.</p>
+
+<div class="tw" data-kind="computed" data-ref="quality_gate"><table>
+<thead><tr><th>Margin</th><th>5%</th><th>10%</th><th>20%</th></tr></thead>
+<tbody>
+<tr><th scope="row">1%</th><td>3,092</td><td>6,183</td><td>12,366</td></tr>
+<tr><th scope="row">2%</th><td>773</td><td>1,546</td><td>3,092</td></tr>
+<tr><th scope="row">3%</th><td>344</td><td>687</td><td>1,374</td></tr>
+<tr><th scope="row">5%</th><td>124</td><td>248</td><td>495</td></tr>
+</tbody></table></div>
+
+<p>Halving the margin takes four times as many tasks. A strict margin is therefore given to only a few categories, and the share of differing answers is estimated on a trial set of 100 tasks. Even complete agreement on <data data-kind="computed" data-ref="quality_gate">100</data> tasks proves only that the loss is no more than <data data-kind="computed" data-ref="quality_gate">2.3%</data>.</p>
+
+<h4>Conditions of the comparison</h4>
+
+<p>Both models receive the same prompt template, the same sampling parameters and the same limit on answer length, on the same version of the server. We set the temperature to 0 so that random choice of tokens adds no differences. The original model is then run a second time and compared with itself. The share of differing answers in that run shows how much of the difference arises without quantisation. The original Qwen3 30B-A3B takes <data data-kind="computed" data-ref="format_memory">56.9 GiB</data>, which is more than a plant node holds, so the comparison is made in the central fleet.</p>
+
+<h4>Checking the tails</h4>
+
+<p>Rare failures do not show in the share of correct answers, so they are checked separately.</p>
+
+<ul>
+<li><b>Repetition.</b> The authors of QaRL trained a model with reinforcement learning on long answers generated by its quantised version. Such answers tended to contain repetitive, garbled tokens.<a class="src" data-source="qarl" href="https://arxiv.org/abs/2604.07853" target="_blank" rel="noreferrer">QaRL, 2026</a> Count the answers that reached the length limit and those with repeated fragments.</li>
+<li><b>Long context.</b> On tasks with long inputs and long outputs, eight-bit quantisation lowered the results by <data data-kind="cited" data-ref="quant-long-context">0.8%</data> on average, while one of the four-bit methods lost up to <data data-kind="cited" data-ref="quant-long-context">59%</data>.<a class="src" data-source="quant-long-context" href="https://arxiv.org/abs/2505.20276" target="_blank" rel="noreferrer">Does quantization affect long-context tasks, 2025</a> The longest requests of the plant therefore form a category of their own.</li>
+<li><b>Structured output.</b> Check that the answer parses as JSON and contains every field. In a benchmark of agents, four-bit models lost <data data-kind="cited" data-ref="acbench">1–3%</data> on tool use and <data data-kind="cited" data-ref="acbench">10–15%</data> on real-world applications.<a class="src" data-source="acbench" href="https://arxiv.org/abs/2505.19433" target="_blank" rel="noreferrer">ACBench, 2025</a></li>
+</ul>
+
+<h4>The recipe that goes through the gate</h4>
+
+<p>A decision of the gate applies to one candidate, which means one recipe and one revision of the original weights. If the recipe changes, all the checks are repeated. The results for every task, the margins and the decision are therefore kept together with the file <code>recipe.yaml</code>.</p>
+
+<h3 id="s-9-6"><span class="num">9.6</span>Exercise: Q4_K_M and Q8_0</h3>
+
+<p>The test shows how much speed and memory the move from Q8_0 to Q4_K_M gains, and whether 200 tasks reveal a loss of quality. We have not measured quality, so only the calculation is given below. A laptop, Qwen3 8B and llama.cpp are enough. We describe build b13793.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, build b13793</a> The files are 5.03 and 8.71 GB, the same ones as in <a href="#s-2-6" data-secref="2.6">Section 2.6</a>. Keep the cache at 16 bits in both cases.</p>
+
+<p>Measure decode speed with llama-bench at three context lengths, with several repetitions in random order. Read the memory from the loading log. For the quality check, write a program that generates 200 inspection records with a known reason for rejection. The model has to name the code of the reason and return it as JSON. Set the temperature to 0 and take Q8_0 as the reference in the paired comparison.</p>
+
+<p>The amount of memory read predicts the speed. On a laptop with an Apple M3 Max the decode limit is <data data-kind="cited" data-ref="apple-m3-max">400 GB/s</data> divided by the bytes of weights and cache read per step. The calculation is in <a href="#s-1-4" data-secref="1.4">Section 1.4</a>.</p>
+
+<div class="tw" data-kind="computed" data-ref="ch-1/decode_bound"><table>
+<thead><tr><th>Tokens in the cache</th><th>Q8_0</th><th>Q4_K_M</th></tr></thead>
+<tbody>
+<tr><th scope="row">1,024</th><td>48.8 tokens/s</td><td>82.9 tokens/s</td></tr>
+<tr><th scope="row">8,192</th><td>43.2 tokens/s</td><td>68.0 tokens/s</td></tr>
+<tr><th scope="row">32,000</th><td>31.3 tokens/s</td><td>42.6 tokens/s</td></tr>
+</tbody></table></div>
+
+<p>As the cache grows, the advantage of Q4_K_M shrinks from 1.7 times to 1.4 times, because the same 16-bit cache makes up more and more of what is read. Compare your result with these ratios. The speeds themselves will be below the limits.</p>
+
+<p>Two hundred tasks are enough to notice a large loss and too few to rule out a small one. Suppose that 10% of the answers differ. McNemar's test will then detect a true loss of 8% with a probability of <data data-kind="computed" data-ref="quality_gate">96%</data>, a loss of 5% with a probability of <data data-kind="computed" data-ref="quality_gate">54%</data> and a loss of 3% with a probability of <data data-kind="computed" data-ref="quality_gate">20%</data>. If ten tasks are lost and ten gained, the interval of the loss runs from −3.8 to <data data-kind="computed" data-ref="quality_gate">3.8%</data>.</p>
+
+<p>The result is read in three steps. First, compare the memory taken with the sizes of the files. Next, check the ratios of the speeds. If the advantage of Q4_K_M does not shrink at long context, something other than memory reads determines the step time, and the cause is to be sought in the arithmetic. Then look at the interval of the loss. If all of it lies above zero, there is a loss. If it contains zero, the test shows only how large a loss can be ruled out. It says nothing about the losses of Q8_0 itself, because the original 16-bit model takes no part.</p>
+
+<h3 id="s-9-7" data-level="3"><span class="num">9.7</span>In depth: outliers, groups and calibration</h3>
+
+<h4 data-level="3">The error of a group depends on its largest value</h4>
+<p data-level="3">Four-bit symmetric quantisation divides the largest value of a group into seven steps. Each weight is rounded to the nearest level, so its error is at most half a step. That limit does not depend on the weight itself, and small weights lose a larger share of their value.</p>
+<p data-level="3">The table describes a group in which 127 ordinary weights have a standard deviation of 0.02 and the last weight sets the scale.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="quantise_weights"><table>
+<thead><tr><th>Largest value</th><th>Step</th><th>Error of the others</th></tr></thead>
+<tbody>
+<tr><th scope="row">0.05</th><td>0.0071</td><td>10%</td></tr>
+<tr><th scope="row">0.1</th><td>0.0143</td><td>18%</td></tr>
+<tr><th scope="row">0.2</th><td>0.0286</td><td>37%</td></tr>
+<tr><th scope="row">0.4</th><td>0.0571</td><td>70%</td></tr>
+</tbody></table></div>
+
+<p data-level="3">The error of the neighbours grows almost in proportion to the outlier. There are three ways to reduce it: take a smaller group, clip the outlier or use more bits. Clipping distorts the large value itself, so the MSE (mean squared error) observers of llm-compressor try several scales and pick the one with the smallest total error. The MinMax observers clip nothing and take the scale from the smallest and the largest value. For FP8 weights a MinMax observer is the default.<a class="src" data-source="llmcompressor-observers" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/guides/observers.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, observers</a></p>
+
+<h4 data-level="3">Outliers in the activations</h4>
+<p data-level="3">Weights are spread fairly evenly, but the activations of large models contain channels whose values are about <data data-kind="cited" data-ref="smoothquant">100</data> times larger than the rest.<a class="src" data-source="smoothquant" href="https://arxiv.org/abs/2211.10438" target="_blank" rel="noreferrer">Xiao et al., SmoothQuant, 2022</a> With one scale per tensor, the ordinary channels are left with a few levels. The LLM.int8() method separates such channels and computes them in 16 bits, while more than <data data-kind="cited" data-ref="llm-int8">99.9%</data> of the values are multiplied in eight.<a class="src" data-source="llm-int8" href="https://arxiv.org/abs/2208.07339" target="_blank" rel="noreferrer">Dettmers et al., LLM.int8(), 2022</a> SmoothQuant smooths the activations in advance instead.</p>
+<p data-level="3">The W4A16 scheme avoids this difficulty, because it does not quantise activations. An eight-bit cache brings it back: keys and values are also computed at run time, and one scale per tensor suffers from outliers in the same way. This is why the cache needs calibration.</p>
+
+<h4 data-level="3">What calibration data must look like</h4>
+<p data-level="3">Calibration samples have to produce the same activations as real requests. For Helix these are inspection logs and operators' questions in their working languages, in the same chat template and with the answers of the model included. The samples should be as long as real requests. Tasks from the quality gate are left out of calibration, or the check would look better than it should.</p>
+<p data-level="3">The influence of calibration should not be overestimated. For Llama 2, Llama 3, Command-R and Mistral the choice of calibration set changed the result little, while the older OPT model reacted to it strongly.<a class="src" data-source="outliers-calibration" href="https://arxiv.org/abs/2405.20835" target="_blank" rel="noreferrer">Outliers and Calibration Sets, 2024</a> In an experiment with Qwen3 8B in the llm-compressor repository, replacing English samples with Arabic ones moved accuracy on an Arabic benchmark by no more than <data data-kind="cited" data-ref="llmcompressor-arabic">0.37</data> points. Another random draw of the same English data moved it by <data data-kind="cited" data-ref="llmcompressor-arabic">0.94</data> points.<a class="src" data-source="llmcompressor-arabic" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/research/w4a16-nvfp4-arabic-calibration-qwen3-mahmoudzahran01.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, Arabic calibration</a> A practical rule follows. Compare two recipes on at least two calibration draws each, and leave the decision to release with the quality gate.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>Why do four-bit weights on an L4 speed up the decode of a lone request but slow prefill down compared with FP8?</summary>
+<div class="ans"><p>Decode is limited by reading memory, and four-bit weights take fewer bytes. Prefill is limited by arithmetic. With such weights vLLM uses 16-bit activations by default, and in FP16 an L4 performs half as many operations per second as in FP8.</p></div>
+</details>
+<details>
+<summary>McNemar's test gave p = 0.4 on 150 tasks. Can the model be released?</summary>
+<div class="ans"><p>Not on this number alone. The test found no difference, but there may have been too few tasks to notice one. Calculate the upper bound of the loss and compare it with the margin. If the bound is above the margin, add tasks.</p></div>
+</details>
+<details>
+<summary>You need twice as many simultaneous requests to Qwen3 8B on the same card. What should you change first?</summary>
+<div class="ans"><p>The format of the cache. An eight-bit cache raises the number of requests from 24 to 48, while moving the weights to INT4 raises it only to 30. The new configuration goes through the quality gate before release, with long requests as a category of their own.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>The largest value among the weights that share a scale determines the quantisation error. Four-bit formats therefore divide the weights into groups.</li>
+<li>The format of the weights reduces memory and the bytes read per decode step. It does not change the cache, and on the Ada generation four-bit weights do not speed up prefill.</li>
+<li>The candidate for the Helix card is Qwen3 30B-A3B in INT4, which by calculation leaves room for 15 requests of average length.</li>
+<li>The recipe is kept with the revision of the original weights, the tool versions and the calibration set. The output matrix and the router of the experts stay in 16 bits.</li>
+<li>A model is released when the upper bound of the loss is within the margin in every category. An average hides a loss in a single category.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-2-5" data-secref="2.5">Section 2.5: how many sequences fit a card</a>
+<a href="#s-4-7" data-secref="4.7">Section 4.7: number formats and card generations</a>
+<a href="#s-14-4" data-secref="14.4">Section 14.4: release to some of the users</a>
+<a href="#s-16-3" data-secref="16.3">Section 16.3: the origin of weights and signatures</a>
+</p>
+</div>
+</section>

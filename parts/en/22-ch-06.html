@@ -1,0 +1,946 @@
+<!-- ────────────────────────── CHAPTER 6 ────────────────────────── -->
+<section class="chapter" id="ch-6">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter six</p>
+    <span class="strata" role="img" aria-label="Layers C and D: the model server and its scheduler, the KV cache and memory">
+      <i></i><i></i><i data-s="C"></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-6"><span class="num">6</span>Scheduling requests inside the server</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>explain why a batch with fixed members stands idle and how continuous batching removes the idle time;</li>
+<li>choose the number of tokens in one step so that a long request does not stop the answers in progress;</li>
+<li>follow how a server hands out blocks of the cache and calculate how much memory stays empty;</li>
+<li>recognise preemption in the metrics and limit it with the server's options;</li>
+<li>configure the scheduler for interactive use and for batch processing.</li>
+</ul>
+</div>
+
+<h3 id="s-6-1"><span class="num">6.1</span>The task: a shared server at Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Case CF4 · Orion Telecom</a></span>
+  <span class="tag">five business units</span>
+  <span class="tag">one fleet of models</span>
+  <span class="tag">costs by consumption</span>
+  <span>a telecom operator</span>
+</div>
+
+<p>Five business units of Orion send their requests to the same servers. A consumer customer asks a short question about a tariff and waits in front of the screen. An engineer in network operations attaches an incident log of several thousand tokens. Both requests end up in one batch, and the duration of its step sets the latency for both.</p>
+
+<p>The case file says nothing about the size of the requests, so the load here is our assumption. The table lists the tokens in a typical request and answer of each unit. Before a real server is configured, figures from its logs should replace them.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Business unit</th><th>Request</th><th>Answer</th></tr></thead>
+<tbody>
+<tr><th scope="row">consumer</th><td>600</td><td>80</td></tr>
+<tr><th scope="row">enterprise</th><td>1,500</td><td>250</td></tr>
+<tr><th scope="row">home internet</th><td>900</td><td>120</td></tr>
+<tr><th scope="row">wholesale</th><td>2,500</td><td>400</td></tr>
+<tr><th scope="row">network operations</th><td>6,000</td><td>300</td></tr>
+</tbody></table></div>
+
+<p>At every step the scheduler of the server settles three questions: which sequences take part, how many request tokens it processes, and what to do when the memory for the KV cache (key-value cache) has run out. The server's options put limits on these decisions. To compare the choices we need a model of how long a step takes. We build it from the bounds of <a href="#s-1-4" data-secref="1.4">Section 1.4</a> for Qwen3 8B in FP8 (eight-bit floating point) on an NVIDIA L4 card.</p>
+
+<p>A step in this model has three parts. Reading the weights takes <data data-kind="computed" data-ref="naive_static_batching">27.3 ms</data> however many sequences there are. Reading the cache adds <data data-kind="computed" data-ref="naive_static_batching">1.65 ms</data> per sequence, and prefill adds <data data-kind="computed" data-ref="naive_static_batching">61.3 ms</data> per 1,000 tokens of a request. Every calculation in the chapter uses these three constants. The simulator of <a href="#s-3-5" data-secref="3.5">Section 3.5</a> has the same form, but its constants were chosen for illustration and describe a faster server.</p>
+
+<p>The model simplifies a real server in four ways. It counts the cache of every sequence as 3,350 tokens, although the cache grows with the answer. It adds the time for arithmetic to the time for reading memory, although an accelerator partly overlaps them, so prefill inside a shared step looks more expensive than it is. It leaves out the network and the work of the scheduler itself. Finally, the constants come from the peak rates of the card, and a real step takes longer. The results are therefore good for comparing choices, while absolute values have to be measured on your own server.</p>
+
+<h3 id="s-6-2"><span class="num">6.2</span>The static batch and its waste</h3>
+
+<dl class="def">
+<dt>Static batch</dt>
+<dd>A group of requests whose members stay the same from the start of prefill to the last token of the longest answer.</dd>
+<dt>Padding</dt>
+<dd>Empty tokens that bring short sequences to the length of the longest one, so that the batch can be processed as a rectangular table.</dd>
+</dl>
+
+<p>A batch with fixed members loses time because its answers end at different moments. The place of a finished answer goes through every remaining step of the batch and yields no tokens. Requests that arrive later wait until the whole batch is done. The 2022 paper on the Orca system names both effects as a major limitation of servers that schedule whole requests.<a class="src" data-source="orca" href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noreferrer">Yu et al., Orca, OSDI 2022</a></p>
+
+<p>Take eight requests and a server with four places. Requests A to D are already in the queue, and E to H arrive after one, two, three and four seconds. The shortest answer has 80 tokens and the longest has 400. Answer A is ready early on, yet the client receives it after <data data-kind="computed" data-ref="naive_static_batching">14.2 s</data>, together with the answer of 400 tokens. The last answer is returned after <data data-kind="computed" data-ref="naive_static_batching">25.8 s</data>, and <data data-kind="computed" data-ref="naive_static_batching">43%</data> of the places in all steps are wasted.</p>
+
+<p>Padding also makes prefill more expensive. A request of 600 tokens that shares a batch with one of 6,000 is processed as if it had 6,000. In our example padding makes up <data data-kind="computed" data-ref="naive_static_batching">57%</data> of all prefill tokens. Sorting the requests by length reduces the padding, but the answers still differ in length, because nobody knows that length in advance.</p>
+
+<p>A static batch remains a reasonable choice when all sequences are alike. This is the case for computing embeddings and for classification, where the model makes a single pass and generates no text.</p>
+
+<h3 id="s-6-3"><span class="num">6.3</span>Continuous batching</h3>
+
+<dl class="def">
+<dt>Continuous batching</dt>
+<dd>A way of scheduling in which the members of the batch are revised before every step. A finished sequence leaves at once, and a request from the queue takes its place.</dd>
+</dl>
+
+<p>The authors of Orca called the technique iteration-level scheduling.<a class="src" data-source="orca" href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noreferrer">Yu et al., Orca, OSDI 2022</a> The server runs the model for one step, receives one token for every sequence and decides again. No padding is needed. In the attention layers each sequence works with its own cache, and all other operations run on the tokens of the whole batch together. On a model with 175 billion parameters the authors measured <data data-kind="cited" data-ref="orca">36.9 times</data> the throughput of NVIDIA FasterTransformer at the same latency. That result belongs to the servers and the load of 2022 and cannot be carried over to another system.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="naive_static_batching continuous_batching">
+<svg viewBox="0 0 880 350" role="img" aria-label="Eight requests on four places: with a static batch short answers wait for the longest one and the second batch starts after the first, with continuous batching a freed place goes to the next request at once" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="26" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">static batch</text>
+  <text x="20" y="182" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">continuous batching</text>
+  <text x="116" y="55" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 1</text>
+  <text x="116" y="211" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 1</text>
+  <text x="116" y="81" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 2</text>
+  <text x="116" y="237" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 2</text>
+  <text x="116" y="107" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 3</text>
+  <text x="116" y="263" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 3</text>
+  <text x="116" y="133" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 4</text>
+  <text x="116" y="289" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">place 4</text>
+  <line x1="130" y1="316" x2="858" y2="316" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="116" y="336" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">seconds</text>
+  <line x1="130" y1="312" x2="130" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="130" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="270" y1="312" x2="270" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="270" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <line x1="410" y1="312" x2="410" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="410" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="550" y1="312" x2="550" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="550" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">15</text>
+  <line x1="690" y1="312" x2="690" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="690" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20</text>
+  <line x1="830" y1="312" x2="830" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="830" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">25</text>
+  <g data-step="1" data-caption="The static batch takes four requests, A to D. The filled start of a bar is prefill, and the number after the letter is the answer length in tokens."><rect x="130" y="40" width="93.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="40" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="185.6" y="55" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">A, 80</text><rect x="130" y="66" width="254.5" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="66" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="266.3" y="81" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">B, 250</text><rect x="130" y="92" width="131.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="92" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="204.6" y="107" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">C, 120</text><rect x="130" y="118" width="396.8" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="118" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="337.5" y="133" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">D, 400</text></g>
+  <g data-step="2" data-caption="Answer A is ready first, but its place stays in the batch until answer D ends. Requests E to H have already arrived and are waiting."><line x1="228.1" y1="51" x2="521.8" y2="51" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="389.5" y1="77" x2="521.8" y2="77" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="266.1" y1="103" x2="521.8" y2="103" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><text x="435" y="34" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">places idle until the batch ends</text></g>
+  <g data-step="3" data-caption="The second batch starts when the first one is over. The last answer is returned after 25.8 s."><rect x="526.8" y="40" width="326" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="40" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="710.9" y="55" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">E, 300</text><rect x="526.8" y="66" width="117.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="66" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="606.5" y="81" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">F, 80</text><line x1="649" y1="77" x2="847.8" y2="77" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><rect x="526.8" y="92" width="155.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="92" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="625.5" y="107" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">G, 120</text><line x1="686.9" y1="103" x2="847.8" y2="103" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><rect x="526.8" y="118" width="278.5" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="118" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="687.2" y="133" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">H, 250</text><line x1="810.3" y1="129" x2="847.8" y2="129" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="852.8" y1="30" x2="852.8" y2="146" stroke="currentColor" stroke-width="1.3"/><text x="852.8" y="160" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">25.8 s</text></g>
+  <g data-step="4" data-caption="Continuous batching starts with the same four requests."><rect x="130" y="196" width="85.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="196" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="177.9" y="211" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">A, 80</text><rect x="130" y="222" width="259.6" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="222" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="265" y="237" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">B, 250</text><rect x="130" y="248" width="133.6" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="248" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="202" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">C, 120</text><rect x="130" y="274" width="399.9" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="274" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="335.2" y="289" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">D, 400</text></g>
+  <g data-step="5" data-caption="The place of A goes to request E at once, the place of C to F and then to G, the place of B to H."><rect x="215.4" y="196" width="297.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="215.4" y="196" width="11.2" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="369.7" y="211" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">E, 300</text><rect x="389.6" y="222" width="221.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="389.6" y="222" width="3.5" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="502.1" y="237" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">H, 250</text><rect x="263.6" y="248" width="77" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="263.6" y="248" width="2" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="303.1" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">F, 80</text><rect x="340.6" y="248" width="118" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="340.6" y="248" width="2.5" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="400.9" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">G, 120</text></g>
+  <g data-step="6" data-caption="The last answer is returned after 17.2 s. Places stand idle only at the end, when the queue is empty."><line x1="517.8" y1="207" x2="606" y2="207" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="463.6" y1="259" x2="606" y2="259" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="534.9" y1="285" x2="606" y2="285" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="611" y1="186" x2="611" y2="302" stroke="currentColor" stroke-width="1.3"/><text x="619" y="237" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">17.2 s</text></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The same eight requests on four places. A bar is a sequence, its filled start is prefill, and the number is the length of the answer in tokens. Dashed lines mark places that yield no tokens. The static batch finishes after <data data-kind="computed" data-ref="naive_static_batching">25.8 s</data> and continuous batching after <data data-kind="computed" data-ref="continuous_batching">17.2 s</data>.</figcaption>
+</figure>
+
+<p>Continuous batching handles the same eight requests in <data data-kind="computed" data-ref="continuous_batching">17.2 s</data>. Request E takes the place of A as soon as answer A is finished and gets its first token <data data-kind="computed" data-ref="continuous_batching">3.5 s</data> into the run. With a static batch it would stay in the queue until <data data-kind="computed" data-ref="naive_static_batching">14.2 s</data>. The listing carries out this calculation step by step.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to form a batch">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">naive_static_batching.py</span></figcaption>
+      <pre><code>"""A static batch: its members stay together until the longest answer is finished."""
+from dataclasses import dataclass
+
+# Milliseconds. The bounds of Chapter 1 for Qwen3 8B in FP8 on an NVIDIA L4: reading
+# the weights, reading the cache of one 3,350-token sequence, prefill of one token.
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613
+
+
+def step_time(sequences: int, prefill: int = 0) -&gt; float:
+    return STEP + PER_SEQUENCE * sequences + PER_TOKEN * prefill
+
+
+@dataclass(frozen=True)
+class Request:
+    name: str
+    arrival: float                    # ms from the start of the run
+    prompt: int                       # tokens of the request
+    answer: int                       # tokens of the answer, unknown to the server in advance
+
+
+# Our assumption about Orion's load: request and answer tokens of the five units.
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+EIGHT = [Request(name, arrival * 1_000.0, *PROFILE[unit])
+         for name, arrival, unit in zip("ABCDEFGH", (0, 0, 0, 0, 1, 2, 3, 4), (0, 1, 2, 3, 4, 0, 2, 1),
+                                        strict=True)]
+QUEUE = [Request(str(i), 0.0, *PROFILE[i % 5]) for i in range(200)]
+LAPTOP = [Request(str(i), 0.0, 256, (32, 64, 128, 256)[i % 4]) for i in range(64)]     # load of the exercise
+
+
+@dataclass
+class Result:
+    finish: dict[str, float]          # when the client receives the answer
+    idle: float                       # share of places where a step gave no useful token
+    padding: float                    # share of padding among prefill tokens
+
+
+def serve(requests: list[Request], places: int) -&gt; Result:
+    waiting, now = list(requests), 0.0
+    finish: dict[str, float] = {}
+    slots = useful = padded = 0
+    while waiting:
+        now = max(now, waiting[0].arrival)
+        batch = [r for r in waiting if r.arrival &lt;= now][:places]
+        waiting = [r for r in waiting if r not in batch]
+        longest_prompt = max(r.prompt for r in batch)
+        steps = max(r.answer for r in batch)
+        now += step_time(places, places * longest_prompt)      # short requests are padded
+        now += (steps - 1) * step_time(places)
+        finish |= {r.name: now for r in batch}
+        slots += places * steps
+        useful += sum(r.answer for r in batch)
+        padded += places * longest_prompt
+    return Result(finish, 1 - useful / slots, 1 - sum(r.prompt for r in requests) / padded)
+
+
+if __name__ == "__main__":
+    print(f"step: reading the weights {STEP} ms, a sequence {PER_SEQUENCE} ms, "
+          f"prefill of 1,000 tokens {1_000 * PER_TOKEN:.1f} ms")
+    small = serve(EIGHT, places=4)
+    for r in EIGHT:
+        print(f"  {r.name}: arrived {r.arrival / 1_000:.0f} s, request {r.prompt:,}, answer {r.answer}, "
+              f"returned at {small.finish[r.name] / 1_000:.1f} s")
+    for title, requests, places in (("8 requests, 4 places", EIGHT, 4),
+                                    ("200 requests, 8 places", QUEUE, 8),
+                                    ("exercise: 64 requests, 4 places", LAPTOP, 4)):
+        result = serve(requests, places)
+        total = max(result.finish.values())
+        mean = sum(result.finish[r.name] - r.arrival for r in requests) / len(requests)
+        print(f"{title}: total {total / 1_000:.1f} s, {sum(r.answer for r in requests) / total * 1_000:.0f} tokens/s, "
+              f"mean end-to-end latency {mean / 1_000:.1f} s")
+        print(f"  idle places {result.idle:.0%}, busy {places * (1 - result.idle):.1f} of {places}, "
+              f"padding in prefill {result.padding:.0%}")
+    assert small.finish["A"] == small.finish["D"]            # 80 tokens waited for 400</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="STEP, PER_SEQUENCE, PER_TOKEN = 27.3">line 6</span><p>The constants come from <a href="#s-1-4" data-secref="1.4">Section 1.4</a>. Every step reads 8.19 GB of weights, and the cache of one sequence of 3,350 tokens takes 0.49 GB.</p></div>
+        <div><span class="at" data-anchor="steps = max(r.answer for r in batch)">line 46</span><p>The longest answer sets the number of steps, and every place takes part in each of them.</p></div>
+        <div><span class="at" data-anchor="places * longest_prompt)">line 47</span><p>Prefill covers the length of the longest request multiplied by the number of places.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">continuous_batching.py</span></figcaption>
+      <pre><code>"""Continuous batching: the batch is revised at every step."""
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, as in naive_static_batching
+
+
+def step_time(sequences: int, prefill: int = 0) -&gt; float:
+    return STEP + PER_SEQUENCE * sequences + PER_TOKEN * prefill
+
+
+@dataclass
+class Request:
+    name: str
+    arrival: float
+    prompt: int
+    answer: int
+    place: int = -1
+    tokens: list[float] = field(default_factory=list)         # when each answer token is ready
+
+
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+
+
+def eight() -&gt; list[Request]:
+    return [Request(name, arrival * 1_000.0, *PROFILE[unit])
+            for name, arrival, unit in zip("ABCDEFGH", (0, 0, 0, 0, 1, 2, 3, 4), (0, 1, 2, 3, 4, 0, 2, 1),
+                                           strict=True)]
+
+
+def queue(count: int, every: float = 0.0) -&gt; list[Request]:
+    return [Request(str(i), i * every, *PROFILE[i % 5]) for i in range(count)]
+
+
+def laptop() -&gt; list[Request]:
+    return [Request(str(i), 0.0, 256, (32, 64, 128, 256)[i % 4]) for i in range(64)]     # load of the exercise
+
+
+def by_arrival(request: Request) -&gt; float:
+    return request.arrival
+
+
+def serve(requests: list[Request], places: int, order: Callable[[Request], float] = by_arrival) -&gt; float:
+    """Returns the share of places where a step gave no token."""
+    waiting, now, steps = list(requests), 0.0, 0
+    running: list[Request] = []
+    while waiting or running:
+        arrived = sorted((r for r in waiting if r.arrival &lt;= now), key=order)
+        admitted = arrived[:places - len(running)]
+        if not admitted and not running:
+            now = min(r.arrival for r in waiting)
+            continue
+        free = sorted(set(range(places)) - {r.place for r in running})
+        for request, place in zip(admitted, free, strict=False):
+            request.place = place
+            waiting.remove(request)
+        running += admitted
+        now += step_time(len(running), sum(r.prompt for r in admitted))
+        steps += 1
+        for request in running:
+            request.tokens.append(now)                        # every sequence gets one token
+        running = [r for r in running if len(r.tokens) &lt; r.answer]
+    return 1 - sum(r.answer for r in requests) / (steps * places)
+
+
+if __name__ == "__main__":
+    small = eight()
+    serve(small, places=4)
+    for r in small:
+        print(f"  {r.name}: place {r.place + 1}, first token at {r.tokens[0] / 1_000:.1f} s, "
+              f"returned at {r.tokens[-1] / 1_000:.1f} s")
+    for title, requests, places in (("8 requests, 4 places", eight(), 4),
+                                    ("200 requests, 8 places", queue(200), 8),
+                                    ("exercise: 64 requests, 4 places", laptop(), 4)):
+        idle = serve(requests, places)
+        total = max(r.tokens[-1] for r in requests)
+        mean = sum(r.tokens[-1] - r.arrival for r in requests) / len(requests)
+        rate = sum(r.answer for r in requests) / total * 1_000
+        print(f"{title}: total {total / 1_000:.1f} s, {rate:.0f} tokens/s, "
+              f"mean end-to-end latency {mean / 1_000:.1f} s")
+        print(f"  idle places {idle:.0%}, busy {places * (1 - idle):.1f} of {places}")
+
+    # 300 requests, one every 1.1 s: the server is overloaded. A sort key sets the order.
+    orders: dict[str, Callable[[Request], float]] = {
+        "by arrival": by_arrival,
+        "priority for consumer": lambda r: r.arrival + (0 if r.prompt == 600 else 1e9),
+        "shortest first": lambda r: r.prompt,
+        "shortest with ageing": lambda r: r.prompt + 0.1 * r.arrival,
+    }
+    worst = {}
+    print("300 requests, 8 places, one request every 1.1 s")
+    for title, order in orders.items():
+        requests = queue(300, every=1_100.0)
+        serve(requests, 8, order)
+        wait = [(r.tokens[0] - r.arrival) / 1_000 for r in requests]
+        worst[title] = max(wait)
+        print(f"TTFT, {title}: mean {sum(wait) / 300:.1f} s, consumer {sum(wait[::5]) / 60:.1f} s, "
+              f"network operations {sum(wait[4::5]) / 60:.1f} s, worst {max(wait):.1f} s")
+    assert max(worst, key=lambda title: worst[title]) == "shortest first"</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="admitted = arrived[:places - len(running)]">line 49</span><p>Admission is decided before every step. A request joins the batch as soon as a place is free.</p></div>
+        <div><span class="at" data-anchor="now += step_time(len(running)">line 58</span><p>The prefill of new requests is part of the shared step, so the other answers wait for it to end. <a href="#s-6-4" data-secref="6.4">Section 6.4</a> shortens this pause.</p></div>
+        <div><span class="at" data-anchor="running = [r for r in running if len(r.tokens)">line 62</span><p>A finished sequence leaves right after the step that produced its last token.</p></div>
+        <div><span class="at" data-anchor="orders: dict[str">line 84</span><p>A sort key sets the order of the queue. By default it is the arrival time.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The two schedulers differ in the moment at which they decide. The first picks requests once for the whole batch, the second picks them before every step. The model, the card and the number of places are the same. The gain comes from the places that the first scheduler leaves empty and from the tokens that it spends on padding. If all answers have the same length and all requests arrive together, the two perform almost alike.</p>
+  </div>
+</div>
+
+<p>The short example ends with an empty queue, so a long queue shows a larger difference. In the table 200 requests with the same mix wait for a server with eight places.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>Static</th><th>Continuous</th></tr></thead>
+<tbody>
+<tr><th scope="row">Total running time</th><td data-kind="computed" data-ref="naive_static_batching">478.6 s</td><td data-kind="computed" data-ref="continuous_batching">266.0 s</td></tr>
+<tr><th scope="row">Answer tokens per second</th><td data-kind="computed" data-ref="naive_static_batching">96 tokens/s</td><td data-kind="computed" data-ref="continuous_batching">173 tokens/s</td></tr>
+<tr><th scope="row">Mean end-to-end latency</th><td data-kind="computed" data-ref="naive_static_batching">248.9 s</td><td data-kind="computed" data-ref="continuous_batching">134.3 s</td></tr>
+<tr><th scope="row">Places without a useful token</th><td data-kind="computed" data-ref="naive_static_batching">43%</td><td data-kind="computed" data-ref="continuous_batching">3%</td></tr>
+</tbody></table></div>
+
+<p>Throughput rises 1.8 times on the same card. The mean end-to-end latency falls by almost half, because short answers no longer wait for long ones. Nearly all of that latency is time in the queue, since the 200 requests arrive at the same moment.</p>
+
+<p>In vLLM 0.36.0 the method <code>schedule()</code> chooses the members of a step. It first assigns tokens to the sequences that are already running and then admits requests from the queue.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> By default the queue is served first-come, first-served (FCFS).<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> The option <code>--max-num-seqs</code> limits the number of simultaneous sequences. The OpenAI API server uses 1,024 by default on a card with at least 70 GiB of memory and 256 on smaller cards.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> The A100 belongs to the second group even with 80 GB of memory.</p>
+
+<p>More places mean more tokens per second for the server and a slower answer for each client. By the bound of <a href="#s-1-4" data-secref="1.4">Section 1.4</a>, a step with eight sequences takes at least <data data-kind="computed" data-ref="ch-1/decode_bound">40.5 ms</data> and a step with twenty-four at least <data data-kind="computed" data-ref="ch-1/decode_bound">66.8 ms</data>. For interactive use the limit is therefore chosen from the acceptable inter-token latency (ITL), and the default serves only as an upper bound.</p>
+
+<h3 id="s-6-4"><span class="num">6.4</span>Chunked prefill</h3>
+
+<dl class="def">
+<dt>Chunked prefill</dt>
+<dd>Processing a long request over several steps, each of which also serves the sequences in the decode phase.</dd>
+<dt>Token budget</dt>
+<dd>The largest number of tokens that the scheduler puts into one step. A sequence in the decode phase uses one token, and a request in the prefill phase uses as many as are processed.</dd>
+</dl>
+
+<p>A long request stops every answer in progress if its prefill runs in one piece. Suppose an incident log of 6,000 tokens arrives while the server is answering seven clients. An ordinary step takes <data data-kind="computed" data-ref="chunked_prefill">38.9 ms</data>, and the step with this request takes <data data-kind="computed" data-ref="chunked_prefill">408 ms</data>. Seven clients see the text stop for ten times the usual gap.</p>
+
+<p>A budget bounds the duration of a step whatever the length of the request. With a budget of 1,024 tokens, seven go to the answers in progress, the other 1,017 go to the long request, and its prefill takes six steps. The diagram draws every step to scale in time.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="chunked_prefill">
+<svg viewBox="0 0 880 330" role="img" aria-label="A timeline of steps: a request of 6,000 tokens processed whole stops seven running answers for 408 ms, while the same request in six chunks lengthens the gap to 103 ms and gets its first token after 611 ms" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar6b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="110" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">unsplit</text>
+  <text x="20" y="127" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">step up to 8,192</text>
+  <rect x="160.1" y="92" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="191.3" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="194.3" y="92" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="225.5" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="228.5" y="92" width="359.3" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="584.8" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="587.8" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="620.4" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="623.4" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="656.1" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="659.1" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="691.7" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="694.7" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="727.4" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="730.4" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="763" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="766" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="798.6" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="801.6" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="834.3" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <text x="20" y="250" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">in chunks</text>
+  <text x="20" y="267" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">step up to 1,024</text>
+  <rect x="160.1" y="232" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="191.3" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="194.3" y="232" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="225.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="228.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="316" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="319" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="406.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="409.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="497" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="500" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="587.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="590.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="678" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="681" y="232" width="85" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="763" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="766" y="232" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="798.6" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="801.6" y="232" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="834.3" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <text x="408" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">prefill, 6,000 tokens</text>
+  <text x="273.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1/6</text>
+  <text x="364.3" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2/6</text>
+  <text x="454.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3/6</text>
+  <text x="545.3" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4/6</text>
+  <text x="635.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5/6</text>
+  <text x="723.5" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6/6</text>
+  <line x1="228.5" y1="30" x2="228.5" y2="62" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="236.5" y="38" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">the long request arrives</text>
+  <path d="M228.5,76 V68 H587.8 V76" fill="none" stroke="currentColor" stroke-width="1.3"/>
+  <text x="408.2" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">gap 408 ms</text>
+  <path d="M319,216 V208 H409.5 V216" fill="none" stroke="currentColor" stroke-width="1.3"/>
+  <text x="364.3" y="201" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">gap 103 ms</text>
+  <line x1="587.8" y1="154" x2="587.8" y2="140" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="687.8" y="168" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">first token of the long request, 408 ms</text>
+  <line x1="766" y1="294" x2="766" y2="280" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="866" y="308" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">first token of the long request, 611 ms</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> A rectangle is a step, and the mark above its end stands for the tokens that the seven running answers receive. At the top the long request is processed in one step, at the bottom in six chunks. The answers proceed with shorter gaps, and the first token of the long request comes later.</figcaption>
+</figure>
+
+<p>Splitting moves the delay from the running answers to the long request. Its time to first token (TTFT) grows, because every step reads the weights again and serves the other sequences as well. In the table a request of 6,000 tokens joins seven answers under different budgets.</p>
+
+<div class="tw" data-kind="computed" data-ref="chunked_prefill"><table>
+<thead><tr><th>Budget, tokens</th><th>Steps</th><th>TTFT of the long request</th><th>Largest gap</th></tr></thead>
+<tbody>
+<tr><th scope="row">8,192</th><td>1</td><td>408 ms</td><td>408 ms</td></tr>
+<tr><th scope="row">4,096</th><td>2</td><td>449 ms</td><td>291 ms</td></tr>
+<tr><th scope="row">2,048</th><td>3</td><td>489 ms</td><td>166 ms</td></tr>
+<tr><th scope="row">1,024</th><td>6</td><td>611 ms</td><td>103 ms</td></tr>
+<tr><th scope="row">512</th><td>12</td><td>854 ms</td><td>71 ms</td></tr>
+<tr><th scope="row">256</th><td>25</td><td>1,380 ms</td><td>56 ms</td></tr>
+</tbody></table></div>
+
+<p>A budget of 1,024 cuts the largest gap to a quarter and makes the TTFT of the long request one and a half times as long. Going lower brings little. At a budget of 256 the gap falls from <data data-kind="computed" data-ref="chunked_prefill">103 ms</data> to <data data-kind="computed" data-ref="chunked_prefill">56 ms</data>, while the TTFT more than doubles again. On a real card small chunks cost less than in our model, because the arithmetic of prefill partly overlaps the reading of memory. The Sarathi-Serve scheduler builds on this, and its authors call the result stall-free batching.<a class="src" data-source="sarathi-serve" href="https://arxiv.org/abs/2403.02310" target="_blank" rel="noreferrer">Agrawal et al., Sarathi-Serve, 2024</a> In their experiments a shared step with an unsplit prefill lengthened the gap between tokens by up to <data data-kind="cited" data-ref="sarathi-serve">28.3 times</data> compared with a step that contains only decode.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">chunked_prefill.py</span></figcaption>
+  <pre><code>"""Chunked prefill: a long request joins seven sequences that are already answering."""
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, as in naive_static_batching
+
+
+@dataclass
+class Prompt:
+    name: str
+    tokens: int
+    done: int = 0                     # how many tokens of the request are in the cache
+
+
+@dataclass
+class Trace:
+    steps: list[float] = field(default_factory=list)          # durations of the steps
+    first: dict[str, float] = field(default_factory=dict)     # first token of every request
+
+
+def serve(prompts: list[Prompt], running: int, budget: int, cap: int = 0) -&gt; Trace:
+    """budget: tokens of one step; cap: limit for one request, 0 removes it."""
+    trace, now = Trace(), 0.0
+    while any(p.done &lt; p.tokens for p in prompts):
+        left, prefill, finished = budget - running, 0, []     # first, one token for every answer
+        for prompt in prompts:
+            if left &lt;= 0 or prompt.done == prompt.tokens:
+                continue
+            part = min(prompt.tokens - prompt.done, left, cap or left)
+            prompt.done += part
+            left -= part
+            prefill += part
+            if prompt.done == prompt.tokens:
+                finished.append(prompt.name)
+        batch = running + sum(p.done &gt; 0 for p in prompts)
+        duration = STEP + PER_SEQUENCE * batch + PER_TOKEN * prefill
+        now += duration
+        trace.steps.append(duration)
+        trace.first |= dict.fromkeys(finished, now)
+        running += len(finished)
+        prompts = [p for p in prompts if p.name not in finished]
+    return trace
+
+
+if __name__ == "__main__":
+    RUNNING, LONG, SHORT = 7, 6_000, 600
+    print(f"ordinary step: {STEP + PER_SEQUENCE * RUNNING:.1f} ms")
+    gaps = []
+    for budget in (8_192, 4_096, 2_048, 1_024, 512, 256):
+        trace = serve([Prompt("long", LONG)], RUNNING, budget)
+        gaps.append(max(trace.steps))
+        print(f"budget {budget:,}: steps {len(trace.steps)}, TTFT {trace.first['long']:,.0f} ms, "
+              f"largest gap {max(trace.steps):.0f} ms")
+    assert gaps == sorted(gaps, reverse=True)
+    parts = serve([Prompt("long", LONG)], RUNNING, 1_024).steps
+    print("steps at a budget of 1,024, ms: " + ", ".join(f"{s:.0f}" for s in parts))
+    # A short request stands right behind the long one.
+    for cap in (0, 1_024):
+        trace = serve([Prompt("long", LONG), Prompt("short", SHORT)], RUNNING, 2_048, cap)
+        title = f"{cap:,}" if cap else "none"
+        print(f"budget 2,048, limit per request {title}: "
+              + ", ".join(f"TTFT {name} {ms:.0f} ms" for name, ms in trace.first.items()))
+    # The Orion node: 23 answering sequences and a long request.
+    for budget in (8_192, 2_048, 1_024):
+        trace = serve([Prompt("long", LONG)], 23, budget)
+        print(f"24 sequences, budget {budget:,}: TTFT {trace.first['long']:.0f} ms, "
+              f"largest gap {max(trace.steps):.0f} ms")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="left, prefill, finished = budget - running">line 24</span><p>The answers in progress get their tokens first, so prefill cannot push them out of the step.</p></div>
+    <div><span class="at" data-anchor="part = min(">line 28</span><p>The size of a chunk is bounded by the rest of the request, the rest of the budget and the limit for one request.</p></div>
+    <div><span class="at" data-anchor="for cap in (0, 1_024)">line 57</span><p>The second calculation places a short request behind the long one and compares their TTFT with the limit and without it.</p></div>
+  </div>
+</figure>
+
+<p>In vLLM 0.36.0 chunked prefill is on by default for the models that support it. The server first collects all sequences in the decode phase and gives the rest of the budget to prefill.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> The option <code>--max-num-batched-tokens</code> sets the budget. The OpenAI API server uses 2,048 tokens by default on cards with less than 70 GiB of memory, 8,192 from 70 GiB and 16,384 from 160 GiB.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> The A100 with 80 GB and the GB10 get 2,048 tokens, although they have more than 70 GiB of memory. The documentation recommends small values such as 2,048 for a better ITL and values above 8,192 for the highest throughput.</p>
+
+<p>A long request also delays those behind it in the queue. With a budget of 2,048 it takes all that is left of the step, and a short request of 600 tokens gets its first token after <data data-kind="computed" data-ref="chunked_prefill">570 ms</data>. The option <code>--long-prefill-token-threshold</code> limits the share of one request in a step. With a limit of 1,024 the short request gets its first token after <data data-kind="computed" data-ref="chunked_prefill">142 ms</data>, and the long one after <data data-kind="computed" data-ref="chunked_prefill">657 ms</data> instead of <data data-kind="computed" data-ref="chunked_prefill">498 ms</data>. The limit is off by default. When the long request is alone on the server, vLLM does not apply it.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a></p>
+
+<p>Within one server prefill always affects decode to some degree, because both phases share a card. The next step is to run them on different servers, which is the subject of <a href="#ch-11" data-secref="11">Chapter 11</a>.</p>
+
+<h3 id="s-6-5"><span class="num">6.5</span>The paged KV cache</h3>
+
+<dl class="def">
+<dt>Block of the KV cache (page)</dt>
+<dd>A piece of memory of fixed size that stores the keys and values of several neighbouring tokens of one sequence.</dd>
+<dt>Block table</dt>
+<dd>A list that gives, for every block number inside a sequence, the block in the memory of the card.</dd>
+<dt>Internal fragmentation</dt>
+<dd>Memory that has been allocated to a sequence and is not filled with its tokens.</dd>
+</dl>
+
+<p>Continuous batching needs memory that can be given to a new sequence quickly and taken back when the sequence ends. The length of the answer is not known in advance. A server that keeps the cache of a sequence in one contiguous piece therefore has to reserve room for the maximum length straight away. The PagedAttention method borrows its solution from the virtual memory of operating systems and allocates the cache in equal blocks as the answer grows.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a></p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="paged_kv">
+<svg viewBox="0 0 880 300" role="img" aria-label="The block tables of two sequences point at scattered blocks of shared memory: A holds blocks 0 to 3 and 9, C holds blocks 7, 8, 10, 11, 4 and 5, and block 6 is free" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar6c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="56" y="286" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">card memory, 12 blocks of 64 tokens</text>
+  <text x="60" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">sequence A, 260 tokens</text>
+  <text x="60" y="48" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">block table</text>
+  <rect x="60" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="88" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">0</text>
+  <line x1="88" y1="88" x2="86" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="116" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="144" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">1</text>
+  <line x1="144" y1="88" x2="150" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="172" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="200" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">2</text>
+  <line x1="200" y1="88" x2="214" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="228" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="256" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">3</text>
+  <line x1="256" y1="88" x2="278" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="284" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="312" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">9</text>
+  <line x1="312" y1="88" x2="662" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <text x="470" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">sequence C, 330 tokens</text>
+  <text x="470" y="48" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">block table</text>
+  <rect x="470" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="498" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">7</text>
+  <line x1="498" y1="88" x2="534" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="526" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="554" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">8</text>
+  <line x1="554" y1="88" x2="598" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="582" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="610" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">10</text>
+  <line x1="610" y1="88" x2="726" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="638" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="666" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">11</text>
+  <line x1="666" y1="88" x2="790" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="694" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="722" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">4</text>
+  <line x1="722" y1="88" x2="342" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="750" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="778" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">5</text>
+  <line x1="778" y1="88" x2="406" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="56" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="86" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">0</text>
+  <rect x="60" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="120" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="150" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">1</text>
+  <rect x="124" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="184" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="214" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">2</text>
+  <rect x="188" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="248" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="278" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">3</text>
+  <rect x="252" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="312" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="342" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">4</text>
+  <rect x="316" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="376" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="406" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">5</text>
+  <rect x="380" y="246" width="8.1" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="440" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="470" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="var(--muted)">6</text>
+  <text x="470" y="251" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">free</text>
+  <rect x="504" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="534" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">7</text>
+  <rect x="508" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="568" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="598" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">8</text>
+  <rect x="572" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="632" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="662" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">9</text>
+  <rect x="636" y="246" width="3.2" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="696" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="726" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">10</text>
+  <rect x="700" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="760" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="790" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">11</text>
+  <rect x="764" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The block tables of two sequences after a third one has ended and returned blocks 4, 5 and 6. The strip inside a block shows how much of it is filled with tokens. Neighbouring parts of one sequence may lie in any blocks, and only the last block of each has empty places.</figcaption>
+</figure>
+
+<p>The blocks of one sequence need not be adjacent. In the diagram sequence B has ended, and the growing sequence C has taken over two of its blocks. Since all blocks have the same size, any free block suits any sequence, and memory does not break up into gaps too small to use. Only the end of the last block stays empty.</p>
+
+<p>We calculate the gain for the card of <a href="#s-2-5" data-secref="2.5">Section 2.5</a>, which has 11.79 GiB left for the cache. A block in vLLM 0.36.0 holds 64 tokens, and 1,341 such blocks fit. The requests follow the Orion mix and reach their full length.</p>
+
+<div class="tw" data-kind="computed" data-ref="paged_kv"><table>
+<thead><tr><th>Allocation</th><th>Blocks in the cache</th><th>Sequences</th><th>Empty places</th></tr></thead>
+<tbody>
+<tr><th scope="row">8,192 tokens reserved</th><td>1,341</td><td>10</td><td>69%</td></tr>
+<tr><th scope="row">blocks of 256 tokens</th><td>335</td><td>34</td><td>3.2%</td></tr>
+<tr><th scope="row">blocks of 64 tokens</th><td>1,341</td><td>34</td><td>1.2%</td></tr>
+<tr><th scope="row">blocks of 16 tokens</th><td>5,365</td><td>34</td><td>0.3%</td></tr>
+</tbody></table></div>
+
+<p>Allocating by blocks raises the number of sequences from 10 to 34 in the same memory. The size of the block matters far less. Blocks of 16 tokens save almost one more percentage point, but they need four times as many table entries and do not make room for a single extra sequence. A large block, on the other hand, can be reused less often by requests that begin alike. <a href="#ch-7" data-secref="7">Chapter 7</a> covers the reuse of blocks.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">paged_kv.py</span></figcaption>
+  <pre><code>"""A paged KV cache: blocks are handed out as a sequence grows."""
+from itertools import cycle
+
+CACHE_GIB, TOKEN_BYTES = 11.79, 147_456                       # the card and the model of Chapter 2
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+
+
+class BlockPool:
+    """A block allocator with a block table for every sequence."""
+
+    def __init__(self, blocks: int, size: int) -&gt; None:
+        self.size = size
+        self.free = list(range(blocks))
+        self.tables: dict[str, list[int]] = {}
+        self.tokens: dict[str, int] = {}
+
+    def grow(self, name: str, tokens: int) -&gt; bool:
+        """Extends a sequence to tokens. Changes nothing if blocks run short."""
+        table = self.tables.get(name, [])
+        need = -(-tokens // self.size) - len(table)
+        if need &gt; len(self.free):
+            return False
+        self.tables[name] = table + [self.free.pop(0) for _ in range(need)]
+        self.tokens[name] = tokens
+        return True
+
+    def release(self, name: str) -&gt; None:
+        self.free += self.tables.pop(name)
+        del self.tokens[name]
+
+    def empty(self) -&gt; float:
+        """The share of empty places in the blocks handed out."""
+        return 1 - sum(self.tokens.values()) / (self.size * sum(map(len, self.tables.values())))
+
+
+def admit(pool: BlockPool, reserve: int = 0) -&gt; int:
+    """Admits requests while blocks last. reserve: how many tokens to set aside at once."""
+    for i, (prompt, answer) in enumerate(cycle(PROFILE)):
+        if not pool.grow(str(i), reserve or prompt + answer):
+            return i
+        pool.tokens[str(i)] = prompt + answer
+    raise AssertionError
+
+
+if __name__ == "__main__":
+    small = BlockPool(blocks=12, size=64)
+    for name, tokens in (("A", 200), ("B", 150), ("C", 100), ("A", 260)):
+        small.grow(name, tokens)
+    small.release("B")
+    small.grow("C", 330)
+    for name, table in small.tables.items():
+        print(f"{name}: {small.tokens[name]} tokens, blocks {table}")
+    print(f"free {small.free}, empty places {small.empty():.0%}")
+
+    for size in (16, 64, 256):
+        blocks = int(CACHE_GIB * 2**30 // (size * TOKEN_BYTES))
+        pool = BlockPool(blocks, size)
+        count = admit(pool)
+        print(f"block {size}: blocks {blocks:,}, sequences {count}, empty places {pool.empty():.1%}")
+    whole = BlockPool(int(CACHE_GIB * 2**30 // (64 * TOKEN_BYTES)), 64)
+    reserved = admit(whole, reserve=8_192)
+    print(f"reserving 8,192 tokens: sequences {reserved}, empty places {whole.empty():.0%}")
+    assert count &gt; 3 * reserved</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="need = -(-tokens // self.size) - len(table)">line 20</span><p>A new block is needed only when the last one is full. With blocks of 64 tokens this happens once in 64 decode steps.</p></div>
+    <div><span class="at" data-anchor="if need &gt; len(self.free)">line 21</span><p>When blocks run short, the allocator refuses. The scheduler decides who gives way.</p></div>
+    <div><span class="at" data-anchor="self.free += self.tables.pop(name)">line 28</span><p>The blocks return to the common list and are available to any sequence at once.</p></div>
+  </div>
+</figure>
+
+<p>The figure of 34 describes the moment when every answer has reached its full length. The scheduler does not know this figure, because it does not know how long the answers will be. When vLLM 0.36.0 admits a request, it checks that the whole text of the request fits into the free blocks and reserves nothing for the answer.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> The server can therefore admit more sequences than will fit by the time their answers end.</p>
+
+<h3 id="s-6-6"><span class="num">6.6</span>Preempting sequences</h3>
+
+<dl class="def">
+<dt>Preemption</dt>
+<dd>Returning a running sequence to the queue and freeing all its blocks. The part of the answer that is ready is kept, and the cache is restored later.</dd>
+</dl>
+
+<p>A server preempts a sequence when an answer in progress needs a new block and none is free. The blocks of a sequence are only ever used together, so freeing some of them would be pointless, and the server takes all of them at once. The authors of PagedAttention describe two ways to bring the cache back. It can be copied to the memory of the processor and back again, or it can be computed anew.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a> By default vLLM 0.36.0 computes the cache anew.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> The request and the finished part of its answer then go through prefill as one long request.</p>
+
+<p>Under first-come, first-served the sequence admitted last gives way. It returns to the head of the queue, and no new requests are admitted in the same step.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> The listing applies this rule to an overnight load. We assume that wholesale and network operations order 300 reports, that each request has 1,500 tokens and that the answers have between 1,000 and 2,000.</p>
+
+<div class="tw" data-kind="computed" data-ref="preemption"><table>
+<thead><tr><th>Limit on places</th><th>Throughput</th><th>Preemptions</th><th>Tokens recomputed</th><th>Longest pause in an answer</th></tr></thead>
+<tbody>
+<tr><th scope="row">16</th><td>288 tokens/s</td><td>0</td><td>0</td><td>0.3 s</td></tr>
+<tr><th scope="row">24</th><td>345 tokens/s</td><td>0</td><td>0</td><td>0.4 s</td></tr>
+<tr><th scope="row">32</th><td>381 tokens/s</td><td>0</td><td>0</td><td>1.0 s</td></tr>
+<tr><th scope="row">40</th><td>392 tokens/s</td><td>207</td><td>333,044</td><td>43.3 s</td></tr>
+<tr><th scope="row">256</th><td>392 tokens/s</td><td>231</td><td>374,852</td><td>145.4 s</td></tr>
+</tbody></table></div>
+
+<p>Raising the limit from 16 to 32 increases throughput by a third and causes no preemptions. Beyond that there is hardly any gain. With a limit of 40 the server generates 3% more tokens per second, but it preempts sequences 207 times, and one of the answers breaks off for <data data-kind="computed" data-ref="preemption">43.3 s</data>. A limit of 256 restricts nothing, because the shortage of blocks kept the number of simultaneous sequences in this calculation at 55 or fewer.</p>
+
+<p>Recomputing is cheap in itself, and the wait in the queue is long. One preemption means processing 1,623 tokens again on average, which takes <data data-kind="computed" data-ref="preemption">99 ms</data> and delays the whole batch. After that the preempted sequence waits until another one ends. For an overnight report such a pause does not matter. For an answer that a person is reading on the screen it amounts to a failure.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">preemption.py</span></figcaption>
+  <pre><code>"""Preemption: the blocks have run out and the last admitted sequence gives way."""
+from collections import deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # ms, as in naive_static_batching
+BLOCKS, SIZE = 1_341, 64                                      # the cache from paged_kv
+
+
+@dataclass
+class Sequence:
+    prompt: int
+    answer: int
+    done: int = 0                     # finished answer tokens
+    blocks: int = 0
+    last: float = 0.0                 # when the previous token was ready
+
+
+@dataclass
+class Report:
+    time: float = 0.0
+    tokens: int = 0
+    preemptions: int = 0
+    recomputed: int = 0
+    pause: float = 0.0                # the longest gap inside an answer, ms
+    most: int = 0                     # the largest number of sequences in a step
+
+
+def blocks_for(tokens: int) -&gt; int:
+    return -(-tokens // SIZE)
+
+
+def serve(load: list[tuple[int, int]], limit: int, watermark: int = 0) -&gt; Report:
+    waiting = deque(Sequence(p, a) for p, a in load)
+    running: list[Sequence] = []
+    free, report = BLOCKS, Report()
+    while waiting or running:
+        preempted, i = False, 0
+        while i &lt; len(running):                               # room for one more token of every answer
+            need = blocks_for(running[i].prompt + running[i].done + 1) - running[i].blocks
+            while need &gt; free and len(running) &gt; i:
+                victim = running.pop()                        # the one admitted last is preempted
+                free += victim.blocks
+                victim.blocks = 0
+                waiting.appendleft(victim)
+                preempted = True
+                report.preemptions += 1
+                report.recomputed += victim.prompt + victim.done
+            if i &lt; len(running):
+                running[i].blocks += need
+                free -= need
+            i += 1
+        prefill = 0
+        while waiting and not preempted and len(running) &lt; limit:
+            tokens = waiting[0].prompt + waiting[0].done
+            if blocks_for(tokens + 1) &gt; free - (watermark if running else 0):
+                break
+            sequence = waiting.popleft()
+            sequence.blocks = blocks_for(tokens + 1)
+            free -= sequence.blocks
+            prefill += tokens                                 # after a preemption this includes the unfinished answer
+            running.append(sequence)
+        report.time += STEP + PER_SEQUENCE * len(running) + PER_TOKEN * prefill
+        report.most = max(report.most, len(running))
+        for sequence in running:
+            if sequence.done:
+                report.pause = max(report.pause, report.time - sequence.last)
+            sequence.done, sequence.last = sequence.done + 1, report.time
+            report.tokens += 1
+        free += sum(s.blocks for s in running if s.done == s.answer)
+        running = [s for s in running if s.done &lt; s.answer]
+    return report
+
+
+if __name__ == "__main__":
+    # Our assumption: 300 overnight reports, 1,500 request tokens, 1,000 to 2,000 answer tokens.
+    reports = [(1_500, 1_000 + 100 * (i * 7 % 11)) for i in range(300)]
+    results = {}
+    for limit, watermark in ((16, 0), (24, 0), (32, 0), (40, 0), (256, 0), (256, BLOCKS // 20)):
+        r = results[limit, watermark] = serve(reports, limit, watermark)
+        print(f"limit {limit}, blocks kept free {watermark}: {r.tokens / r.time * 1_000:.0f} tokens/s, "
+              f"preemptions {r.preemptions}, tokens recomputed {r.recomputed:,}, "
+              f"longest pause {r.pause / 1_000:.1f} s, at most {r.most}")
+    r = results[256, 0]
+    average = r.recomputed / r.preemptions
+    print(f"one preemption: recomputing {average:,.0f} tokens, {average * PER_TOKEN:.0f} ms")
+    print(f"mean sequence length {sum(map(sum, reports)) / 300:,.0f} tokens, "
+          f"which fit: {BLOCKS // blocks_for(3_000)}")
+    assert results[32, 0].preemptions == 0 &lt; results[40, 0].preemptions</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="victim = running.pop()">line 41</span><p>The sequence admitted last frees all its blocks. If it is the very one that needs a block, it preempts itself.</p></div>
+    <div><span class="at" data-anchor="waiting.appendleft(victim)">line 44</span><p>The preempted sequence goes to the head of the queue and keeps its finished tokens.</p></div>
+    <div><span class="at" data-anchor="if blocks_for(tokens + 1) &gt; free">line 55</span><p>Only the text that already exists is checked. The spare blocks count as long as at least one sequence is running.</p></div>
+    <div><span class="at" data-anchor="prefill += tokens">line 60</span><p>After a preemption prefill includes the finished part of the answer, so late preemptions cost more.</p></div>
+  </div>
+</figure>
+
+<p>There are two ways to make preemptions rarer. The first is to limit the number of sequences. To choose the limit, divide the number of blocks in the cache by the blocks of an average sequence. In the example the average length is 2,998 tokens, and 28 such sequences fit. Some answers have only begun while others are almost finished, so in the calculation a limit of 32 caused no preemptions either. The second way keeps a few blocks free at admission for the answers in progress. The option <code>--watermark</code> sets this share of the cache and is zero by default.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Keeping 67 blocks free, or 5% of the cache, cuts the preemptions from 231 to 44 at a limit of 256, but the longest pause is still <data data-kind="computed" data-ref="preemption">135.3 s</data>. Interactive use therefore needs the limit, and the spare blocks only supplement it.</p>
+
+<p>Four vLLM metrics show the state of the scheduler.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a> <code>vllm:num_requests_running</code> gives the number of running requests, <code>vllm:num_requests_waiting</code> the length of the queue and <code>vllm:kv_cache_usage_perc</code> the used share of the cache from 0 to 1. The counter <code>vllm:num_preemptions_total</code> accumulates preemptions. A queue with a partly empty cache usually means that the number of places or the token budget restricts admission. The metric <code>vllm:num_requests_waiting_by_reason</code> separates waiting for capacity from other reasons, such as the transfer of a cache or the limit on adapters. A queue with a full cache means a shortage of memory, and raising <code>--max-num-seqs</code> will not shorten it.</p>
+
+<div class="warn"><b>Common mistake</b>Raising <code>--max-num-seqs</code> in response to a growing queue without looking at the cache usage. If the cache is full, new places lead to preemptions. The queue in the metrics gets shorter, and answers in progress stop for tens of seconds.</div>
+
+<p>The kind of load decides the options. Interactive use depends on the gaps between tokens, batch processing on the total running time. The table collects the options of vLLM, and its figures apply to the card and the load of this chapter.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Option</th><th>Interactive use</th><th>Batch processing</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--max-num-seqs</code></th><td>from the ITL limit and no more than memory holds; here 24</td><td>from memory at the average length; here 32</td></tr>
+<tr><th scope="row"><code>--max-num-batched-tokens</code></th><td>1,024 or 2,048</td><td>8,192 and more</td></tr>
+<tr><th scope="row"><code>--long-prefill-token-threshold</code></th><td>half of the budget if long and short requests are mixed</td><td>0, no limit</td></tr>
+<tr><th scope="row"><code>--watermark</code></th><td>a few per cent if there are preemptions</td><td>a few per cent if there are preemptions</td></tr>
+<tr><th scope="row"><code>--scheduling-policy</code></th><td>priority if the server also does background work</td><td>fcfs</td></tr>
+<tr><th scope="row"><code>--max-num-queued-reqs</code></th><td>slots plus the acceptable queue, so that excess requests are refused at once</td><td>leave unset</td></tr>
+</tbody></table></div>
+
+<p>For the shared Orion server we choose the interactive settings: 24 sequences, a budget of 2,048 tokens and a limit of 1,024 tokens for one request. Without splitting, an incident log would stop 23 answers in progress for <data data-kind="computed" data-ref="chunked_prefill">435 ms</data>, and with this budget the gap stays within <data data-kind="computed" data-ref="chunked_prefill">191 ms</data>. If that is not enough, a budget of 1,024 brings it down to <data data-kind="computed" data-ref="chunked_prefill">128 ms</data>. The overnight reports are sent with a low priority or to a separate server. <a href="#ch-15" data-secref="15">Chapter 15</a> covers the rules for dividing capacity between the business units.</p>
+
+<p>SGLang and llama.cpp solve the same problems with other options. The table gives the default behaviour of SGLang 1.0.1 and of llama-server, build b13793.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Decision</th><th>vLLM</th><th>SGLang</th><th>llama-server</th></tr></thead>
+<tbody>
+<tr><th scope="row">Limit on places</th><td><code>--max-num-seqs</code></td><td><code>--max-running-requests</code></td><td>slots, <code>-np</code>; four if unset</td></tr>
+<tr><th scope="row">Tokens in a step</th><td><code>--max-num-<wbr>batched-tokens</code></td><td><code>--chunked-prefill-size</code></td><td><code>-b</code>, 2,048 by default</td></tr>
+<tr><th scope="row">Phase order</th><td>in one step, decode first</td><td>in separate steps, prefill first</td><td>in one step, decode first</td></tr>
+<tr><th scope="row">Out of memory</th><td>preempts the last admitted and recomputes</td><td>first retracts the one with a short answer and a long request</td><td>with a shared cache, pauses the newest request and recomputes</td></tr>
+</tbody></table></div>
+
+<p>SGLang splits a request into chunks, but by default the chunks and decode run in separate steps, and prefill has precedence.<a class="src" data-source="sglang-scheduler" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/scheduler.py" target="_blank" rel="noreferrer">SGLang 1.0.1, scheduler.py</a> The option <code>--enable-mixed-chunk</code> turns the shared step on. SGLang chooses the size of a chunk by the memory of the card, and for 24 GiB it is 4,096 tokens.<a class="src" data-source="sglang-memory-defaults" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/arg_groups/memory_hook.py" target="_blank" rel="noreferrer">SGLang 1.0.1, memory_hook.py</a> When it admits a request, it also estimates how much longer the answers in progress will become, and <code>--schedule-conservativeness</code> sets how cautious the estimate is.<a class="src" data-source="sglang-tuning" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hyperparameter_tuning.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Hyperparameter Tuning</a> SGLang calls preemption retraction.</p>
+
+<p>llama-server assigns requests to slots. A slot corresponds to a place in the batch, and a request without a slot waits in the queue.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> If the number of slots is not given, there are four, and they share one cache. When the shared cache runs out, the server pauses the newest request and computes its cache again later. If the number of slots is given explicitly, the option <code>--kv-unified</code> turns the shared cache on.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<h3 id="s-6-7"><span class="num">6.7</span>Exercise: continuous batching on and off</h3>
+
+<p>The test shows how much of the calculated gain continuous batching delivers on your server. We have not run it, so only the calculation is given below. The test takes a server in which it can be switched off while everything else stays the same. llama-server has such an option. Continuous batching is on by default, and <code>-nocb</code> switches it off.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>With the option off, the server works much like a static batch. It starts the prefill of new requests only when no slot is generating tokens.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> It differs from our calculation in two respects. A finished answer goes to the client at once, and the freed slot takes no part in the following steps, so the steps get shorter towards the end of a batch.</p>
+
+<p>A laptop is enough. Run Qwen3 8B with Q4_K_M weights on four slots, and switch the prompt cache off with <code>--no-cache-prompt</code>. Send 64 different requests of 256 tokens at the same moment. Fix the answer lengths in advance and repeat them in a cycle of 32, 64, 128 and 256 tokens. Run each mode several times in random order, so that the warming of the laptop does not distort the comparison.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Predicted by the calculation</th><th>Off</th><th>On</th></tr></thead>
+<tbody>
+<tr><th scope="row">Busy places out of four</th><td data-kind="computed" data-ref="naive_static_batching">1.9</td><td data-kind="computed" data-ref="continuous_batching">3.8</td></tr>
+<tr><th scope="row">Throughput</th><td data-kind="computed" data-ref="naive_static_batching">55 tokens/s</td><td data-kind="computed" data-ref="continuous_batching">110 tokens/s</td></tr>
+<tr><th scope="row">Mean end-to-end latency</th><td data-kind="computed" data-ref="naive_static_batching">74.3 s</td><td data-kind="computed" data-ref="continuous_batching">33.3 s</td></tr>
+</tbody></table></div>
+
+<p>The constants of the calculation describe the L4, so only the ratios within a row are compared with the laptop. The calculation predicts that throughput doubles. The server will probably show less, because empty slots do not lengthen the step when the option is off. The number of busy places does not depend on the speed of the hardware. A server started with <code>--metrics</code> reports it as <code>llamacpp:n_busy_slots_per_decode</code>, which is compared with the first row.</p>
+
+<p>The result is read in this order. First check that the repeats of one mode agree and that every answer has the length it was given. Then compare the number of busy slots with the calculation. If it matches and throughput has grown less, the reason lies in the duration of the step, which may depend on the number of slots differently on a laptop. If the number of busy slots with the option off is clearly above 1.9, the server forms its batches in another way than we assumed.</p>
+
+<h3 id="s-6-8" data-level="3"><span class="num">6.8</span>In depth: queue order and starvation</h3>
+
+<h4 data-level="3">Four orders under one load</h4>
+<p data-level="3">The order of the queue matters only when there is a queue. In the listing <code>continuous_batching.py</code> the server has eight places, and a request from the Orion load arrives every <data data-kind="computed" data-ref="continuous_batching">1.1 s</data>. The server cannot keep up, and the queue grows over 300 requests. The time to first token in the table includes the wait in that queue.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="continuous_batching"><table>
+<thead><tr><th>Order</th><th>Mean</th><th>Consumer</th><th>Network operations</th><th>Worst</th></tr></thead>
+<tbody>
+<tr><th scope="row">by arrival (FCFS)</th><td>29.0 s</td><td>28.7 s</td><td>30.2 s</td><td>60.4 s</td></tr>
+<tr><th scope="row">priority for consumer</th><td>25.0 s</td><td>1.1 s</td><td>32.0 s</td><td>60.8 s</td></tr>
+<tr><th scope="row">shortest request first</th><td>20.5 s</td><td>1.1 s</td><td>96.7 s</td><td>169.4 s</td></tr>
+<tr><th scope="row">shortest with ageing</th><td>22.7 s</td><td>8.4 s</td><td>58.3 s</td><td>84.8 s</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Serving by arrival spreads the wait evenly. Priority for one unit frees it from waiting almost completely and costs the others about two seconds, because its requests are short. Taking the shortest first gives the lowest mean, but network operations waits three times as long as it does by arrival.</p>
+
+<h4 data-level="3">Starvation</h4>
+<p data-level="3">Starvation occurs when a request waits without any bound because new ones keep moving ahead of it. With the shortest first, a long incident log gets a place only when no shorter request is in the queue. The calculation stops after 300 requests, so the worst wait in the table is finite. As long as the overload lasts, that wait grows with it. Serving by arrival rules starvation out.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a></p>
+<p data-level="3">Ageing bounds the wait by improving the position of a request as time passes. In the last row every second of waiting counts as 100 tokens of length. A request of 6,000 tokens therefore goes ahead of a request of 600 tokens that arrived almost a minute later. The worst wait is half of what it is without ageing, and the mean rises from <data data-kind="computed" data-ref="continuous_batching">20.5 s</data> to <data data-kind="computed" data-ref="continuous_batching">22.7 s</data>.</p>
+
+<h4 data-level="3">What the scheduler knows in advance</h4>
+<p data-level="3">The scheduler knows the length of the request and does not know the length of the answer. Taking the shortest first therefore sorts by the cost of prefill, while the time for which a request will hold its place depends mostly on the answer. In our load wholesale sends shorter requests than network operations and receives longer answers. A client can limit the answer with <code>max_tokens</code>, but the limit is usually set generously and predicts little.</p>
+<p data-level="3">In vLLM 0.36.0 the option <code>--scheduling-policy</code> accepts fcfs and priority. Under the second, every request carries an integer <code>priority</code>. A lower value is served earlier, and the arrival time decides between equal values.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> This queue has no ageing.<a class="src" data-source="vllm-request-queue" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/request_queue.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_queue.py</a> A stream of urgent requests can therefore hold up background work for a long time. The priority also applies to preemption, where the sequence with the highest value of <code>priority</code> gives way.</p>
+<p data-level="3">SGLang 1.0.1 can also order the queue by length. Its policy shortest-prefill-first picks the request with the least prefill, and <code>--shortest-prefill-aging-factor</code> sets the ageing. The factor is zero by default, which means no ageing.<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Whoever turns the policy on should set the factor too.</p>
+<p data-level="3">None of these orders divides capacity fairly. A business unit that sends more requests gets more places. Accounting by tenant and the shares of tenants are covered in <a href="#ch-15" data-secref="15">Chapter 15</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>Why does continuous batching hardly help when all answers have the same length and all requests arrive together?</summary>
+<div class="ans"><p>The gain comes from reusing places that become free before the others. When the lengths are equal, all places become free in the same step, and a static batch does not stand idle either. A difference appears when the lengths vary or the requests arrive at different times.</p></div>
+</details>
+<details>
+<summary>Clients complain that the text stops, yet the mean ITL is normal. Which vLLM option do you check first, and what will the change cost?</summary>
+<div class="ans"><p>Look at the preemption counter first. If it is not growing, long requests cause the stops, and <code>--max-num-batched-tokens</code> should be lowered. The steps become shorter, but the prefill of a long request takes more of them, so its TTFT grows. If there are preemptions, lower <code>--max-num-seqs</code>.</p></div>
+</details>
+<details>
+<summary>The queue is growing and the cache is half empty. How does this differ from a queue with a full cache?</summary>
+<div class="ans"><p>There is free memory, so most likely the number of places or the token budget restricts admission. If the ITL is far from its limit, <code>--max-num-seqs</code> can be raised. With a full cache the same change would cause preemptions, and what helps there is shorter requests, a smaller cache per token or one more server.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>A static batch stands idle until the longest answer is finished. Continuous batching revises the members before every step, and under the Orion load the calculation gives 1.8 times as many tokens per second.</li>
+<li>The token budget of a step limits the pause that a long request causes in the answers in progress. A smaller budget increases the TTFT of the long request itself.</li>
+<li>Blocks of the KV cache are handed out as a sequence grows. Only the end of the last block stays empty, so the same memory holds 34 sequences instead of 10.</li>
+<li>When the blocks run out, vLLM preempts the sequence admitted last and computes its cache again. A limit above what memory holds adds almost no throughput and interrupts answers for tens of seconds.</li>
+<li>For interactive use the limit on places follows from the ITL, for batch processing from memory. The queue length, the cache usage and the number of preemptions show whether the settings are right.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-1" data-secref="1">Chapter 1: the bounds on prefill and decode speed</a>
+<a href="#ch-2" data-secref="2">Chapter 2: memory for the KV cache</a>
+<a href="#ch-3" data-secref="3">Chapter 3: metrics and load tests</a>
+<a href="#ch-7" data-secref="7">Chapter 7: reusing prefixes</a>
+</p>
+</div>
+
+</section>

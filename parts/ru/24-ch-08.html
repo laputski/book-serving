@@ -1,0 +1,726 @@
+<!-- ────────────────────────── ГЛАВА 8 ────────────────────────── -->
+<section class="chapter" id="ch-8">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава восьмая</p>
+    <span class="strata" role="img" aria-label="Слои B и C: модель, сервер модели и планировщик">
+      <i></i><i data-s="B"></i><i data-s="C"></i><i></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-8"><span class="num">8</span>Спекулятивное декодирование</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>объяснить, почему один проход основной модели проверяет несколько черновых токенов;</li>
+<li>применить правило приёма, которое сохраняет распределение ответа;</li>
+<li>рассчитать выигрыш по вероятности приёма, глубине черновика и нагрузке;</li>
+<li>выбрать источник черновых токенов и найти его параметры в своём сервере;</li>
+<li>определить нагрузку, при которой черновик пора укоротить или отключить.</li>
+</ul>
+</div>
+
+<h3 id="s-8-1"><span class="num">8.1</span>Задача: голосовой приём за <data data-kind="required" data-ref="CF2">800 мс</data></h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Досье CF2 · Meridian Health Network</a></span>
+  <span class="tag">12 клиник</span>
+  <span class="tag">горячая линия медсестёр</span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 мс</data> до первого звука</span>
+  <span>сеть клиник</span>
+</div>
+
+<p>Голосовой помощник Meridian принимает звонки пациентов двенадцати клиник, выясняет причину обращения и передаёт запись дежурной медсестре. От конца фразы звонящего до первого звука ответа должно пройти не более <data data-kind="required" data-ref="CF2">800 мс</data>. Как и в <a href="#s-3-1" data-secref="3.1">разделе 3.1</a>, мы принимаем допущение о том, как делится это время. Обнаружение конца фразы занимает <data data-kind="cited" data-ref="book-fde-voice">250 мс</data>, окончательная расшифровка речи — <data data-kind="cited" data-ref="book-fde-voice">100 мс</data>, первый звук синтеза — <data data-kind="cited" data-ref="book-fde-voice">150 мс</data>. Модели остаётся <data data-kind="cited" data-ref="book-fde-voice">300 мс</data>.</p>
+
+<p>Синтез речи начинает работу, когда получает законченную фразу. Срок первой фразы равен времени до первого токена (time to first token, TTFT) плюс среднее время на токен (time per output token, TPOT), умноженное на число остальных токенов фразы. Мы предполагаем фразу из шести токенов. При целевых значениях из <a href="#ch-3" data-secref="3">главы 3</a> она готова через <data data-kind="computed" data-ref="ch-3/goodput">200 мс</data> и ещё пять интервалов по <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data>, то есть через <data data-kind="computed" data-ref="ch-3/goodput">300 мс</data>.</p>
+
+<p>Целевое время на токен достижимо и без спекулятивного декодирования. На карте NVIDIA L40S с моделью Qwen3 8B в FP8 (восьмибитный формат с плавающей точкой) шаг декодирования занимает не меньше <data data-kind="computed" data-ref="ch-5/smoke_test">10,1 мс</data> при трёх одновременных запросах и <data data-kind="computed" data-ref="ch-5/smoke_test">12,9 мс</data> при шестнадцати. Предел равен <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data>. Спекулятивное декодирование сокращает только интервалы между токенами. При трёх запросах пять интервалов занимают по этой границе <data data-kind="computed" data-ref="expected_speedup">51 мс</data>, то есть <data data-kind="computed" data-ref="expected_speedup">6 %</data> от <data data-kind="required" data-ref="CF2">800 мс</data>. Больше <data data-kind="computed" data-ref="expected_speedup">51 мс</data> не сэкономит никакой черновик, если сервер работает вблизи границы.</p>
+
+<p>Поэтому перед включением нужно ответить на три вопроса: какую часть этих <data data-kind="computed" data-ref="expected_speedup">51 мс</data> можно вернуть, чем за неё придётся заплатить и при какой нагрузке выигрыш превращается в потерю. Расчёт этой главы одинаково применим к линии с тремя запросами и к серверу, который ведёт десятки длинных ответов.</p>
+
+<h3 id="s-8-2"><span class="num">8.2</span>Черновые токены и их проверка</h3>
+
+<dl class="def">
+<dt>Спекулятивное декодирование <span class="en">(speculative decoding)</span></dt>
+<dd>Способ порождения, при котором несколько следующих токенов сначала дёшево предсказываются, а затем проверяются моделью за один проход.</dd>
+<dt>Основная модель <span class="en">(target model)</span></dt>
+<dd>Модель, ответ которой нужен пользователю. Она решает, какие предсказанные токены войдут в ответ.</dd>
+<dt>Черновой токен <span class="en">(draft token)</span></dt>
+<dd>Предсказанный токен, который ещё не проверен. Его выдаёт черновая модель (draft model), дополнительный модуль основной модели или поиск по уже имеющемуся тексту.</dd>
+<dt>Глубина черновика <span class="en">(speculation depth)</span></dt>
+<dd>Число черновых токенов, предложенных за один раз. В формулах она обозначена буквой k.</dd>
+<dt>Раунд <span class="en">(round)</span></dt>
+<dd>Порождение черновика, один проход основной модели и решение о приёме.</dd>
+</dl>
+
+<p>В обычном шаге декодирования основная модель вычисляет один токен каждой последовательности, потому что следующий токен зависит от предыдущего. Если продолжение уже предложено, ждать не нужно. Модель получает последний токен ответа и k черновых и за один проход вычисляет вероятности следующего токена после каждого из них. Так же она обрабатывает запрос в фазе prefill (обработка входа), описанной в <a href="#s-1-2" data-secref="1.2">разделе 1.2</a>. Метод независимо предложили две группы авторов.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a><a class="src" data-source="speculative-sampling" href="https://arxiv.org/abs/2302.01318" target="_blank" rel="noreferrer">Chen et al., 2023</a></p>
+
+<p>Такой проход почти не дольше обычного шага, пока время определяется чтением памяти. Веса и KV-кэш (key-value cache, кэш ключей и значений) читаются один раз, сколько бы токенов ни проверялось. На L40S при 16 последовательностях чтение занимает <data data-kind="computed" data-ref="expected_speedup">12,9 мс</data>, а вычисления <data data-kind="computed" data-ref="expected_speedup">0,3 мс</data>. С четырьмя черновыми токенами вычислений становится в пять раз больше, но и они занимают лишь <data data-kind="computed" data-ref="expected_speedup">1,7 мс</data> и укладываются в то же время чтения.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 340" role="img" aria-label="Черновая модель предлагает четыре токена, основная модель проверяет их за один проход, принимает два, заменяет третий и отбрасывает четвёртый вместе с записями KV-кэша" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar8a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="49" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">черновая модель</text>
+  <text x="20" y="65" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">четыре шага</text>
+  <text x="20" y="119" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">основная модель</text>
+  <text x="20" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">один проход</text>
+  <text x="20" y="189" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">проверка</text>
+  <text x="20" y="205" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">слева направо</text>
+  <text x="20" y="243" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">исправление</text>
+  <text x="20" y="259" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">новый токен</text>
+  <text x="20" y="303" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">KV-кэш</text>
+  <text x="20" y="319" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">основной модели</text>
+  <g data-step="1" data-caption="Последний токен ответа, «Как», ещё не проходил через основную модель. Черновая модель продолжает его четырьмя токенами, по одному за шаг."><rect x="190" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="246" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Как</text><rect x="326" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="382" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">давно</text><line x1="302" y1="53" x2="326" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="462" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="518" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">у</text><line x1="438" y1="53" x2="462" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="654" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">него</text><line x1="574" y1="53" x2="598" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="734" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="790" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">болит</text><line x1="710" y1="53" x2="734" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/></g>
+  <g data-step="2" data-caption="Основная модель получает пять токенов сразу и за один проход вычисляет вероятности следующего токена после каждого из них."><rect x="190" y="106" width="656" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="518" y="128" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">один проход по пяти токенам, вероятности после каждого</text><line x1="246" y1="70" x2="246" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="382" y1="70" x2="382" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="518" y1="70" x2="518" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="654" y1="70" x2="654" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="790" y1="70" x2="790" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/></g>
+  <g data-step="3" data-caption="Черновые токены проверяют слева направо. Два приняты, третий отклонён, поэтому четвёртый уже не проверяют."><line x1="382" y1="140" x2="382" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="326" y="176" width="112" height="30" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="382" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">принят</text><line x1="518" y1="140" x2="518" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="462" y="176" width="112" height="30" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="518" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">принят</text><line x1="654" y1="140" x2="654" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="176" width="112" height="30" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="654" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">отклонён</text><line x1="790" y1="140" x2="790" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="734" y="176" width="112" height="30" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="790" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">отброшен</text></g>
+  <g data-step="4" data-caption="Вместо отклонённого токена берётся «вас» из исправленного распределения основной модели. Раунд дал три токена."><line x1="654" y1="206" x2="654" y2="230" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="230" width="112" height="32" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="654" y="251" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">вас</text></g>
+  <g data-step="5" data-caption="Записи кэша основной модели для отклонённого и отброшенного токенов удаляют. Токен «вас» станет первым входом следующего раунда."><rect x="190" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="246" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Как</text><rect x="326" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="382" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">давно</text><rect x="462" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="518" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">у</text><rect x="598" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="654" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">него</text><line x1="606" y1="306" x2="702" y2="306" stroke="var(--line-strong)" stroke-width="1.4"/><rect x="734" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="790" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">болит</text><line x1="742" y1="306" x2="838" y2="306" stroke="var(--line-strong)" stroke-width="1.4"/></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Один раунд с четырьмя черновыми токенами. Основная модель сделала один проход, а ответ вырос на три токена: два принятых и один исправленный. Пунктиром показаны токены, которые ещё не проверены или не вошли в ответ.</figcaption>
+</figure>
+
+<p>Раунд даёт от одного до k + 1 токенов. Если отклонён первый же черновой токен, замену ему выбирает основная модель, и раунд заканчивается одним токеном, как обычный шаг. Если приняты все k, у основной модели уже есть вероятности для следующего места, и она добавляет ещё один токен без нового прохода.</p>
+
+<p>Правило приёма решает, останется ли ответ тем же. Обозначим через p(x) вероятность токена x у основной модели, а через q(x) его вероятность у черновой. Токен x принимается с вероятностью min(1, p(x)/q(x)). Замена отклонённому токену берётся из распределения max(0, p(x) − q(x)), которое делят на его сумму, чтобы вероятности складывались в единицу.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a><a class="src" data-source="speculative-sampling" href="https://arxiv.org/abs/2302.01318" target="_blank" rel="noreferrer">Chen et al., 2023</a></p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы проверить черновой токен">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">naive_speculation.py</span></figcaption>
+      <pre><code>"""Наивная проверка: черновой токен принимается, если основная модель считает его самым вероятным."""
+from fractions import Fraction as F
+
+Distribution = dict[str, F]
+TARGET: Distribution = {"утро": F(5, 10), "день": F(3, 10), "вечер": F(2, 10)}
+DRAFT: Distribution = {"утро": F(7, 10), "день": F(2, 10), "вечер": F(1, 10)}
+
+
+def naive_output(target: Distribution, draft: Distribution) -&gt; Distribution:
+    """Точное распределение токена на выходе: перебраны все черновые токены."""
+    best = max(target, key=lambda token: target[token])
+    output = dict.fromkeys(target, F(0))
+    for proposed, chance in draft.items():
+        if proposed == best:
+            output[proposed] += chance                    # принят без оглядки на вероятность
+        else:
+            for token, p in target.items():               # отклонён, токен выбирает основная модель
+                output[token] += chance * p
+    return output
+
+
+def show(label: str, distribution: Distribution) -&gt; None:
+    print(f"{label}: " + ", ".join(f"{token} {float(p):.0%}" for token, p in distribution.items()))
+
+
+if __name__ == "__main__":
+    show("основная модель", TARGET)
+    show("черновая модель", DRAFT)
+    result = naive_output(TARGET, DRAFT)
+    show("наивная проверка", result)
+    assert sum(result.values()) == 1 and result != TARGET
+    greedy = {token: F(int(token == max(TARGET, key=lambda t: TARGET[t]))) for token in TARGET}
+    assert naive_output(greedy, DRAFT) == greedy          # при жадном выборе ошибки нет</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="if proposed == best:">строка 14</span><p>Токен сравнивают с самым вероятным, а его собственную вероятность не учитывают. Поэтому частый токен получает лишнюю долю.</p></div>
+        <div><span class="at" data-anchor="assert naive_output(greedy">строка 33</span><p>При жадном выборе вся вероятность принадлежит одному токену, и сравнение с ним даёт верный ответ.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="28">
+      <figcaption><span class="file">accept_reject.py</span></figcaption>
+      <pre><code>"""Правило приёма черновых токенов и точная проверка распределения ответа."""
+from __future__ import annotations
+
+from fractions import Fraction as F
+from itertools import product
+
+Distribution = dict[str, F]
+Text = tuple[str, ...]
+WORDS = ("утро", "день", "вечер")
+
+
+def distribution(*tenths: int) -&gt; Distribution:
+    return {word: F(n, 10) for word, n in zip(WORDS, tenths, strict=True)}
+
+
+# Вероятности следующего слова зависят от предыдущего. Первая строка относится к началу ответа.
+TARGET = {"": distribution(5, 3, 2), WORDS[0]: distribution(1, 6, 3), WORDS[1]: distribution(4, 2, 4), WORDS[2]: distribution(3, 3, 4)}
+DRAFT = {"": distribution(7, 2, 1), WORDS[0]: distribution(2, 5, 3), WORDS[1]: distribution(8, 1, 1), WORDS[2]: distribution(0, 5, 5)}
+
+
+def last(text: Text) -&gt; str:
+    return text[-1] if text else ""
+
+
+def acceptance(p: Distribution, q: Distribution, token: str) -&gt; F:
+    return min(F(1), p[token] / q[token])
+
+
+def residual(p: Distribution, q: Distribution) -&gt; Distribution:
+    """Из этого распределения берётся токен взамен отклонённого."""
+    positive = {word: max(F(0), p[word] - q[word]) for word in WORDS}
+    total = sum(positive.values())
+    return {word: value / total for word, value in positive.items()} if total else p
+
+
+def one_token(p: Distribution, q: Distribution, replacement: Distribution) -&gt; Distribution:
+    output = dict.fromkeys(WORDS, F(0))
+    for proposed in WORDS:
+        if q[proposed]:
+            accepted = acceptance(p, q, proposed)
+            output[proposed] += q[proposed] * accepted
+            for word in WORDS:
+                output[word] += q[proposed] * (1 - accepted) * replacement[word]
+    return output
+
+
+def add(outcomes: dict[Text, F], more: dict[Text, F], weight: F) -&gt; None:
+    for text, chance in more.items():
+        outcomes[text] = outcomes.get(text, F(0)) + weight * chance
+
+
+def one_round(text: Text, depth: int) -&gt; dict[Text, F]:
+    """Все исходы одного прохода основной модели с их вероятностями."""
+    p, q = TARGET[last(text)], DRAFT[last(text)]
+    if depth == 0:                                        # весь черновик принят: ещё один токен даёт основная модель
+        return {(*text, word): p[word] for word in WORDS}
+    outcomes: dict[Text, F] = {}
+    for word in WORDS:
+        if q[word]:
+            accepted = acceptance(p, q, word)
+            add(outcomes, one_round((*text, word), depth - 1), q[word] * accepted)
+            add(outcomes, {(*text, other): chance for other, chance in residual(p, q).items()}, q[word] * (1 - accepted))
+    return outcomes
+
+
+def speculative(text: Text, length: int, depth: int) -&gt; dict[Text, F]:
+    """Распределение первых length слов ответа."""
+    if len(text) &gt;= length:
+        return {text[:length]: F(1)}
+    outcomes: dict[Text, F] = {}
+    for longer, chance in one_round(text, depth).items():
+        add(outcomes, speculative(longer, length, depth), chance)
+    return outcomes
+
+
+def ordinary(text: Text) -&gt; F:
+    """Вероятность того же ответа при обычном декодировании."""
+    chance = F(1)
+    for i, word in enumerate(text):
+        chance *= TARGET[last(text[:i])][word]
+    return chance
+
+
+def show(label: str, values: Distribution) -&gt; None:
+    print(f"{label}: " + ", ".join(f"{word} {float(value):.0%}" for word, value in values.items()))
+
+
+if __name__ == "__main__":
+    p, q = TARGET[""], DRAFT[""]
+    show("вероятность приёма", {word: acceptance(p, q, word) for word in WORDS})
+    print(f"принимается в среднем {float(sum(min(p[w], q[w]) for w in WORDS)):.0%}")
+    show("распределение для замены", residual(p, q))
+    show("на выходе", one_token(p, q, residual(p, q)))
+    show("замена прямо из основной модели", one_token(p, q, p))
+    assert one_token(p, q, residual(p, q)) == p != one_token(p, q, p)
+    for depth in (1, 2, 3):
+        found = speculative((), length=4, depth=depth)
+        assert all(found.get(text, F(0)) == ordinary(text) for text in product(WORDS, repeat=4))
+        assert sum(found.values()) == 1
+        print(f"глубина {depth}: {len(WORDS) ** 4} ответ из четырёх слов, все вероятности совпали")</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="return min(F(1), p[token]">строка 26</span><p>Дроби Fraction хранят вероятности без округления, поэтому совпадение распределений проверяется точным равенством.</p></div>
+        <div><span class="at" data-anchor="positive = {word: max">строка 31</span><p>В замену попадают только те токены, которые черновая модель предлагает реже, чем нужно основной.</p></div>
+        <div><span class="at" data-anchor="if depth == 0:">строка 55</span><p>Когда приняты все черновые токены, дополнительный токен берут прямо из распределения основной модели.</p></div>
+        <div><span class="at" data-anchor="return {text[:length]: F(1)}">строка 69</span><p>Последний раунд может дать больше слов, чем нужно. Лишние слова отбрасывают, и вероятности более коротких ответов складываются.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивная программа принимает черновой токен, если он совпал с самым вероятным токеном основной модели, а иначе выбирает токен по её вероятностям. Основная модель отвечает «утро» в половине случаев. После наивной проверки «утро» появляется в <data data-kind="computed" data-ref="naive_speculation">85 %</data> ответов, «день» в <data data-kind="computed" data-ref="naive_speculation">9 %</data> вместо 30 %, «вечер» в <data data-kind="computed" data-ref="naive_speculation">6 %</data> вместо 20 %. Пользователь получает более однообразный текст, как от другой модели, и ни один счётчик сервера этого не покажет.</p>
+    <p>Вторая программа перебирает все исходы раунда и сверяет вероятности ответов из четырёх слов с обычным декодированием. При глубине 1, 2 и 3 у каждого из <data data-kind="computed" data-ref="accept_reject">81</data> ответов та же вероятность, что и без черновика.</p>
+  </div>
+</div>
+
+<p>В примере программы основная модель выбирает слова «утро», «день» и «вечер» с вероятностями 50, 30 и 20 %, а черновая чаще предлагает «утро». Правило принимает в среднем <data data-kind="computed" data-ref="accept_reject">80 %</data> черновых слов и сохраняет исходные 50, 30 и 20 %. Если отклонённое слово заменять прямо по вероятностям основной модели, «утро» появится в <data data-kind="computed" data-ref="accept_reject">60 %</data> случаев. Поэтому важны обе части правила, приём и замена.</p>
+
+<p>После решения о приёме из KV-кэша нужно убрать отклонённые токены, иначе следующий проход учтёт текст, которого нет в ответе. Планировщик vLLM уменьшает число вычисленных токенов запроса на число отклонённых.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> Сервер llama.cpp удаляет последние записи из кэша слота. Если модель не позволяет удалить их по отдельности, он восстанавливает состояние, сохранённое перед раундом, и повторяет проход с принятыми токенами.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> Кэш черновой модели возвращают к тому же месту.</p>
+
+<h3 id="s-8-3"><span class="num">8.3</span>Ожидаемый выигрыш</h3>
+
+<p>Обозначим через α вероятность приёма (acceptance rate) чернового токена при условии, что все токены перед ним приняты. Если она одинакова на каждом месте и не зависит от предыдущих решений, раунд с глубиной k даёт в среднем столько токенов:<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a></p>
+
+<p><code>E = 1 + α + α² + … + αᵏ = (1 − αᵏ⁺¹) / (1 − α)</code></p>
+
+<p>При α = 0,7 и глубине 4 получается <data data-kind="computed" data-ref="expected_speedup">2,77</data> токена, а при глубине 8 только <data data-kind="computed" data-ref="expected_speedup">3,20</data>. Глубокий черновик быстро теряет смысл, потому что до дальнего токена доходит лишь та доля раундов, в которой приняты все предыдущие.</p>
+
+<p>Выигрыш равен времени обычного шага, умноженному на E и делённому на время раунда. Раунд состоит из k шагов черновой модели и одного прохода основной. Время каждого из них мы считаем по модели из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>: оно равно большему из времени вычислений и времени чтения памяти. Основная модель читает те же веса, что и в обычном шаге. Черновая модель Qwen3 0.6B в FP8 читает за каждый свой шаг собственные веса и собственный KV-кэш.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">expected_speedup.py</span></figcaption>
+  <pre><code>"""Ожидаемый выигрыш спекулятивного декодирования по модели шага из раздела 1.4."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+OPERATIONS, BANDWIDTH = 733e12, 864e9     # NVIDIA L40S: операции FP8 в секунду, байты в секунду
+CACHED, GIB = 1_240, 2**30                # токенов в кэше одного запроса
+CACHE_MEMORY = (48 * 0.92 - 1.5) * GIB - 9_435_703_296    # раздел 5.6: остаётся под кэш
+
+
+@dataclass(frozen=True)
+class Model:
+    step_bytes: int                       # веса, которые читает каждый шаг
+    file_bytes: int                       # веса, которые лежат в памяти карты
+    cache_bytes: int                      # кэш на токен
+    operations: int                       # на токен без внимания
+    attention: int                        # на каждый токен в кэше
+
+
+TARGET = Model(8_190_427_136, 9_435_703_296, 147_456, 2 * (6_945_767_424 + 4_096 * 151_936), 4 * 36 * 32 * 128)
+SMALL = Model(440_401_920 + 2 * 1_024 * 151_936, 1_062_975_744, 114_688, 2 * (440_401_920 + 1_024 * 151_936), 4 * 28 * 16 * 128)
+EAGLE3 = Model(799_047_680, 799_047_680, 4_096, 799_047_680, 4 * 1 * 32 * 128)
+DRAFTS: dict[str, Model | None] = {"Qwen3 0.6B": SMALL, "EAGLE-3": EAGLE3, "n-граммы": None}
+
+
+def step(model: Model, sequences: int, tokens: int = 1, share: float = 1.0) -&gt; tuple[float, float]:
+    """Миллисекунды на вычисления и на чтение памяти. share: достижимая доля скорости вычислений."""
+    operations = sequences * tokens * (model.operations + model.attention * CACHED)
+    read = model.step_bytes + sequences * CACHED * model.cache_bytes
+    return 1000 * operations / (OPERATIONS * share), 1000 * read / BANDWIDTH
+
+
+def round_ms(draft: Model | None, sequences: int, depth: int, share: float = 1.0) -&gt; float:
+    drafting = depth * max(step(draft, sequences, share=share)) if draft else 0.0
+    return drafting + max(step(TARGET, sequences, depth + 1, share))
+
+
+def expected_tokens(alpha: float, depth: int) -&gt; float:
+    return sum(alpha**i for i in range(depth + 1))
+
+
+def speedup(draft: Model | None, sequences: int, alpha: float, depth: int, share: float = 1.0) -&gt; float:
+    return max(step(TARGET, sequences, share=share)) * expected_tokens(alpha, depth) / round_ms(draft, sequences, depth, share)
+
+
+def cache_tokens(draft: Model | None) -&gt; float:
+    """Сколько токенов помещается в кэш, если каждый хранят обе модели."""
+    if draft is None:
+        return CACHE_MEMORY / TARGET.cache_bytes
+    return (CACHE_MEMORY - draft.file_bytes) / (TARGET.cache_bytes + draft.cache_bytes)
+
+
+def alpha_for(tokens: float, depth: int) -&gt; float:
+    """Доля приёма, при которой проход даёт в среднем столько токенов."""
+    low, high = 0.0, 1.0
+    for _ in range(50):
+        middle = (low + high) / 2
+        low, high = (middle, high) if expected_tokens(middle, depth) &lt; tokens else (low, middle)
+    return high
+
+
+def rounds(alpha: float, depth: int, tokens: int) -&gt; float:
+    """Среднее число проходов, за которое появятся ещё tokens токенов."""
+    if tokens &lt;= 0:
+        return 0.0
+    chances = [alpha**i * (1 - alpha) for i in range(depth)] + [alpha**depth]
+    return 1 + sum(chance * rounds(alpha, depth, tokens - i) for i, chance in enumerate(chances, start=1))
+
+
+if __name__ == "__main__":
+    for depth in (1, 2, 4, 8):
+        print(f"глубина {depth}, токенов за раунд и доля принятых: " + ", ".join(
+            f"α {a:.1f} → {expected_tokens(a, depth):.2f} ({(expected_tokens(a, depth) - 1) / depth:.0%})" for a in (0.5, 0.7, 0.9)))
+    print("глубина 4, выигрыш при α 0.5, 0.7, 0.9")
+    for sequences in (1, 3, 8, 16, 32, 64):
+        usual, passed = max(step(TARGET, sequences)), round_ms(SMALL, sequences, 4)
+        gains = ", ".join(f"{speedup(SMALL, sequences, a, 4):.2f}" for a in (0.5, 0.7, 0.9))
+        print(f"  n={sequences}: шаг {usual:.1f} ms, черновик {passed - max(step(TARGET, sequences, 5)):.1f} ms, "
+              f"раунд {passed:.1f} ms, {gains}, без выигрыша при α {alpha_for(passed / usual, 4):.2f}")
+    most = int(cache_tokens(SMALL) // CACHED)             # больше запросов не помещается в кэш
+    for a in (0.5, 0.7, 0.9):
+        last = max(n for n in range(1, most + 1) if speedup(SMALL, n, a, 4) &gt; 1)
+        print(f"α {a:.1f}: выигрыш есть до {last} последовательностей из {most}")
+    print(f"Qwen3 8B: {TARGET.cache_bytes // 1_024} КиБ на токен")
+    for name, draft in DRAFTS.items():
+        tokens = cache_tokens(draft)
+        row = ", ".join(f"{speedup(draft, n, 0.6, 3):.2f}" for n in (3, 16, 64))
+        print(f"{name}: " + (f"{draft.file_bytes / 1e9:.2f} GB, {draft.cache_bytes // 1_024} КиБ на токен, " if draft else "") +
+              f"кэша хватает на {tokens:,.0f} токенов, {tokens // 4_096:.0f} × 4096; выигрыш при α 0.6: {row}")
+    for sequences, depth in ((16, 0), (16, 4), (64, 0), (64, 4)):
+        compute, memory = step(TARGET, sequences, depth + 1)
+        print(f"n={sequences}, глубина {depth}: вычисления {compute:.1f} ms, память {memory:.1f} ms, {compute / memory:.0%}")
+    for share in (1.0, 0.2):
+        row = ", ".join(f"{speedup(None, n, 0.3, 8, share):.2f}" for n in (3, 16, 32, 64))
+        print(f"n-граммы, глубина 8, α 0.3, доля скорости вычислений {share:.0%}: {row}")
+    for use, card in {"код": (1.72, 2.17, 2.39, 2.59), "резюме": (1.62, 1.96, 2.13, 2.24)}.items():
+        print(f"EAGLE-3, {use}: α " + ", ".join(f"{alpha_for(tokens, k):.2f}" for k, tokens in enumerate(card, start=1)))
+    usual = max(step(TARGET, 3))
+    print(f"пять интервалов, n=3: {5 * usual:.0f} ms, {5 * usual / 800:.0%} от 800 ms")
+    for name, a, depth in (("Qwen3 0.6B", 0.5, 4), ("Qwen3 0.6B", 0.7, 4), ("Qwen3 0.6B", 0.9, 4), ("EAGLE-3", 0.6, 3)):
+        phrase = rounds(a, depth, 5) * round_ms(DRAFTS[name], 3, depth)
+        print(f"фраза, {name}, α {a:.1f}: {5 * usual:.0f} ms → {phrase:.0f} ms, экономия {5 * usual - phrase:.0f} ms, {(5 * usual - phrase) / 800:.1%} от 800 ms")
+    print(f"prefill черновой модели добавляет {440_401_920 / 6_945_767_424:.0%} операций")
+    slower = 864 / 300                    # память NVIDIA L4 медленнее, чем у L40S
+    passed = slower * round_ms(SMALL, 3, 4)
+    print(f"L4, n=3: {slower * usual:.1f} ms, α 0.7: {passed / expected_tokens(0.7, 4):.1f} ms, 20 ms при α {alpha_for(passed / 20, 4):.2f}")
+    laptop = 400e9                        # Apple M3 Max, байты в секунду
+    for n in (1, 4):
+        base = 1000 * (4_671_766_528 + n * 640 * 147_456) / laptop
+        passed = base + 3 * 1000 * (639_446_688 + n * 640 * 114_688) / laptop
+        print(f"M3 Max, n={n}: шаг {base:.1f} ms, раунд {passed:.1f} ms, выигрыш "
+              + ", ".join(f"{base * expected_tokens(a, 3) / passed:.2f}" for a in (0.3, 0.5, 0.7, 0.9)))
+    assert abs(alpha_for(expected_tokens(0.7, 4), 4) - 0.7) &lt; 1e-9</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="EAGLE3 = Model(">строка 22</span><p>Черновой модуль EAGLE-3 состоит из одного слоя и хранит веса по 16 бит. Для него взята та же скорость операций FP8. На результат это не влияет, потому что время шага определяется чтением памяти.</p></div>
+    <div><span class="at" data-anchor="drafting = depth * max(">строка 34</span><p>Черновая модель делает k шагов подряд, и каждый заново читает её веса и кэши всех запросов.</p></div>
+    <div><span class="at" data-anchor="def alpha_for(">строка 53</span><p>Обратная задача решается делением отрезка пополам. Ею находят порог выигрыша и переводят среднее число токенов из отчёта сервера в α.</p></div>
+    <div><span class="at" data-anchor="def rounds(">строка 62</span><p>Короткая фраза заканчивается внутри раунда, поэтому делить её длину на E нельзя. Функция перебирает все исходы раунда.</p></div>
+  </div>
+</figure>
+
+<p>Таблица рассчитана для L40S, глубины 4 и 1 240 токенов в кэше каждого запроса. В столбце «Запросы» стоит число последовательностей в шаге, в столбце «Порог α» вероятность приёма, ниже которой черновик замедляет ответ.</p>
+
+<div class="tw" data-kind="computed" data-ref="expected_speedup"><table>
+<thead><tr><th>Запросы</th><th>Обычный шаг</th><th>Раунд</th><th>Выигрыш при α = 0,7</th><th>Порог α</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>9,7 мс</td><td>13,8 мс</td><td>1,94</td><td>0,30</td></tr>
+<tr><th scope="row">3</th><td>10,1 мс</td><td>15,6 мс</td><td>1,80</td><td>0,35</td></tr>
+<tr><th scope="row">16</th><td>12,9 мс</td><td>26,9 мс</td><td>1,33</td><td>0,54</td></tr>
+<tr><th scope="row">32</th><td>16,3 мс</td><td>40,8 мс</td><td>1,10</td><td>0,65</td></tr>
+<tr><th scope="row">64</th><td>23,0 мс</td><td>68,6 мс</td><td>0,93</td><td>0,74</td></tr>
+</tbody></table></div>
+
+<p>При одном запросе черновик окупается, если приняты хотя бы три токена из десяти. При 64 запросах порог поднимается до <data data-kind="computed" data-ref="expected_speedup">0,74</data>, и пара моделей с α = 0,7 работает медленнее, чем одна основная модель.</p>
+
+<h4>Допущения формулы</h4>
+
+<p>Вероятность приёма зависит от места в черновике и от текста. Компания Red Hat опубликовала для Qwen3 8B и своего модуля EAGLE-3 среднее число токенов за раунд при разной глубине.<a class="src" data-source="eagle3-qwen3-redhat" href="https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-speculator.eagle3</a> По этим данным на задачах с кодом α снижается с <data data-kind="computed" data-ref="expected_speedup">0,72</data> при глубине 1 до <data data-kind="computed" data-ref="expected_speedup">0,66</data> при глубине 4, а на пересказе текстов с <data data-kind="computed" data-ref="expected_speedup">0,62</data> до <data data-kind="computed" data-ref="expected_speedup">0,58</data>. Расчёт по α, измеренной на первом токене, поэтому завышает пользу глубокого черновика.</p>
+
+<div class="warn">
+<b>Типичная ошибка</b>
+<p>Доля принятых токенов из отчёта сервера меньше α. Сервер делит число принятых токенов на число всех черновых токенов, включая те, до которых проверка не дошла. При α = 0,7 и глубине 4 он покажет <data data-kind="computed" data-ref="expected_speedup">44 %</data>. Если подставить 0,44 в формулу, выигрыш окажется сильно заниженным. Для расчёта берут среднее число токенов за раунд и находят α из формулы.</p>
+</div>
+
+<h4>Первая фраза Meridian</h4>
+
+<p>Для голосовой линии выигрыш мал. Первый токен приходит из prefill, и остаётся получить ещё пять токенов. При трёх запросах, глубине 4 и α = 0,7 черновик сокращает это время на <data data-kind="computed" data-ref="expected_speedup">16 мс</data>, то есть на <data data-kind="computed" data-ref="expected_speedup">2,0 %</data> от <data data-kind="required" data-ref="CF2">800 мс</data>. При α = 0,5 экономия равна <data data-kind="computed" data-ref="expected_speedup">4 мс</data>, при α = 0,9 она достигает <data data-kind="computed" data-ref="expected_speedup">29 мс</data>. Одновременно растёт время до первого токена, потому что вход обрабатывает и черновая модель. Её prefill добавляет около <data data-kind="computed" data-ref="expected_speedup">6 %</data> операций.</p>
+
+<p>Черновая модель занимает и память. Её веса и её KV-кэш размещаются там же, где кэш основной модели. Вместо <data data-kind="computed" data-ref="expected_speedup">246 651</data> токена карта вмещает <data data-kind="computed" data-ref="expected_speedup">134 686</data>, а число запросов предельной длины 4 096 токенов сокращается с <data data-kind="computed" data-ref="expected_speedup">60</data> до <data data-kind="computed" data-ref="expected_speedup">32</data>. Линии Meridian достаточно и такого числа запросов, потому что её сервер ограничен 16 запросами.</p>
+
+<p>Для карты с медленной памятью тот же расчёт выглядит иначе. В <a href="#s-5-1" data-secref="5.1">разделе 5.1</a> мы исключили NVIDIA L4, поскольку её шаг дольше <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data>. При трёх запросах он занимает не меньше <data data-kind="computed" data-ref="expected_speedup">29,1 мс</data>. С черновиком и α = 0,7 среднее время на токен снижается до <data data-kind="computed" data-ref="expected_speedup">16,2 мс</data>, а предел <data data-kind="computed" data-ref="expected_speedup">20 мс</data> соблюдается, если α не ниже примерно <data data-kind="computed" data-ref="expected_speedup">0,58</data>. Тогда выполнение требования зависит от того, насколько предсказуем разговор. Для линии с целевым уровнем 99 % мы такой выбор не рекомендуем, а для пакетной или внутренней задачи его стоит проверить.</p>
+
+<h3 id="s-8-4"><span class="num">8.4</span>Черновая модель, MTP, EAGLE, n-граммы</h3>
+
+<p>Черновые токены получают четырьмя способами. Они различаются тем, что нужно обучить, сколько памяти они занимают и на каком тексте угадывают.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Способ</th><th>Что обучают</th><th>Память</th><th>Где уместен</th></tr></thead>
+<tbody>
+<tr><th scope="row">Черновая модель</th><td>ничего, если в семействе есть малая модель</td><td>веса и полный KV-кэш второй модели</td><td>мало одновременных запросов, любой текст</td></tr>
+<tr><th scope="row">MTP</th><td>модуль вместе с основной моделью</td><td>модуль и его кэш</td><td>модели, выпущенные с этим модулем</td></tr>
+<tr><th scope="row">EAGLE</th><td>модуль для одной основной модели</td><td>один слой и его кэш</td><td>постоянная модель и текст, похожий на обучающий</td></tr>
+<tr><th scope="row">n-граммы</th><td>ничего</td><td>таблица в памяти узла</td><td>ответ повторяет запрос: правка, пересказ, код</td></tr>
+</tbody></table></div>
+
+<p>Черновой моделью обычно служит малая модель того же семейства с тем же словарём. У Qwen3 0.6B и Qwen3 8B словарь общий, и таблицы эмбеддингов обеих моделей содержат по 151 936 строк.<a class="src" data-source="qwen3-06b-config" href="https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 0.6B, config.json</a><a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a> Веса Qwen3 0.6B в FP8 занимают <data data-kind="computed" data-ref="expected_speedup">1,06 ГБ</data>.<a class="src" data-source="qwen3-06b-fp8" href="https://huggingface.co/Qwen/Qwen3-0.6B-FP8" target="_blank" rel="noreferrer">Qwen3 0.6B FP8</a> Кэш малой модели при этом лишь немного меньше, чем у большой: <data data-kind="computed" data-ref="expected_speedup">112 КиБ</data> на токен против <data data-kind="computed" data-ref="expected_speedup">144 КиБ</data>, потому что у неё 28 слоёв и те же восемь KV-голов. Эту пару документация vLLM приводит как пример, с глубиной 5.<a class="src" data-source="vllm-spec-draft" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/draft_model.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Draft Models</a></p>
+
+<p>Многотокенное предсказание (multi-token prediction, MTP) добавляет к модели модуль, который предсказывает ещё один токен вперёд. В DeepSeek-V3 он состоит из одного блока Transformer и матрицы проекции, а таблицу эмбеддингов и выходную матрицу использует общие с моделью. Авторы сообщают, что второй токен принимается в <data data-kind="cited" data-ref="deepseek-v3-report">85</data>–<data data-kind="cited" data-ref="deepseek-v3-report">90 %</data> случаев, а скорость порождения возрастает в <data data-kind="cited" data-ref="deepseek-v3-report">1,8</data> раза.<a class="src" data-source="deepseek-v3-report" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3 Technical Report</a> Модуль обучают вместе с моделью, поэтому MTP доступен лишь там, где его опубликовал разработчик. В конфигурации Qwen3 8B его нет.<a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a></p>
+
+<p>В методе EAGLE небольшой модуль обучают под готовую основную модель. Он получает её внутренние состояния, поэтому его токены принимают чаще, чем токены отдельной модели того же размера.<a class="src" data-source="llama-speculative" href="https://github.com/ggml-org/llama.cpp/blob/b13793/docs/speculative.md" target="_blank" rel="noreferrer">llama.cpp b13793, Speculative Decoding</a> Первая версия предсказывает состояние предпоследнего слоя с помощью одного слоя декодера.<a class="src" data-source="eagle" href="https://arxiv.org/abs/2401.15077" target="_blank" rel="noreferrer">Li et al., EAGLE, 2024</a> EAGLE-2 строит из черновых токенов дерево и выбирает его форму по уверенности модуля, без нового обучения.<a class="src" data-source="eagle-2" href="https://arxiv.org/abs/2406.16858" target="_blank" rel="noreferrer">Li et al., EAGLE-2, 2024</a> EAGLE-3 предсказывает сами токены и использует состояния нижних, средних и верхних слоёв. По данным авторов, она в <data data-kind="cited" data-ref="eagle-3">1,4</data> раза быстрее EAGLE-2 при одном запросе.<a class="src" data-source="eagle-3" href="https://arxiv.org/abs/2503.01840" target="_blank" rel="noreferrer">Li et al., EAGLE-3, 2025</a></p>
+
+<p>Поиск по n-граммам обходится без модели. n-грамма (n-gram) означает n токенов подряд. Сервер ищет последние токены ответа в запросе или в уже порождённом тексте и предлагает то, что следовало за ними. Обучать модуль и хранить его веса на карте не требуется. Автор метода сообщает об ускорении в <data data-kind="cited" data-ref="prompt-lookup">2</data>–<data data-kind="cited" data-ref="prompt-lookup">4</data> раза на задачах, где ответ повторяет вход.<a class="src" data-source="prompt-lookup" href="https://github.com/apoorvumang/prompt-lookup-decoding" target="_blank" rel="noreferrer">Prompt Lookup Decoding</a> В обычной беседе, по измерениям NVIDIA, проход даёт в среднем около <data data-kind="cited" data-ref="trtllm-ngram">1,3</data> токена, а при переводе это число может превышать <data data-kind="cited" data-ref="trtllm-ngram">4,0</data>.<a class="src" data-source="trtllm-ngram" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/blogs/tech_blog/blog07_NGram_performance_Analysis_And_Auto_Enablement.md" target="_blank" rel="noreferrer">TensorRT LLM, N-Gram Speculative Decoding</a></p>
+
+<h4>Поддержка в серверах</h4>
+
+<p>Все четыре сервера поддерживают каждый из способов. В таблице приведены значения, которые указывают в параметрах закреплённых версий.</p>
+
+<div class="tw" data-kind="cited" data-ref="vllm-speculative sglang-speculative trtllm-speculative llama-speculative"><table>
+<thead><tr><th>Способ</th><th>vLLM 0.36.0</th><th>SGLang 1.0.1</th><th>TensorRT LLM 1.3.0</th><th>llama.cpp b13793</th></tr></thead>
+<tbody>
+<tr><th scope="row">Черновая модель</th><td>draft_model</td><td>STANDALONE</td><td>DraftTarget</td><td>draft-simple</td></tr>
+<tr><th scope="row">MTP</th><td>mtp</td><td>NEXTN или EAGLE</td><td>MTP</td><td>draft-mtp</td></tr>
+<tr><th scope="row">EAGLE</th><td>eagle, eagle3</td><td>EAGLE, EAGLE3</td><td>Eagle3</td><td>draft-eagle3</td></tr>
+<tr><th scope="row">n-граммы</th><td>ngram, suffix</td><td>NGRAM</td><td>NGram</td><td>ngram-simple и другие</td></tr>
+</tbody></table></div>
+
+<p>В vLLM способ и глубину задают в одном параметре <code>--speculative-config</code>, полями <code>method</code> и <code>num_speculative_tokens</code>.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a> В SGLang для этого служат <code>--speculative-algorithm</code> и <code>--speculative-num-steps</code>. Режим <code>NGRAM</code> в SGLang несовместим со смешиванием prefill и decode в одном шаге. Если смешивание было включено параметром <code>--enable-mixed-chunk</code>, паузы из <a href="#s-6-4" data-secref="6.4">раздела 6.4</a> вернутся.<a class="src" data-source="sglang-speculative" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Speculative Decoding</a> TensorRT LLM принимает настройку в файле YAML, а из семейства EAGLE документация обещает только третью версию.<a class="src" data-source="trtllm-speculative" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/speculative-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Speculative Decoding</a> В llama.cpp способ выбирает <code>--spec-type</code>, а глубину задаёт <code>--spec-draft-n-max</code>, по умолчанию она равна трём.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<h4>Готовые веса для Qwen3 8B</h4>
+
+<p>Для Qwen3 8B опубликовано несколько модулей EAGLE-3 от сторонних команд. Мы прочитали описания трёх из них. Модуль RedHatAI распространяется под Apache 2.0 и обучен на открытых наборах диалогов с выключенным режимом рассуждений.<a class="src" data-source="eagle3-qwen3-redhat" href="https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-speculator.eagle3</a> Модуль Tengyunw выпущен под лицензией MIT, но его описание требует заменить файл в коде SGLang.<a class="src" data-source="eagle3-qwen3-tengyunw" href="https://huggingface.co/Tengyunw/qwen3_8b_eagle3" target="_blank" rel="noreferrer">Tengyunw, qwen3_8b_eagle3</a> Описание модуля AngelSlim ссылается на собственную лицензию проекта. Её текст лежит в репозитории, и до использования модуля его нужно прочитать.<a class="src" data-source="eagle3-qwen3-angelslim" href="https://huggingface.co/AngelSlim/Qwen3-8B_eagle3" target="_blank" rel="noreferrer">AngelSlim, Qwen3-8B_eagle3</a> Для Meridian подходит первый, потому что её модель тоже работает без режима рассуждений. Его описание относится к исходным весам Qwen3 8B и не упоминает веса FP8, а данных о речи пациентов в нём нет. Вероятность приёма поэтому измеряют на своих разговорах.</p>
+
+<h3 id="s-8-5"><span class="num">8.5</span>Влияние загрузки сервера</h3>
+
+<p>С ростом числа одновременных запросов выигрыш уменьшается. На диаграмме он рассчитан для той же карты и того же запроса.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="expected_speedup">
+<svg viewBox="0 0 880 392" role="img" aria-label="Выигрыш от четырёх черновых токенов убывает с числом последовательностей: при доле приёма 0,5 он исчезает после 11 последовательностей, при 0,7 после 47, при 0,9 сохраняется до 64" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">во сколько раз меньше время на токен</text>
+  <line x1="85" y1="330" x2="90" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="334" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,5</text>
+  <line x1="85" y1="272" x2="90" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="276" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1,0</text>
+  <line x1="85" y1="214" x2="90" y2="214" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="218" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1,5</text>
+  <line x1="85" y1="156" x2="90" y2="156" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="160" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2,0</text>
+  <line x1="85" y1="98" x2="90" y2="98" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="102" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2,5</text>
+  <line x1="85" y1="40" x2="90" y2="40" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="44" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3,0</text>
+  <line x1="90" y1="40" x2="90" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="90" y1="330" x2="660" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="90" y1="330" x2="90" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="90" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1</text>
+  <line x1="153.333" y1="330" x2="153.333" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="153.333" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <line x1="225.714" y1="330" x2="225.714" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="225.714" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">16</text>
+  <line x1="370.476" y1="330" x2="370.476" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="370.476" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">32</text>
+  <line x1="515.238" y1="330" x2="515.238" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="515.238" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">48</text>
+  <line x1="660" y1="330" x2="660" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="660" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">64</text>
+  <text x="375" y="374" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">число последовательностей в шаге</text>
+  <line x1="90" y1="272" x2="660" y2="272" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <polyline points="90.0,55.1 99.0,68.0 108.1,79.4 117.1,89.6 126.2,98.8 135.2,107.1 144.3,114.7 153.3,121.6 162.4,127.9 171.4,133.7 180.5,139.0 189.5,144.0 198.6,148.6 207.6,152.9 216.7,156.9 225.7,160.6 234.8,164.1 243.8,167.4 252.9,170.5 261.9,173.4 271.0,176.2 280.0,178.8 289.0,181.3 298.1,183.6 307.1,185.9 316.2,188.0 325.2,190.0 334.3,191.9 343.3,193.7 352.4,195.5 361.4,197.2 370.5,198.8 379.5,200.3 388.6,201.8 397.6,203.2 406.7,204.6 415.7,205.9 424.8,207.1 433.8,208.3 442.9,209.5 451.9,210.6 461.0,211.7 470.0,212.8 479.0,213.8 488.1,214.8 497.1,215.7 506.2,216.6 515.2,217.5 524.3,218.4 533.3,219.2 542.4,220.0 551.4,220.8 560.5,221.6 569.5,222.3 578.6,223.0 587.6,223.7 596.7,224.4 605.7,225.1 614.8,225.7 623.8,226.3 632.9,226.9 641.9,227.5 651.0,228.1 660.0,228.7" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,162.6 99.0,171.3 108.1,179.0 117.1,185.9 126.2,192.2 135.2,197.8 144.3,202.9 153.3,207.6 162.4,211.8 171.4,215.8 180.5,219.4 189.5,222.8 198.6,225.9 207.6,228.8 216.7,231.5 225.7,234.0 234.8,236.4 243.8,238.6 252.9,240.7 261.9,242.7 271.0,244.6 280.0,246.3 289.0,248.0 298.1,249.6 307.1,251.1 316.2,252.5 325.2,253.9 334.3,255.2 343.3,256.5 352.4,257.6 361.4,258.8 370.5,259.9 379.5,260.9 388.6,261.9 397.6,262.9 406.7,263.8 415.7,264.7 424.8,265.5 433.8,266.3 442.9,267.1 451.9,267.9 461.0,268.6 470.0,269.3 479.0,270.0 488.1,270.7 497.1,271.3 506.2,272.0 515.2,272.6 524.3,273.1 533.3,273.7 542.4,274.3 551.4,274.8 560.5,275.3 569.5,275.8 578.6,276.3 587.6,276.8 596.7,277.2 605.7,277.7 614.8,278.1 623.8,278.5 632.9,278.9 641.9,279.3 651.0,279.7 660.0,280.1" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,230.5 99.0,236.6 108.1,242.0 117.1,246.8 126.2,251.2 135.2,255.1 144.3,258.7 153.3,261.9 162.4,264.9 171.4,267.7 180.5,270.2 189.5,272.6 198.6,274.7 207.6,276.8 216.7,278.7 225.7,280.4 234.8,282.1 243.8,283.6 252.9,285.1 261.9,286.5 271.0,287.8 280.0,289.0 289.0,290.2 298.1,291.3 307.1,292.4 316.2,293.4 325.2,294.3 334.3,295.2 343.3,296.1 352.4,296.9 361.4,297.7 370.5,298.5 379.5,299.2 388.6,299.9 397.6,300.6 406.7,301.2 415.7,301.8 424.8,302.4 433.8,303.0 442.9,303.6 451.9,304.1 461.0,304.6 470.0,305.1 479.0,305.6 488.1,306.0 497.1,306.5 506.2,306.9 515.2,307.3 524.3,307.7 533.3,308.1 542.4,308.5 551.4,308.9 560.5,309.3 569.5,309.6 578.6,309.9 587.6,310.3 596.7,310.6 605.7,310.9 614.8,311.2 623.8,311.5 632.9,311.8 641.9,312.1 651.0,312.3 660.0,312.6" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,192.0 99.0,191.4 108.1,190.7 117.1,190.1 126.2,189.5 135.2,188.9 144.3,188.4 153.3,187.8 162.4,187.3 171.4,186.8 180.5,186.3 189.5,185.8 198.6,185.4 207.6,184.9 216.7,184.5 225.7,184.0 234.8,183.6 243.8,183.2 252.9,182.8 261.9,182.5 271.0,182.1 280.0,181.7 289.0,181.4 298.1,181.0 307.1,180.7 316.2,180.4 325.2,180.1 334.3,179.8 343.3,179.5 352.4,179.2 361.4,178.9 370.5,178.6 379.5,178.3 388.6,178.1 397.6,177.8 406.7,177.5 415.7,177.3 424.8,177.1 433.8,176.8 442.9,176.6 451.9,176.4 461.0,176.1 470.0,175.9 479.0,175.7 488.1,175.5 497.1,175.3 506.2,175.1 515.2,174.9 524.3,174.7 533.3,174.5 542.4,174.3 551.4,174.1 560.5,173.9 569.5,173.8 578.6,173.6 587.6,173.4 596.7,173.3 605.7,173.1 614.8,172.9 623.8,172.8 632.9,172.6 641.9,172.5 651.0,172.3 660.0,172.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="8 4"/>
+  <circle cx="180.5" cy="270.2" r="4" fill="var(--sB)" opacity=".85"/>
+  <text x="182.476" y="260.209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">11</text>
+  <circle cx="506.2" cy="272.0" r="4" fill="var(--sB)" opacity=".85"/>
+  <text x="508.19" y="261.956" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">47</text>
+  <text x="672" y="232.662" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0,9</text>
+  <text x="672" y="284.1" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0,7</text>
+  <text x="672" y="316.613" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0,5</text>
+  <text x="672" y="176.173" font-family="Inter,sans-serif" font-size="11" fill="currentColor">EAGLE-3, α = 0,6</text>
+  <text x="672" y="268" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">выигрыша нет</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Выигрыш по расчёту для L40S. Сплошные линии относятся к черновой модели Qwen3 0.6B и глубине 4, пунктирная кривая к модулю EAGLE-3 и глубине 3. Точками отмечено последнее число последовательностей, при котором выигрыш ещё есть: <data data-kind="computed" data-ref="expected_speedup">11</data> при α = 0,5 и <data data-kind="computed" data-ref="expected_speedup">47</data> при α = 0,7. При α = 0,9 черновик выгоден во всём диапазоне.</figcaption>
+</figure>
+
+<p>В этом расчёте выигрыш отнимает KV-кэш черновой модели. Основная модель читает кэш каждого запроса один раз за раунд, а черновая читает свой кэш в каждом из четырёх шагов. При 64 запросах черновые шаги занимают <data data-kind="computed" data-ref="expected_speedup">45,6 мс</data>, почти вдвое больше обычного шага основной модели, который длится <data data-kind="computed" data-ref="expected_speedup">23,0 мс</data>. У модуля EAGLE-3 один слой и <data data-kind="computed" data-ref="expected_speedup">4 КиБ</data> кэша на токен, поэтому его кривая не опускается.</p>
+
+<p>Вторая причина связана с вычислениями. Проверка k черновых токенов увеличивает число операций основной модели в k + 1 раз. При 64 запросах без черновика вычисления занимают <data data-kind="computed" data-ref="expected_speedup">6 %</data> времени чтения памяти, а с глубиной 4 уже <data data-kind="computed" data-ref="expected_speedup">30 %</data>. Пиковой скорости из документа на карту сервер не достигает, поэтому на практике запас меньше. Допустим для проверки, что ему доступна пятая часть пика. Тогда поиск по n-граммам с глубиной 8 и α = 0,3 даёт выигрыш <data data-kind="computed" data-ref="expected_speedup">1,43</data> при трёх запросах и замедляет ответ почти вдвое при 64, до <data data-kind="computed" data-ref="expected_speedup">0,53</data> от обычной скорости. Когда вычисления становятся пределом, непринятые токены отнимают время у чужих запросов.</p>
+
+<p>Измерения других авторов подтверждают направление. Команда SGLang измерила пропускную способность с модулями EAGLE на карте H100 с моделью LLaMA-Instruct 3.1 8B. За единицу принята скорость без черновика.<a class="src" data-source="eagle-3" href="https://arxiv.org/abs/2503.01840" target="_blank" rel="noreferrer">Li et al., EAGLE-3, 2025</a></p>
+
+<div class="tw" data-kind="cited" data-ref="eagle-3"><table>
+<thead><tr><th>Запросов в шаге</th><th>EAGLE</th><th>EAGLE-3</th></tr></thead>
+<tbody>
+<tr><th scope="row">2</th><td>1,40</td><td>1,81</td></tr>
+<tr><th scope="row">8</th><td>1,23</td><td>1,62</td></tr>
+<tr><th scope="row">24</th><td>0,93</td><td>1,39</td></tr>
+<tr><th scope="row">64</th><td>0,99</td><td>1,38</td></tr>
+</tbody></table></div>
+
+<p>Первая версия EAGLE уже при 24 запросах замедляла сервер, а EAGLE-3 сохраняла выигрыш и при 64. Наш расчёт такого снижения для EAGLE-3 не показывает: при α = 0,6 он даёт <data data-kind="computed" data-ref="expected_speedup">1,70</data> при трёх запросах и <data data-kind="computed" data-ref="expected_speedup">1,86</data> при 64. Он учитывает только чтение памяти и пиковую скорость вычислений, поэтому оценивает выигрыш сверху. В другой работе с моделью Llama 2 7B и черновой моделью на 160 млн параметров шаг для 50 запросов удлинялся с <data data-kind="cited" data-ref="turbospec">7,4 мс</data> до <data data-kind="cited" data-ref="turbospec">12,6 мс</data> при глубине 2.<a class="src" data-source="turbospec" href="https://arxiv.org/abs/2406.14066" target="_blank" rel="noreferrer">Liu et al., TurboSpec</a> Раунд окупается там, только если даёт в среднем больше 1,7 токена.</p>
+
+<h4>Выбор глубины во время работы</h4>
+
+<p>Подходящая глубина зависит от нагрузки и от текста, а они меняются в течение дня. Программа оценивает α по последним проверенным токенам, рассчитывает время на токен для пяти глубин и выбирает лучшую. Если выигрыш меньше 5 %, черновик отключается. Тогда оценка перестаёт обновляться, поэтому раз в десять раундов программа пробует один черновой токен.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">adaptive_depth.py</span></figcaption>
+  <pre><code>"""Глубина черновика выбирается по измеренной доле приёма и по числу последовательностей."""
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+DEPTHS = (0, 1, 2, 4, 8)
+Phase = tuple[str, int, float]            # название, число последовательностей, доля приёма
+PHASES: tuple[Phase, ...] = (("тихий час, типовой вопрос", 3, 0.8), ("тихий час, разговор", 3, 0.3),
+                             ("пик, типовой вопрос", 48, 0.8), ("пик, разговор", 48, 0.3))
+
+
+def ms(weights: int, cache: int, sequences: int) -&gt; float:
+    """Чтение весов и кэшей на L40S, 1 240 токенов в каждом запросе."""
+    return 1000 * (weights + cache * 1_240 * sequences) / 864e9
+
+
+def round_ms(sequences: int, depth: int) -&gt; float:
+    return ms(8_190_427_136, 147_456, sequences) + depth * ms(751_566_848, 114_688, sequences)
+
+
+def token_ms(alpha: float, sequences: int, depth: int) -&gt; float:
+    return round_ms(sequences, depth) / sum(alpha**i for i in range(depth + 1))
+
+
+@dataclass
+class Controller:
+    alpha: float = 0.5                    # начальная оценка доли приёма
+    weight: float = 0.05                  # вес одного наблюдения
+    margin: float = 0.05                  # меньший выигрыш не оправдывает черновика
+    probe: int = 10                       # раз в столько раундов выключенный черновик пробуют снова
+    idle: int = 0
+
+    def depth(self, sequences: int) -&gt; int:
+        best = min(DEPTHS, key=lambda k: token_ms(self.alpha, sequences, k))
+        if token_ms(self.alpha, sequences, 0) &lt; (1 + self.margin) * token_ms(self.alpha, sequences, best):
+            self.idle += 1
+            return 1 if self.idle % self.probe == 0 else 0
+        return best
+
+    def observe(self, depth: int, accepted: int) -&gt; None:
+        checked = min(accepted + 1, depth)                # токены после первого отклонённого не проверяются
+        for i in range(checked):
+            self.alpha += self.weight * ((1.0 if i &lt; accepted else 0.0) - self.alpha)
+
+
+def run(phases: tuple[Phase, ...], fixed: int | None, rounds: int = 2_000) -&gt; tuple[list[float], list[float]]:
+    """Среднее время на токен и средняя глубина в каждой фазе."""
+    rng, controller = random.Random(8), Controller()
+    times, depths = [], []
+    for _, sequences, alpha in phases:
+        spent, tokens, drafted = 0.0, 0, 0
+        for _ in range(rounds):
+            depth = controller.depth(sequences) if fixed is None else fixed
+            accepted = 0
+            while accepted &lt; depth and rng.random() &lt; alpha:
+                accepted += 1
+            controller.observe(depth, accepted)
+            spent, tokens, drafted = spent + round_ms(sequences, depth), tokens + accepted + 1, drafted + depth
+        times.append(spent / tokens)
+        depths.append(drafted / rounds)
+    return times, depths
+
+
+if __name__ == "__main__":
+    print("; ".join(f"{name}: n={n}, α {alpha}" for name, n, alpha in PHASES))
+    table = {str(k): run(PHASES, k)[0] for k in DEPTHS}
+    table["адаптивно"], chosen = run(PHASES, None)
+    for label, times in table.items():
+        print(f"глубина {label}: " + ", ".join(f"{t:.1f}" for t in times) + " ms")
+    print("средняя глубина: " + ", ".join(f"{d:.1f}" for d in chosen))
+    for i in range(len(PHASES)):
+        best = min(times[i] for label, times in table.items() if label.isdigit())
+        assert table["адаптивно"][i] &lt; 1.10 * best</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="return 1 if self.idle">строка 38</span><p>Без пробных токенов отключённый черновик не включился бы снова, даже когда текст стал предсказуемым.</p></div>
+    <div><span class="at" data-anchor="checked = min(accepted + 1, depth)">строка 42</span><p>Токены после первого отклонённого не проверялись. Если считать их отклонёнными, оценка α будет занижена.</p></div>
+    <div><span class="at" data-anchor="while accepted &lt; depth and">строка 56</span><p>Модель условная: в ней все запросы одной фазы предсказуемы одинаково, и один запрос представляет весь шаг.</p></div>
+  </div>
+</figure>
+
+<p>Мы задали четыре условные фазы дня. Типовые вопросы о симптомах предсказуемы, для них α = 0,8, а в свободном разговоре α = 0,3. В тихий час в шаге участвуют 3 запроса, на пике 48. В ячейках указано среднее время на токен.</p>
+
+<div class="tw" data-kind="computed" data-ref="adaptive_depth"><table>
+<thead><tr><th>Фаза</th><th>Без черновика</th><th>Глубина 4</th><th>По измерениям</th></tr></thead>
+<tbody>
+<tr><th scope="row">Тихий час, типовой вопрос</th><td>10,1 мс</td><td>4,6 мс</td><td>4,7 мс</td></tr>
+<tr><th scope="row">Тихий час, разговор</th><td>10,1 мс</td><td>10,9 мс</td><td>9,1 мс</td></tr>
+<tr><th scope="row">Пик, типовой вопрос</th><td>19,6 мс</td><td>16,1 мс</td><td>15,5 мс</td></tr>
+<tr><th scope="row">Пик, разговор</th><td>19,6 мс</td><td>38,1 мс</td><td>20,0 мс</td></tr>
+</tbody></table></div>
+
+<p>Постоянная глубина 4 даёт выигрыш, пока текст предсказуем. В разговоре на пике она почти удваивает время на токен. Выбор по измерениям близок к лучшему в каждой фазе, а на пике в разговоре пробные токены поднимают его с <data data-kind="computed" data-ref="adaptive_depth">19,6 мс</data> до <data data-kind="computed" data-ref="adaptive_depth">20,0 мс</data>.</p>
+
+<p>Серверы умеют менять глубину сами, но по умолчанию этого не делают:</p>
+<ul>
+<li>vLLM принимает таблицу <code>num_speculative_tokens_per_batch_size</code>, где каждому диапазону числа запросов назначена глубина. Документация называет проверенными EAGLE, EAGLE-3 и DFlash и предупреждает, что с другими способами таблица может не работать.<a class="src" data-source="vllm-spec-dynamic" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/dynamic_speculative_decoding.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Dynamic Speculative Decoding</a></li>
+<li>vLLM с полем <code>enable_adaptive_verification</code> на каждом шаге решает, сколько черновых токенов проверять. Для этого сервер оценивает вероятность приёма и измеряет при запуске стоимость шага.<a class="src" data-source="vllm-spec-adaptive" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/adaptive_verification.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Adaptive Verification</a></li>
+<li>SGLang с параметром <code>--speculative-adaptive</code> следит за средним числом принятых токенов. Режим работает для EAGLE и EAGLE-3 при единственном варианте токена на шаг. По умолчанию от 64 запросов черновик отключается.<a class="src" data-source="sglang-adaptive" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/adaptive_speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Adaptive Speculative Decoding</a></li>
+<li>TensorRT LLM отключает черновик, когда число запросов превышает <code>max_concurrency</code>. Поле действует только при исполнении на PyTorch и по умолчанию не задано.<a class="src" data-source="trtllm-llm-args" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/llmapi/llm_args.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, llm_args.py</a></li>
+</ul>
+
+<p>Для обычной черновой модели документация SGLang не обещает переключения по нагрузке. Документация vLLM предлагает режим <code>enable_adaptive_verification</code> для всех способов с черновой моделью или модулем, но комментарий в коде настроек той же версии называет только способ DSpark. Поэтому режим сначала проверяют на своей паре моделей, а без него глубину выбирают один раз, под пиковую нагрузку. О пользе черновика судят по TPOT и по числу токенов за раунд. В vLLM второе число возвращается в поле <code>mean_acceptance_length</code>, если сервер запущен с <code>--per-request-spec-decode-metrics summary</code>. Поле заполняется для запросов с одним вариантом ответа, а в потоке приходит только вместе с данными о расходе токенов. Разработчики называют эту возможность экспериментальной.<a class="src" data-source="vllm-spec-metrics" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/acceptance_metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, acceptance metrics</a></p>
+
+<p>Для Meridian мы оставляем спекулятивное декодирование выключенным. Требование выполняется без него, ожидаемая экономия составляет <data data-kind="computed" data-ref="expected_speedup">2,0 %</data> от <data data-kind="required" data-ref="CF2">800 мс</data> при α = 0,7, а черновая модель удлиняет prefill и занимает почти половину кэша. Если нагрузочное испытание из <a href="#s-3-7" data-secref="3.7">раздела 3.7</a> покажет TPOT у предела <data data-kind="computed" data-ref="ch-3/goodput">20 мс</data>, первым кандидатом станет модуль EAGLE-3. По расчёту он экономит почти столько же, <data data-kind="computed" data-ref="expected_speedup">15 мс</data> при α = 0,6 и глубине 3, и оставляет под кэш <data data-kind="computed" data-ref="expected_speedup">234 712</data> токенов.</p>
+
+<h3 id="s-8-6"><span class="num">8.6</span>Упражнение с черновой моделью</h3>
+
+<p>Опыт покажет, насколько настоящий выигрыш отстаёт от расчётного и как он зависит от текста. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Для опыта достаточно ноутбука. Запустите на llama-server сборки b13793 модель Qwen3 8B с весами Q4_K_M, а черновой моделью возьмите Qwen3 0.6B с весами Q8_0, файл занимает 639 МБ.<a class="src" data-source="qwen3-06b-gguf" href="https://huggingface.co/Qwen/Qwen3-0.6B-GGUF" target="_blank" rel="noreferrer">Qwen3 0.6B GGUF</a> Форматы весов описаны в <a href="#s-9-6" data-secref="9.6">разделе 9.6</a>.</p>
+
+<p>Запустите сервер дважды, с черновиком и без него. Общие параметры: <code>--parallel 4</code>, <code>--ctx-size 8192</code>, <code>--no-cache-prompt</code>, <code>--reasoning off</code> и <code>--metrics</code>. Для черновика добавьте файл малой модели в <code>--spec-draft-model</code>, способ <code>--spec-type draft-simple</code> и глубину <code>--spec-draft-n-max 3</code>. Температура равна нулю, чтобы повторы можно было сравнивать.</p>
+
+<p>Отправляйте запросы по одному и по четыре одновременно. Возьмите запросы по 512 токенов и ответы ровно по 256 токенов с параметром <code>ignore_eos</code>. Подготовьте тексты двух видов: вопрос со свободным ответом и просьба переписать приведённый текст с небольшой правкой. Для каждого из восьми сочетаний выполните по 32 запроса, а порядок серий сделайте случайным, чтобы нагрев ноутбука не исказил сравнение.</p>
+
+<p>Предсказание следует той же модели шага и рассчитано для ноутбука с Apple M3 Max. Его память передаёт <data data-kind="cited" data-ref="apple-m3-max">400 ГБ/с</data>, в кэше запроса в среднем 640 токенов, глубина равна 3. Обычный шаг занимает не меньше <data data-kind="computed" data-ref="expected_speedup">11,9 мс</data> для одного запроса и <data data-kind="computed" data-ref="expected_speedup">12,6 мс</data> для четырёх.</p>
+
+<div class="tw" data-kind="computed" data-ref="expected_speedup"><table>
+<thead><tr><th>Вероятность приёма α</th><th>Выигрыш, 1 запрос</th><th>Выигрыш, 4 запроса</th></tr></thead>
+<tbody>
+<tr><th scope="row">0,3</th><td>0,98</td><td>0,91</td></tr>
+<tr><th scope="row">0,5</th><td>1,29</td><td>1,21</td></tr>
+<tr><th scope="row">0,7</th><td>1,75</td><td>1,63</td></tr>
+<tr><th scope="row">0,9</th><td>2,37</td><td>2,21</td></tr>
+</tbody></table></div>
+
+<p>При переписывании мы ожидаем более высокую α, потому что следующий токен часто стоит в запросе. Сами значения α расчёт не предсказывает.</p>
+
+<p>Результат читают в таком порядке. Сначала по журналу сервера находят среднее число токенов за раунд, он печатает его как <code>mean len</code> рядом с долей принятых токенов.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> По этому числу и формуле из <a href="#s-8-3" data-secref="8.3">раздела 8.3</a> определяют α и строку таблицы. Затем сравнивают выигрыш по TPOT, измеренный клиентом. Расчёт не учитывает время вычислений, поэтому измеренный выигрыш, вероятно, окажется ниже. Если при четырёх запросах он падает намного сильнее, чем в таблице, предел задают вычисления. Если тексты ответов с черновиком и без него различаются, причиной может быть округление, потому что проход обрабатывает другое число токенов. Тогда сравнивают качество ответов.</p>
+
+<h3 id="s-8-7" data-level="3"><span class="num">8.7</span>Вглубь: почему распределение ответа сохраняется</h3>
+
+<h4 data-level="3">Доказательство для одного токена</h4>
+<p data-level="3">Токен x попадает в ответ одним из двух путей. Первый путь: черновая модель предложила x, и он принят. Вероятность этого равна q(x) · min(1, p(x)/q(x)) = min(q(x), p(x)).</p>
+<p data-level="3">Второй путь: черновой токен отклонён, а x взят как замена. Обозначим через β сумму min(p(y), q(y)) по всем токенам y. Это вероятность приёма, и отклонение происходит с вероятностью 1 − β. Разность p(y) − min(p(y), q(y)) равна max(0, p(y) − q(y)). Сумма всех p(y) равна единице, поэтому сумма этих разностей равна 1 − β. На неё и делят при нормировании, так что замена равна x с вероятностью max(0, p(x) − q(x)) / (1 − β). Произведение 1 − β на эту величину равно max(0, p(x) − q(x)).</p>
+<p data-level="3">Складываем оба пути и получаем min(p(x), q(x)) + max(0, p(x) − q(x)). Если p(x) больше q(x), сумма равна q(x) + p(x) − q(x), то есть p(x). Если p(x) не больше q(x), она равна p(x) + 0. В обоих случаях получается p(x), какой бы ни была черновая модель. От неё зависит только β, то есть скорость.</p>
+<p data-level="3">В примере программы <code>accept_reject.py</code> минимумы для трёх слов равны 0,5, 0,2 и 0,1, поэтому β составляет <data data-kind="computed" data-ref="accept_reject">80 %</data>. Разности равны 0, 0,1 и 0,1, и после деления на 0,2 замена с равной вероятностью выбирает «день» или «вечер».</p>
+
+<h4 data-level="3">От одного токена к ответу</h4>
+<p data-level="3">Черновой токен проверяют, только если все токены перед ним уже вошли в ответ. Значит, p и q вычислены для того же начала текста, которое получит пользователь, и доказательство применимо к каждому месту. Токены после отклонённого отбрасывают целиком, поэтому они на ответ не влияют. Вероятность ответа равна произведению вероятностей его токенов, как при обычном декодировании. Программа проверяет это перебором: при глубине 1, 2 и 3 вероятности всех <data data-kind="computed" data-ref="accept_reject">81</data> ответов из четырёх слов совпадают точно.</p>
+
+<h4 data-level="3">Жадный черновик</h4>
+<p data-level="3">Черновая модель может обходиться без случайного выбора и всегда предлагать самый вероятный токен. Тогда q равна единице для одного токена, он принимается с вероятностью p(x), а замена берётся из p без этого токена. Доказательство остаётся в силе. Хранить распределения черновой модели при этом не нужно, но при случайном выборе токены принимаются реже. В нашем примере β равнялась бы 0,5 вместо 0,8.</p>
+<p data-level="3">Жадный черновик включён по умолчанию в vLLM и llama.cpp. В vLLM полное правило выбирают полем <code>draft_sample_method</code> со значением probabilistic, в llama.cpp параметром <code>--spec-draft-sampling</code> с тем же значением.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a><a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a> Без него llama.cpp выбирает токен основной моделью и сравнивает его с черновым, что даёт ту же вероятность приёма p(x).<a class="src" data-source="llama-sampling" href="https://github.com/ggml-org/llama.cpp/blob/b13793/common/sampling.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, sampling.cpp</a> В SGLang проверку по отношению p/q включает <code>--speculative-use-rejection-sampling</code>.<a class="src" data-source="sglang-speculative" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Speculative Decoding</a></p>
+
+<h4 data-level="3">Почему текст всё же может измениться</h4>
+<p data-level="3">Доказательство относится к распределению и ничего не говорит об отдельном ответе. При случайном выборе тот же запрос с тем же начальным числом может дать другой текст, потому что случайные числа расходуются в другом порядке. Частота каждого ответа остаётся прежней.</p>
+<p data-level="3">При жадном выборе тексты должны совпадать, но и здесь возможны расхождения. Числа с плавающей точкой складываются с округлением, и результат зависит от порядка операций, а он меняется вместе с числом токенов в проходе. Когда у двух токенов почти одинаковая вероятность, последняя цифра решает, какой из них первый. Документация vLLM называет метод сохраняющим распределение в пределах точности вычислений и отдельно предупреждает о влиянии точности и размера батча на текст.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a> Поэтому несовпадение одного ответа не доказывает ошибку. Проверяют качество на наборе задач, как описано в <a href="#s-9-5" data-secref="9.5">разделе 9.5</a>.</p>
+
+<h4 data-level="3">Ослабленные правила приёма</h4>
+<p data-level="3">Приём можно сделать мягче и получить более длинные серии токенов, но доказательство тогда не действует. Leviathan и соавторы умножают q(x) на коэффициент l меньше единицы. Ни один токен не станет вероятнее, чем p(x)/l, однако нижней границы для вероятности уже нет. На их модели T5-XXL коэффициент 0,5 повышает расчётное ускорение с <data data-kind="cited" data-ref="speculative-decoding">2,5</data> до <data data-kind="cited" data-ref="speculative-decoding">3,1</data> раза.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a></p>
+<p data-level="3">Похожие режимы есть в серверах, и все они выключены по умолчанию. TensorRT LLM для MTP может принимать токен, который входит в число самых вероятных, пока модель рассуждает.<a class="src" data-source="trtllm-speculative" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/speculative-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Speculative Decoding</a> В vLLM правило FLy иногда принимает отклонённый токен, если следующие черновые токены согласуются с основной моделью. Документация прямо называет его приближённым и предупреждает о возможном ухудшении ответов.<a class="src" data-source="vllm-spec-fly" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/fly.md" target="_blank" rel="noreferrer">vLLM 0.36.0, FLy Verification</a> С таким правилом сервер фактически работает с другой моделью. Для клиники его допускают только через проверку качества, так же как переход на веса с меньшим числом бит.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Сервер сообщает, что при глубине 4 принято 44 % черновых токенов. Чему равна α и сколько токенов даёт раунд?</summary>
+<div class="ans"><p>Принято 0,44 × 4, то есть около 1,77 токена за раунд, и ещё один добавляет основная модель. Раунд даёт 2,77 токена. По формуле это соответствует α = 0,7. Сервер включил в знаменатель токены после первого отклонённого, хотя их никто не проверял.</p></div>
+</details>
+<details>
+<summary>После запуска с черновой моделью TPOT ночью снизился, а днём вырос. Как это объяснить и что изменить?</summary>
+<div class="ans"><p>Днём в шаге больше запросов. Черновая модель читает кэш каждого запроса на каждом своём шаге, а проверка умножает вычисления основной модели. Порог α поднимается выше достигнутого значения. Глубину уменьшают под дневную нагрузку, назначают её по числу запросов или переходят на модуль с малым собственным кэшем.</p></div>
+</details>
+<details>
+<summary>Почему черновую модель нельзя назвать причиной ухудшения ответов, если правило приёма соблюдено?</summary>
+<div class="ans"><p>При верном приёме и верной замене распределение ответа совпадает с распределением основной модели при любой черновой. Плохая черновая модель снижает только скорость. Если качество упало, проверяют, не включено ли ослабленное правило, не изменились ли веса или параметры выбора токена основной модели.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Основная модель проверяет несколько черновых токенов за один проход, потому что веса и KV-кэш читаются один раз.</li>
+<li>Приём с вероятностью min(1, p/q) и замена из положительной разности сохраняют распределение ответа. Сравнение с самым вероятным токеном при случайном выборе его искажает.</li>
+<li>Выигрыш зависит от вероятности приёма, глубины и нагрузки. Для пары Qwen3 8B и 0.6B на L40S порог α растёт с 0,30 при одном запросе до 0,74 при 64.</li>
+<li>Черновая модель читает свой кэш на каждом шаге, модуль EAGLE-3 почти не имеет кэша, а поиск по n-граммам полезен там, где ответ повторяет запрос.</li>
+<li>Линия Meridian выполняет требование без черновика. Он сократил бы ожидание первого звука примерно на 2 %, поэтому мы его не включаем.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-1" data-secref="1">Глава 1: границы скорости prefill и декодирования</a>
+<a href="#ch-6" data-secref="6">Глава 6: состав шага и число одновременных запросов</a>
+<a href="#ch-9" data-secref="9">Глава 9: форматы весов и проверка качества</a>
+<a href="#ch-14" data-secref="14">Глава 14: метрики сервера модели</a>
+</p>
+</div>
+</section>

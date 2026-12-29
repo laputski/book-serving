@@ -1,0 +1,726 @@
+<!-- ────────────────────────── CHAPTER 8 ────────────────────────── -->
+<section class="chapter" id="ch-8">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter eight</p>
+    <span class="strata" role="img" aria-label="Layers B and C: the model, the model server and scheduler">
+      <i></i><i data-s="B"></i><i data-s="C"></i><i></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-8"><span class="num">8</span>Speculative decoding</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>explain why one pass of the target model checks several draft tokens;</li>
+<li>apply the acceptance rule that preserves the output distribution;</li>
+<li>calculate the gain from the acceptance rate, the depth of the draft and the load;</li>
+<li>choose a source of draft tokens and find its options in your server;</li>
+<li>determine the load at which the draft should be shortened or switched off.</li>
+</ul>
+</div>
+
+<h3 id="s-8-1"><span class="num">8.1</span>The task: voice intake within <data data-kind="required" data-ref="CF2">800 ms</data></h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-1" data-secref="G.1">Case CF2 · Meridian Health Network</a></span>
+  <span class="tag">12 clinics</span>
+  <span class="tag">nurse helpline</span>
+  <span class="tag"><data data-kind="required" data-ref="CF2">800 ms</data> to first sound</span>
+  <span>network of clinics</span>
+</div>
+
+<p>Meridian's voice assistant takes calls from the patients of twelve clinics, finds out why they are calling and passes the record to the nurse on duty. From the end of the caller's phrase to the first sound of the reply, no more than <data data-kind="required" data-ref="CF2">800 ms</data> may pass. As in <a href="#s-3-1" data-secref="3.1">Section 3.1</a>, we assume how this time is divided. Detecting the end of the phrase takes <data data-kind="cited" data-ref="book-fde-voice">250 ms</data>, the final transcript <data data-kind="cited" data-ref="book-fde-voice">100 ms</data> and the first synthesised sound <data data-kind="cited" data-ref="book-fde-voice">150 ms</data>. The model is left with <data data-kind="cited" data-ref="book-fde-voice">300 ms</data>.</p>
+
+<p>Speech synthesis starts once it has a complete phrase. The first phrase is ready after the time to first token (TTFT) plus the mean time per output token (TPOT) multiplied by the number of remaining tokens in the phrase. We assume a phrase of six tokens. With the targets of <a href="#ch-3" data-secref="3">Chapter 3</a> it is ready after <data data-kind="computed" data-ref="ch-3/goodput">200 ms</data> and five more intervals of <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data>, which makes <data data-kind="computed" data-ref="ch-3/goodput">300 ms</data>.</p>
+
+<p>The target time per token can be met without speculative decoding. On an NVIDIA L40S with Qwen3 8B in FP8 (eight-bit floating point), a decode step takes at least <data data-kind="computed" data-ref="ch-5/smoke_test">10.1 ms</data> with three simultaneous requests and <data data-kind="computed" data-ref="ch-5/smoke_test">12.9 ms</data> with sixteen. The limit is <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data>. Speculative decoding shortens only the intervals between tokens. With three requests the five intervals take <data data-kind="computed" data-ref="expected_speedup">51 ms</data> by this bound, or <data data-kind="computed" data-ref="expected_speedup">6%</data> of the <data data-kind="required" data-ref="CF2">800 ms</data>. If the server runs close to its bound, no draft can save more than that.</p>
+
+<p>Three questions therefore come before switching it on: how much of those <data data-kind="computed" data-ref="expected_speedup">51 ms</data> can be recovered, what that costs, and at what load the gain turns into a loss. The calculation in this chapter applies equally to a line with three requests and to a server that produces dozens of long answers at once.</p>
+
+<h3 id="s-8-2"><span class="num">8.2</span>Draft tokens and their verification</h3>
+
+<dl class="def">
+<dt>Speculative decoding</dt>
+<dd>A way of generating text in which several next tokens are first predicted cheaply and then checked by the model in one pass.</dd>
+<dt>Target model</dt>
+<dd>The model whose answer the user needs. It decides which of the predicted tokens enter the answer.</dd>
+<dt>Draft token</dt>
+<dd>A predicted token that has not been checked yet. It comes from a draft model, from an additional module of the target model, or from a search in the text that already exists.</dd>
+<dt>Speculation depth</dt>
+<dd>The number of draft tokens proposed at one time. Formulas denote it by k.</dd>
+<dt>Round</dt>
+<dd>Producing the draft, one pass of the target model and the decision on what to accept.</dd>
+</dl>
+
+<p>In an ordinary decode step the target model computes one token for each sequence, because the next token depends on the previous one. When a continuation has already been proposed, there is nothing to wait for. The model takes the last token of the answer and k draft tokens and computes, in one pass, the probabilities of the next token after each of them. It processes a prompt in the same way during prefill, described in <a href="#s-1-2" data-secref="1.2">Section 1.2</a>. Two groups of authors proposed the method independently.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a><a class="src" data-source="speculative-sampling" href="https://arxiv.org/abs/2302.01318" target="_blank" rel="noreferrer">Chen et al., 2023</a></p>
+
+<p>Such a pass takes hardly longer than an ordinary step as long as memory reads determine the time. The weights and the KV cache (key-value cache) are read once, however many tokens are checked. On the L40S with 16 sequences, reading takes <data data-kind="computed" data-ref="expected_speedup">12.9 ms</data> and compute <data data-kind="computed" data-ref="expected_speedup">0.3 ms</data>. Four draft tokens multiply the compute by five, yet it still takes only <data data-kind="computed" data-ref="expected_speedup">1.7 ms</data> and fits within the same reading time.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 340" role="img" aria-label="The draft model proposes four tokens, the target model checks them in one pass, accepts two, replaces the third and discards the fourth together with its KV cache entries" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar8a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="49" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">draft model</text>
+  <text x="20" y="65" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">four steps</text>
+  <text x="20" y="119" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">target model</text>
+  <text x="20" y="135" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">one pass</text>
+  <text x="20" y="189" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">check</text>
+  <text x="20" y="205" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">left to right</text>
+  <text x="20" y="243" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">correction</text>
+  <text x="20" y="259" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">new token</text>
+  <text x="20" y="303" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">KV cache</text>
+  <text x="20" y="319" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">of the target</text>
+  <g data-step="1" data-caption="The last token of the answer, “How”, has not yet gone through the target model. The draft model continues it with four tokens, one per step."><rect x="190" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="246" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">How</text><rect x="326" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="382" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">long</text><line x1="302" y1="53" x2="326" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="462" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="518" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">have</text><line x1="438" y1="53" x2="462" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="654" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">they</text><line x1="574" y1="53" x2="598" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="734" y="36" width="112" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8" stroke-dasharray="5 4"/><text x="790" y="58" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">been</text><line x1="710" y1="53" x2="734" y2="53" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/></g>
+  <g data-step="2" data-caption="The target model receives five tokens at once and in one pass computes the probabilities of the next token after each of them."><rect x="190" y="106" width="656" height="34" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="518" y="128" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">one pass over five tokens, probabilities after each of them</text><line x1="246" y1="70" x2="246" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="382" y1="70" x2="382" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="518" y1="70" x2="518" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="654" y1="70" x2="654" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><line x1="790" y1="70" x2="790" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/></g>
+  <g data-step="3" data-caption="The draft tokens are checked from left to right. Two are accepted and the third is rejected, so the fourth is no longer checked."><line x1="382" y1="140" x2="382" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="326" y="176" width="112" height="30" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="382" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">accepted</text><line x1="518" y1="140" x2="518" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="462" y="176" width="112" height="30" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="518" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">accepted</text><line x1="654" y1="140" x2="654" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="176" width="112" height="30" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="654" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">rejected</text><line x1="790" y1="140" x2="790" y2="176" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="734" y="176" width="112" height="30" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="790" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">discarded</text></g>
+  <g data-step="4" data-caption="The rejected token is replaced by “you”, drawn from the corrected distribution of the target model. The round has produced three tokens."><line x1="654" y1="206" x2="654" y2="230" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar8a)"/><rect x="598" y="230" width="112" height="32" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="654" y="251" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">you</text></g>
+  <g data-step="5" data-caption="The target cache entries of the rejected and the discarded token are removed. The token “you” becomes the first input of the next round."><rect x="190" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="246" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">How</text><rect x="326" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="382" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">long</text><rect x="462" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="518" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">have</text><rect x="598" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="654" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">they</text><line x1="606" y1="306" x2="702" y2="306" stroke="var(--line-strong)" stroke-width="1.4"/><rect x="734" y="290" width="112" height="32" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 4"/><text x="790" y="311" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">been</text><line x1="742" y1="306" x2="838" y2="306" stroke="var(--line-strong)" stroke-width="1.4"/></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> One round with four draft tokens. The target model made one pass, and the answer grew by three tokens: two accepted ones and one correction. Dashed outlines mark tokens that are not yet checked or did not enter the answer.</figcaption>
+</figure>
+
+<p>A round yields between one and k + 1 tokens. If the very first draft token is rejected, the target model picks its replacement, and the round ends with one token like an ordinary step. If all k are accepted, the target model already has the probabilities for the next position and adds one more token without a new pass.</p>
+
+<p>The acceptance rule decides whether the answer stays the same. Let p(x) be the probability of token x under the target model and q(x) its probability under the draft model. Token x is accepted with probability min(1, p(x)/q(x)). A rejected token is replaced by a draw from max(0, p(x) − q(x)), divided by its sum so that the probabilities add up to one.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a><a class="src" data-source="speculative-sampling" href="https://arxiv.org/abs/2302.01318" target="_blank" rel="noreferrer">Chen et al., 2023</a></p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to check a draft token">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">naive_speculation.py</span></figcaption>
+      <pre><code>"""Naive check: a draft token is accepted when the target model considers it the most likely."""
+from fractions import Fraction as F
+
+Distribution = dict[str, F]
+TARGET: Distribution = {"morning": F(5, 10), "afternoon": F(3, 10), "evening": F(2, 10)}
+DRAFT: Distribution = {"morning": F(7, 10), "afternoon": F(2, 10), "evening": F(1, 10)}
+
+
+def naive_output(target: Distribution, draft: Distribution) -&gt; Distribution:
+    """The exact distribution of the output token: every draft token is enumerated."""
+    best = max(target, key=lambda token: target[token])
+    output = dict.fromkeys(target, F(0))
+    for proposed, chance in draft.items():
+        if proposed == best:
+            output[proposed] += chance                    # accepted whatever its probability
+        else:
+            for token, p in target.items():               # rejected, the target model picks the token
+                output[token] += chance * p
+    return output
+
+
+def show(label: str, distribution: Distribution) -&gt; None:
+    print(f"{label}: " + ", ".join(f"{token} {float(p):.0%}" for token, p in distribution.items()))
+
+
+if __name__ == "__main__":
+    show("target model", TARGET)
+    show("draft model", DRAFT)
+    result = naive_output(TARGET, DRAFT)
+    show("naive check", result)
+    assert sum(result.values()) == 1 and result != TARGET
+    greedy = {token: F(int(token == max(TARGET, key=lambda t: TARGET[t]))) for token in TARGET}
+    assert naive_output(greedy, DRAFT) == greedy          # with greedy selection there is no error</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="if proposed == best:">line 14</span><p>The token is compared with the most likely one, and its own probability is ignored. A frequent token therefore gets more than its share.</p></div>
+        <div><span class="at" data-anchor="assert naive_output(greedy">line 33</span><p>With greedy selection the whole probability belongs to one token, and comparing with it gives the right answer.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="28">
+      <figcaption><span class="file">accept_reject.py</span></figcaption>
+      <pre><code>"""The acceptance rule for draft tokens and an exact check of the output distribution."""
+from __future__ import annotations
+
+from fractions import Fraction as F
+from itertools import product
+
+Distribution = dict[str, F]
+Text = tuple[str, ...]
+WORDS = ("morning", "afternoon", "evening")
+
+
+def distribution(*tenths: int) -&gt; Distribution:
+    return {word: F(n, 10) for word, n in zip(WORDS, tenths, strict=True)}
+
+
+# The next word depends on the previous one. The first row is for the start of the answer.
+TARGET = {"": distribution(5, 3, 2), WORDS[0]: distribution(1, 6, 3), WORDS[1]: distribution(4, 2, 4), WORDS[2]: distribution(3, 3, 4)}
+DRAFT = {"": distribution(7, 2, 1), WORDS[0]: distribution(2, 5, 3), WORDS[1]: distribution(8, 1, 1), WORDS[2]: distribution(0, 5, 5)}
+
+
+def last(text: Text) -&gt; str:
+    return text[-1] if text else ""
+
+
+def acceptance(p: Distribution, q: Distribution, token: str) -&gt; F:
+    return min(F(1), p[token] / q[token])
+
+
+def residual(p: Distribution, q: Distribution) -&gt; Distribution:
+    """A rejected token is replaced by a draw from this distribution."""
+    positive = {word: max(F(0), p[word] - q[word]) for word in WORDS}
+    total = sum(positive.values())
+    return {word: value / total for word, value in positive.items()} if total else p
+
+
+def one_token(p: Distribution, q: Distribution, replacement: Distribution) -&gt; Distribution:
+    output = dict.fromkeys(WORDS, F(0))
+    for proposed in WORDS:
+        if q[proposed]:
+            accepted = acceptance(p, q, proposed)
+            output[proposed] += q[proposed] * accepted
+            for word in WORDS:
+                output[word] += q[proposed] * (1 - accepted) * replacement[word]
+    return output
+
+
+def add(outcomes: dict[Text, F], more: dict[Text, F], weight: F) -&gt; None:
+    for text, chance in more.items():
+        outcomes[text] = outcomes.get(text, F(0)) + weight * chance
+
+
+def one_round(text: Text, depth: int) -&gt; dict[Text, F]:
+    """Every outcome of one pass of the target model with its probability."""
+    p, q = TARGET[last(text)], DRAFT[last(text)]
+    if depth == 0:                                        # the whole draft is accepted: the target model adds a token
+        return {(*text, word): p[word] for word in WORDS}
+    outcomes: dict[Text, F] = {}
+    for word in WORDS:
+        if q[word]:
+            accepted = acceptance(p, q, word)
+            add(outcomes, one_round((*text, word), depth - 1), q[word] * accepted)
+            add(outcomes, {(*text, other): chance for other, chance in residual(p, q).items()}, q[word] * (1 - accepted))
+    return outcomes
+
+
+def speculative(text: Text, length: int, depth: int) -&gt; dict[Text, F]:
+    """The distribution of the first length words of the answer."""
+    if len(text) &gt;= length:
+        return {text[:length]: F(1)}
+    outcomes: dict[Text, F] = {}
+    for longer, chance in one_round(text, depth).items():
+        add(outcomes, speculative(longer, length, depth), chance)
+    return outcomes
+
+
+def ordinary(text: Text) -&gt; F:
+    """The probability of the same answer in ordinary decoding."""
+    chance = F(1)
+    for i, word in enumerate(text):
+        chance *= TARGET[last(text[:i])][word]
+    return chance
+
+
+def show(label: str, values: Distribution) -&gt; None:
+    print(f"{label}: " + ", ".join(f"{word} {float(value):.0%}" for word, value in values.items()))
+
+
+if __name__ == "__main__":
+    p, q = TARGET[""], DRAFT[""]
+    show("acceptance probability", {word: acceptance(p, q, word) for word in WORDS})
+    print(f"accepted on average {float(sum(min(p[w], q[w]) for w in WORDS)):.0%}")
+    show("replacement distribution", residual(p, q))
+    show("output", one_token(p, q, residual(p, q)))
+    show("replacement straight from the target", one_token(p, q, p))
+    assert one_token(p, q, residual(p, q)) == p != one_token(p, q, p)
+    for depth in (1, 2, 3):
+        found = speculative((), length=4, depth=depth)
+        assert all(found.get(text, F(0)) == ordinary(text) for text in product(WORDS, repeat=4))
+        assert sum(found.values()) == 1
+        print(f"depth {depth}: {len(WORDS) ** 4} answers of four words, every probability agrees")</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="return min(F(1), p[token]">line 26</span><p>Fraction stores probabilities without rounding, so the two distributions are compared for exact equality.</p></div>
+        <div><span class="at" data-anchor="positive = {word: max">line 31</span><p>Only tokens that the draft model proposes less often than the target model needs can become replacements.</p></div>
+        <div><span class="at" data-anchor="if depth == 0:">line 55</span><p>When every draft token is accepted, the extra token comes straight from the distribution of the target model.</p></div>
+        <div><span class="at" data-anchor="return {text[:length]: F(1)}">line 69</span><p>The last round may yield more words than needed. The surplus is dropped, and the probabilities of the shorter answers add up.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The naive program accepts a draft token when it equals the most likely token of the target model, and otherwise picks a token by the target's probabilities. The target model says “morning” in half of all cases. After the naive check “morning” appears in <data data-kind="computed" data-ref="naive_speculation">85%</data> of answers, “afternoon” in <data data-kind="computed" data-ref="naive_speculation">9%</data> instead of 30%, and “evening” in <data data-kind="computed" data-ref="naive_speculation">6%</data> instead of 20%. The user receives the text of a different, more monotonous model, and no counter of the server reveals it.</p>
+    <p>The second program enumerates every outcome of a round and compares the probabilities of four-word answers with ordinary decoding. At depths 1, 2 and 3 all <data data-kind="computed" data-ref="accept_reject">81</data> answers have the same probability as without a draft.</p>
+  </div>
+</div>
+
+<p>In the example of the program, the target model chooses “morning”, “afternoon” and “evening” with probabilities of 50, 30 and 20%, and the draft model proposes “morning” more often. The rule accepts <data data-kind="computed" data-ref="accept_reject">80%</data> of the draft words on average and preserves the original 50, 30 and 20%. If a rejected word were replaced directly by the probabilities of the target model, “morning” would appear in <data data-kind="computed" data-ref="accept_reject">60%</data> of cases. Both parts of the rule matter, the acceptance and the replacement.</p>
+
+<p>Once the decision is made, the rejected tokens have to leave the KV cache, or the next pass would take into account text that is not in the answer. The vLLM scheduler lowers the count of computed tokens of the request by the number of rejected ones.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> The llama.cpp server removes the last entries from the cache of the slot. If the model does not allow them to be removed individually, the server restores the state saved before the round and repeats the pass with the accepted tokens.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> The cache of the draft model is returned to the same position.</p>
+
+<h3 id="s-8-3"><span class="num">8.3</span>The expected gain</h3>
+
+<p>Let α be the acceptance rate, the probability that a draft token is accepted given that all tokens before it were. If it is the same at every position and does not depend on earlier decisions, a round of depth k yields this many tokens on average:<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a></p>
+
+<p><code>E = 1 + α + α² + … + αᵏ = (1 − αᵏ⁺¹) / (1 − α)</code></p>
+
+<p>With α = 0.7 and a depth of 4 this gives <data data-kind="computed" data-ref="expected_speedup">2.77</data> tokens, and with a depth of 8 only <data data-kind="computed" data-ref="expected_speedup">3.20</data>. A deep draft soon stops paying, because a distant token is reached only in those rounds in which every token before it was accepted.</p>
+
+<p>The gain equals the time of an ordinary step multiplied by E and divided by the time of a round. A round consists of k steps of the draft model and one pass of the target model. We calculate the time of each with the model of <a href="#s-1-4" data-secref="1.4">Section 1.4</a>, as the larger of the compute time and the memory reading time. The target model reads the same weights as in an ordinary step. The draft model, Qwen3 0.6B in FP8, reads its own weights and its own KV cache in every one of its steps.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">expected_speedup.py</span></figcaption>
+  <pre><code>"""The expected gain of speculative decoding with the step model of Section 1.4."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+OPERATIONS, BANDWIDTH = 733e12, 864e9     # NVIDIA L40S: FP8 operations per second, bytes per second
+CACHED, GIB = 1_240, 2**30                # tokens in the cache of one request
+CACHE_MEMORY = (48 * 0.92 - 1.5) * GIB - 9_435_703_296    # Section 5.6: left for the cache
+
+
+@dataclass(frozen=True)
+class Model:
+    step_bytes: int                       # weights read in every step
+    file_bytes: int                       # weights held in the memory of the card
+    cache_bytes: int                      # cache per token
+    operations: int                       # per token without attention
+    attention: int                        # per cached token
+
+
+TARGET = Model(8_190_427_136, 9_435_703_296, 147_456, 2 * (6_945_767_424 + 4_096 * 151_936), 4 * 36 * 32 * 128)
+SMALL = Model(440_401_920 + 2 * 1_024 * 151_936, 1_062_975_744, 114_688, 2 * (440_401_920 + 1_024 * 151_936), 4 * 28 * 16 * 128)
+EAGLE3 = Model(799_047_680, 799_047_680, 4_096, 799_047_680, 4 * 1 * 32 * 128)
+DRAFTS: dict[str, Model | None] = {"Qwen3 0.6B": SMALL, "EAGLE-3": EAGLE3, "n-grams": None}
+
+
+def step(model: Model, sequences: int, tokens: int = 1, share: float = 1.0) -&gt; tuple[float, float]:
+    """Milliseconds of compute and of memory reads. share: the attainable part of the compute rate."""
+    operations = sequences * tokens * (model.operations + model.attention * CACHED)
+    read = model.step_bytes + sequences * CACHED * model.cache_bytes
+    return 1000 * operations / (OPERATIONS * share), 1000 * read / BANDWIDTH
+
+
+def round_ms(draft: Model | None, sequences: int, depth: int, share: float = 1.0) -&gt; float:
+    drafting = depth * max(step(draft, sequences, share=share)) if draft else 0.0
+    return drafting + max(step(TARGET, sequences, depth + 1, share))
+
+
+def expected_tokens(alpha: float, depth: int) -&gt; float:
+    return sum(alpha**i for i in range(depth + 1))
+
+
+def speedup(draft: Model | None, sequences: int, alpha: float, depth: int, share: float = 1.0) -&gt; float:
+    return max(step(TARGET, sequences, share=share)) * expected_tokens(alpha, depth) / round_ms(draft, sequences, depth, share)
+
+
+def cache_tokens(draft: Model | None) -&gt; float:
+    """How many tokens the cache holds when both models keep each of them."""
+    if draft is None:
+        return CACHE_MEMORY / TARGET.cache_bytes
+    return (CACHE_MEMORY - draft.file_bytes) / (TARGET.cache_bytes + draft.cache_bytes)
+
+
+def alpha_for(tokens: float, depth: int) -&gt; float:
+    """The acceptance rate at which a pass yields that many tokens on average."""
+    low, high = 0.0, 1.0
+    for _ in range(50):
+        middle = (low + high) / 2
+        low, high = (middle, high) if expected_tokens(middle, depth) &lt; tokens else (low, middle)
+    return high
+
+
+def rounds(alpha: float, depth: int, tokens: int) -&gt; float:
+    """The mean number of passes that yield tokens more tokens."""
+    if tokens &lt;= 0:
+        return 0.0
+    chances = [alpha**i * (1 - alpha) for i in range(depth)] + [alpha**depth]
+    return 1 + sum(chance * rounds(alpha, depth, tokens - i) for i, chance in enumerate(chances, start=1))
+
+
+if __name__ == "__main__":
+    for depth in (1, 2, 4, 8):
+        print(f"depth {depth}, tokens per round and accepted share: " + ", ".join(
+            f"α {a:.1f} → {expected_tokens(a, depth):.2f} ({(expected_tokens(a, depth) - 1) / depth:.0%})" for a in (0.5, 0.7, 0.9)))
+    print("depth 4, gain at α 0.5, 0.7, 0.9")
+    for sequences in (1, 3, 8, 16, 32, 64):
+        usual, passed = max(step(TARGET, sequences)), round_ms(SMALL, sequences, 4)
+        gains = ", ".join(f"{speedup(SMALL, sequences, a, 4):.2f}" for a in (0.5, 0.7, 0.9))
+        print(f"  n={sequences}: step {usual:.1f} ms, draft {passed - max(step(TARGET, sequences, 5)):.1f} ms, "
+              f"round {passed:.1f} ms, {gains}, break-even at α {alpha_for(passed / usual, 4):.2f}")
+    most = int(cache_tokens(SMALL) // CACHED)             # the cache holds no more requests
+    for a in (0.5, 0.7, 0.9):
+        last = max(n for n in range(1, most + 1) if speedup(SMALL, n, a, 4) &gt; 1)
+        print(f"α {a:.1f}: there is a gain up to {last} sequences of {most}")
+    print(f"Qwen3 8B: {TARGET.cache_bytes // 1_024} KiB per token")
+    for name, draft in DRAFTS.items():
+        tokens = cache_tokens(draft)
+        row = ", ".join(f"{speedup(draft, n, 0.6, 3):.2f}" for n in (3, 16, 64))
+        print(f"{name}: " + (f"{draft.file_bytes / 1e9:.2f} GB, {draft.cache_bytes // 1_024} KiB per token, " if draft else "") +
+              f"the cache holds {tokens:,.0f} tokens, {tokens // 4_096:.0f} × 4096; gain at α 0.6: {row}")
+    for sequences, depth in ((16, 0), (16, 4), (64, 0), (64, 4)):
+        compute, memory = step(TARGET, sequences, depth + 1)
+        print(f"n={sequences}, depth {depth}: compute {compute:.1f} ms, memory {memory:.1f} ms, {compute / memory:.0%}")
+    for share in (1.0, 0.2):
+        row = ", ".join(f"{speedup(None, n, 0.3, 8, share):.2f}" for n in (3, 16, 32, 64))
+        print(f"n-grams, depth 8, α 0.3, share of the compute rate {share:.0%}: {row}")
+    for use, card in {"code": (1.72, 2.17, 2.39, 2.59), "summaries": (1.62, 1.96, 2.13, 2.24)}.items():
+        print(f"EAGLE-3, {use}: α " + ", ".join(f"{alpha_for(tokens, k):.2f}" for k, tokens in enumerate(card, start=1)))
+    usual = max(step(TARGET, 3))
+    print(f"five intervals, n=3: {5 * usual:.0f} ms, {5 * usual / 800:.0%} of 800 ms")
+    for name, a, depth in (("Qwen3 0.6B", 0.5, 4), ("Qwen3 0.6B", 0.7, 4), ("Qwen3 0.6B", 0.9, 4), ("EAGLE-3", 0.6, 3)):
+        phrase = rounds(a, depth, 5) * round_ms(DRAFTS[name], 3, depth)
+        print(f"phrase, {name}, α {a:.1f}: {5 * usual:.0f} ms → {phrase:.0f} ms, saved {5 * usual - phrase:.0f} ms, {(5 * usual - phrase) / 800:.1%} of 800 ms")
+    print(f"the prefill of the draft model adds {440_401_920 / 6_945_767_424:.0%} of the operations")
+    slower = 864 / 300                    # the memory of the NVIDIA L4 is slower than that of the L40S
+    passed = slower * round_ms(SMALL, 3, 4)
+    print(f"L4, n=3: {slower * usual:.1f} ms, α 0.7: {passed / expected_tokens(0.7, 4):.1f} ms, 20 ms at α {alpha_for(passed / 20, 4):.2f}")
+    laptop = 400e9                        # Apple M3 Max, bytes per second
+    for n in (1, 4):
+        base = 1000 * (4_671_766_528 + n * 640 * 147_456) / laptop
+        passed = base + 3 * 1000 * (639_446_688 + n * 640 * 114_688) / laptop
+        print(f"M3 Max, n={n}: step {base:.1f} ms, round {passed:.1f} ms, gain "
+              + ", ".join(f"{base * expected_tokens(a, 3) / passed:.2f}" for a in (0.3, 0.5, 0.7, 0.9)))
+    assert abs(alpha_for(expected_tokens(0.7, 4), 4) - 0.7) &lt; 1e-9</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="EAGLE3 = Model(">line 22</span><p>The EAGLE-3 draft module has one layer and stores its weights in 16 bits. We use the same FP8 compute rate for it. This does not affect the result, because memory reads determine the time of its step.</p></div>
+    <div><span class="at" data-anchor="drafting = depth * max(">line 34</span><p>The draft model takes k steps in a row, and each reads its weights and the caches of all requests again.</p></div>
+    <div><span class="at" data-anchor="def alpha_for(">line 53</span><p>The inverse problem is solved by bisection. It gives the break-even point and converts the mean number of tokens in a server report into α.</p></div>
+    <div><span class="at" data-anchor="def rounds(">line 62</span><p>A short phrase ends inside a round, so its length cannot simply be divided by E. The function goes through every outcome of a round.</p></div>
+  </div>
+</figure>
+
+<p>The table is calculated for the L40S, a depth of 4 and 1,240 tokens in the cache of each request. The column “Requests” holds the number of sequences in a step, and “Break-even α” the acceptance rate below which the draft slows the answer down.</p>
+
+<div class="tw" data-kind="computed" data-ref="expected_speedup"><table>
+<thead><tr><th>Requests</th><th>Ordinary step</th><th>Round</th><th>Gain at α = 0.7</th><th>Break-even α</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>9.7 ms</td><td>13.8 ms</td><td>1.94</td><td>0.30</td></tr>
+<tr><th scope="row">3</th><td>10.1 ms</td><td>15.6 ms</td><td>1.80</td><td>0.35</td></tr>
+<tr><th scope="row">16</th><td>12.9 ms</td><td>26.9 ms</td><td>1.33</td><td>0.54</td></tr>
+<tr><th scope="row">32</th><td>16.3 ms</td><td>40.8 ms</td><td>1.10</td><td>0.65</td></tr>
+<tr><th scope="row">64</th><td>23.0 ms</td><td>68.6 ms</td><td>0.93</td><td>0.74</td></tr>
+</tbody></table></div>
+
+<p>With a single request the draft pays for itself if as few as three tokens in ten are accepted. With 64 requests the break-even point rises to <data data-kind="computed" data-ref="expected_speedup">0.74</data>, and a pair of models with α = 0.7 is slower than the target model alone.</p>
+
+<h4>What the formula assumes</h4>
+
+<p>The acceptance rate depends on the position in the draft and on the text. For Qwen3 8B and its own EAGLE-3 module, Red Hat has published the mean number of tokens per round at different depths.<a class="src" data-source="eagle3-qwen3-redhat" href="https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-speculator.eagle3</a> These figures imply that on coding tasks α falls from <data data-kind="computed" data-ref="expected_speedup">0.72</data> at depth 1 to <data data-kind="computed" data-ref="expected_speedup">0.66</data> at depth 4, and on summaries from <data data-kind="computed" data-ref="expected_speedup">0.62</data> to <data data-kind="computed" data-ref="expected_speedup">0.58</data>. A calculation with the α of the first token therefore overstates the benefit of a deep draft.</p>
+
+<div class="warn">
+<b>Common mistake</b>
+<p>The share of accepted tokens in a server report is lower than α. The server divides the accepted tokens by all draft tokens, including those the check never reached. With α = 0.7 and a depth of 4 it reports <data data-kind="computed" data-ref="expected_speedup">44%</data>. Putting 0.44 into the formula makes the gain look far too small. For the calculation, take the mean number of tokens per round and derive α from the formula.</p>
+</div>
+
+<h4>The first phrase at Meridian</h4>
+
+<p>For the voice line the gain is small. The first token comes from prefill, and five remain to be generated. With three requests, a depth of 4 and α = 0.7 the draft shortens this time by <data data-kind="computed" data-ref="expected_speedup">16 ms</data>, or <data data-kind="computed" data-ref="expected_speedup">2.0%</data> of the <data data-kind="required" data-ref="CF2">800 ms</data>. With α = 0.5 it saves <data data-kind="computed" data-ref="expected_speedup">4 ms</data>, and with α = 0.9 as much as <data data-kind="computed" data-ref="expected_speedup">29 ms</data>. The time to first token grows meanwhile, because the draft model has to process the prompt as well. Its prefill adds about <data data-kind="computed" data-ref="expected_speedup">6%</data> more operations.</p>
+
+<p>The draft model takes up memory too. Its weights and its KV cache occupy the space where the cache of the target model lives. Instead of <data data-kind="computed" data-ref="expected_speedup">246,651</data> tokens the card holds <data data-kind="computed" data-ref="expected_speedup">134,686</data>, and the number of requests at the maximum length of 4,096 tokens falls from <data data-kind="computed" data-ref="expected_speedup">60</data> to <data data-kind="computed" data-ref="expected_speedup">32</data>. Meridian can live with that, because its server is limited to 16 requests.</p>
+
+<p>On a card with slow memory the same calculation looks different. In <a href="#s-5-1" data-secref="5.1">Section 5.1</a> we ruled out the NVIDIA L4 because its step takes longer than <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data>. With three requests it takes at least <data data-kind="computed" data-ref="expected_speedup">29.1 ms</data>. With a draft and α = 0.7 the mean time per token drops to <data data-kind="computed" data-ref="expected_speedup">16.2 ms</data>, and the <data data-kind="computed" data-ref="expected_speedup">20 ms</data> limit holds as long as α is no lower than about <data data-kind="computed" data-ref="expected_speedup">0.58</data>. Meeting the requirement would then depend on how predictable the conversation is. We do not recommend this for a line with a 99% objective, but for batch work or an internal tool it deserves a test.</p>
+
+<h3 id="s-8-4"><span class="num">8.4</span>Draft model, MTP, EAGLE, n-grams</h3>
+
+<p>Draft tokens are obtained in four ways. They differ in what has to be trained, how much memory they take and on which text they guess well.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Method</th><th>Training</th><th>Memory</th><th>Where it suits</th></tr></thead>
+<tbody>
+<tr><th scope="row">Draft model</th><td>none if the family has a small model</td><td>weights and full KV cache of a second model</td><td>few simultaneous requests, any text</td></tr>
+<tr><th scope="row">MTP</th><td>a module trained with the target model</td><td>the module and its cache</td><td>models released with the module</td></tr>
+<tr><th scope="row">EAGLE</th><td>a module for one target model</td><td>one layer and its cache</td><td>a stable model and text like the training data</td></tr>
+<tr><th scope="row">n-grams</th><td>none</td><td>a table in host memory</td><td>answers that repeat the prompt: edits, summaries, code</td></tr>
+</tbody></table></div>
+
+<p>A draft model is usually a small model of the same family with the same vocabulary. Qwen3 0.6B and Qwen3 8B share a vocabulary, and the embedding tables of both have 151,936 rows.<a class="src" data-source="qwen3-06b-config" href="https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 0.6B, config.json</a><a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a> The weights of Qwen3 0.6B in FP8 take <data data-kind="computed" data-ref="expected_speedup">1.06 GB</data>.<a class="src" data-source="qwen3-06b-fp8" href="https://huggingface.co/Qwen/Qwen3-0.6B-FP8" target="_blank" rel="noreferrer">Qwen3 0.6B FP8</a> The cache of the small model, however, is only a little smaller than that of the large one: <data data-kind="computed" data-ref="expected_speedup">112 KiB</data> per token against <data data-kind="computed" data-ref="expected_speedup">144 KiB</data>, because it has 28 layers and the same eight KV heads. The vLLM documentation uses this pair as its example, with a depth of 5.<a class="src" data-source="vllm-spec-draft" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/draft_model.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Draft Models</a></p>
+
+<p>Multi-token prediction (MTP) adds a module to the model that predicts one token further ahead. In DeepSeek-V3 the module consists of one Transformer block and a projection matrix, and it shares the embedding table and the output matrix with the model. The authors report that the second token is accepted in <data data-kind="cited" data-ref="deepseek-v3-report">85</data>–<data data-kind="cited" data-ref="deepseek-v3-report">90%</data> of cases and that generation becomes <data data-kind="cited" data-ref="deepseek-v3-report">1.8</data> times as fast.<a class="src" data-source="deepseek-v3-report" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3 Technical Report</a> The module is trained together with the model, so MTP is available only where the developer has released it. The configuration of Qwen3 8B contains none.<a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a></p>
+
+<p>EAGLE trains a small module for an existing target model. The module receives the internal states of that model, so its tokens are accepted more often than those of a separate model of the same size.<a class="src" data-source="llama-speculative" href="https://github.com/ggml-org/llama.cpp/blob/b13793/docs/speculative.md" target="_blank" rel="noreferrer">llama.cpp b13793, Speculative Decoding</a> The first version uses one decoder layer to predict the state of the second-to-top layer.<a class="src" data-source="eagle" href="https://arxiv.org/abs/2401.15077" target="_blank" rel="noreferrer">Li et al., EAGLE, 2024</a> EAGLE-2 arranges the draft tokens in a tree and shapes it by the confidence of the module, with no new training.<a class="src" data-source="eagle-2" href="https://arxiv.org/abs/2406.16858" target="_blank" rel="noreferrer">Li et al., EAGLE-2, 2024</a> EAGLE-3 predicts the tokens themselves and draws on the states of low, middle and high layers. According to its authors it is <data data-kind="cited" data-ref="eagle-3">1.4</data> times as fast as EAGLE-2 with a single request.<a class="src" data-source="eagle-3" href="https://arxiv.org/abs/2503.01840" target="_blank" rel="noreferrer">Li et al., EAGLE-3, 2025</a></p>
+
+<p>A search for n-grams needs no model at all. An n-gram is a run of n consecutive tokens. The server looks for the last tokens of the answer in the prompt or in the text generated so far and proposes whatever followed them there. Nothing has to be trained or kept on the card. The author of the method reports speed-ups of <data data-kind="cited" data-ref="prompt-lookup">2</data>–<data data-kind="cited" data-ref="prompt-lookup">4</data> times on tasks where the answer repeats the input.<a class="src" data-source="prompt-lookup" href="https://github.com/apoorvumang/prompt-lookup-decoding" target="_blank" rel="noreferrer">Prompt Lookup Decoding</a> In ordinary chat, by NVIDIA's measurements, a pass yields about <data data-kind="cited" data-ref="trtllm-ngram">1.3</data> tokens on average, while in translation the figure can exceed <data data-kind="cited" data-ref="trtllm-ngram">4.0</data>.<a class="src" data-source="trtllm-ngram" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/blogs/tech_blog/blog07_NGram_performance_Analysis_And_Auto_Enablement.md" target="_blank" rel="noreferrer">TensorRT LLM, N-Gram Speculative Decoding</a></p>
+
+<h4>Support in the servers</h4>
+
+<p>All four servers support each of the methods. The table gives the values to put into the options of the pinned versions.</p>
+
+<div class="tw" data-kind="cited" data-ref="vllm-speculative sglang-speculative trtllm-speculative llama-speculative"><table>
+<thead><tr><th>Method</th><th>vLLM 0.36.0</th><th>SGLang 1.0.1</th><th>TensorRT LLM 1.3.0</th><th>llama.cpp b13793</th></tr></thead>
+<tbody>
+<tr><th scope="row">Draft model</th><td>draft_model</td><td>STANDALONE</td><td>DraftTarget</td><td>draft-simple</td></tr>
+<tr><th scope="row">MTP</th><td>mtp</td><td>NEXTN or EAGLE</td><td>MTP</td><td>draft-mtp</td></tr>
+<tr><th scope="row">EAGLE</th><td>eagle, eagle3</td><td>EAGLE, EAGLE3</td><td>Eagle3</td><td>draft-eagle3</td></tr>
+<tr><th scope="row">n-grams</th><td>ngram, suffix</td><td>NGRAM</td><td>NGram</td><td>ngram-simple and others</td></tr>
+</tbody></table></div>
+
+<p>In vLLM a single option, <code>--speculative-config</code>, sets the method and the depth through its fields <code>method</code> and <code>num_speculative_tokens</code>.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a> SGLang uses <code>--speculative-algorithm</code> and <code>--speculative-num-steps</code>. Its <code>NGRAM</code> mode does not allow prefill and decode to be mixed in one step. If you had turned mixing on with <code>--enable-mixed-chunk</code>, the pauses of <a href="#s-6-4" data-secref="6.4">Section 6.4</a> return.<a class="src" data-source="sglang-speculative" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Speculative Decoding</a> TensorRT LLM takes the settings from a YAML file, and of the EAGLE family its documentation promises only the third version.<a class="src" data-source="trtllm-speculative" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/speculative-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Speculative Decoding</a> In llama.cpp <code>--spec-type</code> selects the method and <code>--spec-draft-n-max</code> the depth, which is three by default.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<h4>Published weights for Qwen3 8B</h4>
+
+<p>Third-party teams have published several EAGLE-3 modules for Qwen3 8B. We read the model cards of three. The RedHatAI module is distributed under Apache 2.0 and was trained on open dialogue datasets with thinking turned off.<a class="src" data-source="eagle3-qwen3-redhat" href="https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-speculator.eagle3</a> The Tengyunw module carries the MIT licence, but its card asks the user to replace a file in the SGLang code.<a class="src" data-source="eagle3-qwen3-tengyunw" href="https://huggingface.co/Tengyunw/qwen3_8b_eagle3" target="_blank" rel="noreferrer">Tengyunw, qwen3_8b_eagle3</a> The card of the AngelSlim module refers to the project's own licence. Its text is in the repository and has to be read before the module is used.<a class="src" data-source="eagle3-qwen3-angelslim" href="https://huggingface.co/AngelSlim/Qwen3-8B_eagle3" target="_blank" rel="noreferrer">AngelSlim, Qwen3-8B_eagle3</a> The first suits Meridian, whose model also runs without thinking. Its card describes a module for the original weights of Qwen3 8B, does not mention the FP8 weights, and has no data on the speech of patients. The acceptance rate therefore has to be measured on Meridian's own conversations.</p>
+
+<h3 id="s-8-5"><span class="num">8.5</span>The effect of server load</h3>
+
+<p>The gain shrinks as the number of simultaneous requests grows. The diagram shows it for the same card and the same request.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="expected_speedup">
+<svg viewBox="0 0 880 392" role="img" aria-label="The gain from four draft tokens falls with the number of sequences: at an acceptance rate of 0.5 it ends after 11 sequences, at 0.7 after 47, and at 0.9 it lasts beyond 64" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="22" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">time per token, reduction factor</text>
+  <line x1="85" y1="330" x2="90" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="334" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0.5</text>
+  <line x1="85" y1="272" x2="90" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="276" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1.0</text>
+  <line x1="85" y1="214" x2="90" y2="214" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="218" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1.5</text>
+  <line x1="85" y1="156" x2="90" y2="156" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="160" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2.0</text>
+  <line x1="85" y1="98" x2="90" y2="98" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="102" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2.5</text>
+  <line x1="85" y1="40" x2="90" y2="40" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="78" y="44" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3.0</text>
+  <line x1="90" y1="40" x2="90" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="90" y1="330" x2="660" y2="330" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="90" y1="330" x2="90" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="90" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1</text>
+  <line x1="153.333" y1="330" x2="153.333" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="153.333" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8</text>
+  <line x1="225.714" y1="330" x2="225.714" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="225.714" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">16</text>
+  <line x1="370.476" y1="330" x2="370.476" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="370.476" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">32</text>
+  <line x1="515.238" y1="330" x2="515.238" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="515.238" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">48</text>
+  <line x1="660" y1="330" x2="660" y2="335" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="660" y="350" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">64</text>
+  <text x="375" y="374" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">number of sequences in a step</text>
+  <line x1="90" y1="272" x2="660" y2="272" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <polyline points="90.0,55.1 99.0,68.0 108.1,79.4 117.1,89.6 126.2,98.8 135.2,107.1 144.3,114.7 153.3,121.6 162.4,127.9 171.4,133.7 180.5,139.0 189.5,144.0 198.6,148.6 207.6,152.9 216.7,156.9 225.7,160.6 234.8,164.1 243.8,167.4 252.9,170.5 261.9,173.4 271.0,176.2 280.0,178.8 289.0,181.3 298.1,183.6 307.1,185.9 316.2,188.0 325.2,190.0 334.3,191.9 343.3,193.7 352.4,195.5 361.4,197.2 370.5,198.8 379.5,200.3 388.6,201.8 397.6,203.2 406.7,204.6 415.7,205.9 424.8,207.1 433.8,208.3 442.9,209.5 451.9,210.6 461.0,211.7 470.0,212.8 479.0,213.8 488.1,214.8 497.1,215.7 506.2,216.6 515.2,217.5 524.3,218.4 533.3,219.2 542.4,220.0 551.4,220.8 560.5,221.6 569.5,222.3 578.6,223.0 587.6,223.7 596.7,224.4 605.7,225.1 614.8,225.7 623.8,226.3 632.9,226.9 641.9,227.5 651.0,228.1 660.0,228.7" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,162.6 99.0,171.3 108.1,179.0 117.1,185.9 126.2,192.2 135.2,197.8 144.3,202.9 153.3,207.6 162.4,211.8 171.4,215.8 180.5,219.4 189.5,222.8 198.6,225.9 207.6,228.8 216.7,231.5 225.7,234.0 234.8,236.4 243.8,238.6 252.9,240.7 261.9,242.7 271.0,244.6 280.0,246.3 289.0,248.0 298.1,249.6 307.1,251.1 316.2,252.5 325.2,253.9 334.3,255.2 343.3,256.5 352.4,257.6 361.4,258.8 370.5,259.9 379.5,260.9 388.6,261.9 397.6,262.9 406.7,263.8 415.7,264.7 424.8,265.5 433.8,266.3 442.9,267.1 451.9,267.9 461.0,268.6 470.0,269.3 479.0,270.0 488.1,270.7 497.1,271.3 506.2,272.0 515.2,272.6 524.3,273.1 533.3,273.7 542.4,274.3 551.4,274.8 560.5,275.3 569.5,275.8 578.6,276.3 587.6,276.8 596.7,277.2 605.7,277.7 614.8,278.1 623.8,278.5 632.9,278.9 641.9,279.3 651.0,279.7 660.0,280.1" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,230.5 99.0,236.6 108.1,242.0 117.1,246.8 126.2,251.2 135.2,255.1 144.3,258.7 153.3,261.9 162.4,264.9 171.4,267.7 180.5,270.2 189.5,272.6 198.6,274.7 207.6,276.8 216.7,278.7 225.7,280.4 234.8,282.1 243.8,283.6 252.9,285.1 261.9,286.5 271.0,287.8 280.0,289.0 289.0,290.2 298.1,291.3 307.1,292.4 316.2,293.4 325.2,294.3 334.3,295.2 343.3,296.1 352.4,296.9 361.4,297.7 370.5,298.5 379.5,299.2 388.6,299.9 397.6,300.6 406.7,301.2 415.7,301.8 424.8,302.4 433.8,303.0 442.9,303.6 451.9,304.1 461.0,304.6 470.0,305.1 479.0,305.6 488.1,306.0 497.1,306.5 506.2,306.9 515.2,307.3 524.3,307.7 533.3,308.1 542.4,308.5 551.4,308.9 560.5,309.3 569.5,309.6 578.6,309.9 587.6,310.3 596.7,310.6 605.7,310.9 614.8,311.2 623.8,311.5 632.9,311.8 641.9,312.1 651.0,312.3 660.0,312.6" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <polyline points="90.0,192.0 99.0,191.4 108.1,190.7 117.1,190.1 126.2,189.5 135.2,188.9 144.3,188.4 153.3,187.8 162.4,187.3 171.4,186.8 180.5,186.3 189.5,185.8 198.6,185.4 207.6,184.9 216.7,184.5 225.7,184.0 234.8,183.6 243.8,183.2 252.9,182.8 261.9,182.5 271.0,182.1 280.0,181.7 289.0,181.4 298.1,181.0 307.1,180.7 316.2,180.4 325.2,180.1 334.3,179.8 343.3,179.5 352.4,179.2 361.4,178.9 370.5,178.6 379.5,178.3 388.6,178.1 397.6,177.8 406.7,177.5 415.7,177.3 424.8,177.1 433.8,176.8 442.9,176.6 451.9,176.4 461.0,176.1 470.0,175.9 479.0,175.7 488.1,175.5 497.1,175.3 506.2,175.1 515.2,174.9 524.3,174.7 533.3,174.5 542.4,174.3 551.4,174.1 560.5,173.9 569.5,173.8 578.6,173.6 587.6,173.4 596.7,173.3 605.7,173.1 614.8,172.9 623.8,172.8 632.9,172.6 641.9,172.5 651.0,172.3 660.0,172.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="8 4"/>
+  <circle cx="180.5" cy="270.2" r="4" fill="var(--sB)" opacity=".85"/>
+  <text x="182.476" y="260.209" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">11</text>
+  <circle cx="506.2" cy="272.0" r="4" fill="var(--sB)" opacity=".85"/>
+  <text x="508.19" y="261.956" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">47</text>
+  <text x="672" y="232.662" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0.9</text>
+  <text x="672" y="284.1" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0.7</text>
+  <text x="672" y="316.613" font-family="Inter,sans-serif" font-size="11" fill="currentColor">α = 0.5</text>
+  <text x="672" y="176.173" font-family="Inter,sans-serif" font-size="11" fill="currentColor">EAGLE-3, α = 0.6</text>
+  <text x="672" y="268" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">no gain</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The calculated gain on the L40S. The solid lines belong to the draft model Qwen3 0.6B at a depth of 4, and the dashed curve to the EAGLE-3 module at a depth of 3. A dot marks the last number of sequences at which there is still a gain: <data data-kind="computed" data-ref="expected_speedup">11</data> at α = 0.5 and <data data-kind="computed" data-ref="expected_speedup">47</data> at α = 0.7. At α = 0.9 the draft pays over the whole range.</figcaption>
+</figure>
+
+<p>In this calculation it is the KV cache of the draft model that consumes the gain. The target model reads the cache of every request once per round, while the draft model reads its own cache in each of its four steps. With 64 requests the draft steps take <data data-kind="computed" data-ref="expected_speedup">45.6 ms</data>, almost twice as long as an ordinary step of the target model at <data data-kind="computed" data-ref="expected_speedup">23.0 ms</data>. The EAGLE-3 module has one layer and <data data-kind="computed" data-ref="expected_speedup">4 KiB</data> of cache per token, so its curve does not fall.</p>
+
+<p>The second cause is compute. Checking k draft tokens multiplies the operations of the target model by k + 1. With 64 requests and no draft, compute takes <data data-kind="computed" data-ref="expected_speedup">6%</data> of the memory reading time, and with a depth of 4 it already takes <data data-kind="computed" data-ref="expected_speedup">30%</data>. A server does not reach the peak rate given in the data sheet, so in practice the margin is smaller. Suppose, as a test, that a fifth of the peak is attainable. An n-gram search with a depth of 8 and α = 0.3 then gains a factor of <data data-kind="computed" data-ref="expected_speedup">1.43</data> with three requests, and with 64 it slows the answer to <data data-kind="computed" data-ref="expected_speedup">0.53</data> of the ordinary speed. Once compute becomes the limit, rejected tokens take time away from other requests.</p>
+
+<p>Measurements by others confirm the direction. The SGLang team measured throughput with the EAGLE modules on an H100 with LLaMA-Instruct 3.1 8B. The speed without a draft is taken as one.<a class="src" data-source="eagle-3" href="https://arxiv.org/abs/2503.01840" target="_blank" rel="noreferrer">Li et al., EAGLE-3, 2025</a></p>
+
+<div class="tw" data-kind="cited" data-ref="eagle-3"><table>
+<thead><tr><th>Requests in a step</th><th>EAGLE</th><th>EAGLE-3</th></tr></thead>
+<tbody>
+<tr><th scope="row">2</th><td>1.40</td><td>1.81</td></tr>
+<tr><th scope="row">8</th><td>1.23</td><td>1.62</td></tr>
+<tr><th scope="row">24</th><td>0.93</td><td>1.39</td></tr>
+<tr><th scope="row">64</th><td>0.99</td><td>1.38</td></tr>
+</tbody></table></div>
+
+<p>The first version of EAGLE slowed the server down at 24 requests, while EAGLE-3 kept a gain even at 64. Our calculation shows no such decline for EAGLE-3: at α = 0.6 it gives <data data-kind="computed" data-ref="expected_speedup">1.70</data> with three requests and <data data-kind="computed" data-ref="expected_speedup">1.86</data> with 64. It counts only memory reads and the peak compute rate, so it estimates the gain from above. In another study, with Llama 2 7B and a draft model of 160 million parameters, a step for 50 requests grew from <data data-kind="cited" data-ref="turbospec">7.4 ms</data> to <data data-kind="cited" data-ref="turbospec">12.6 ms</data> at a depth of 2.<a class="src" data-source="turbospec" href="https://arxiv.org/abs/2406.14066" target="_blank" rel="noreferrer">Liu et al., TurboSpec</a> A round pays off there only if it yields more than 1.7 tokens on average.</p>
+
+<h4>Choosing the depth at run time</h4>
+
+<p>The right depth depends on the load and on the text, and both change during the day. The program estimates α from the most recently checked tokens, calculates the time per token for five depths and picks the best. If the gain is below 5%, it switches the draft off. The estimate then stops being updated, so once in ten rounds the program tries a single draft token.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">adaptive_depth.py</span></figcaption>
+  <pre><code>"""The draft depth follows the measured acceptance rate and the number of sequences."""
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+DEPTHS = (0, 1, 2, 4, 8)
+Phase = tuple[str, int, float]            # name, number of sequences, acceptance rate
+PHASES: tuple[Phase, ...] = (("quiet hour, standard question", 3, 0.8), ("quiet hour, conversation", 3, 0.3),
+                             ("peak, standard question", 48, 0.8), ("peak, conversation", 48, 0.3))
+
+
+def ms(weights: int, cache: int, sequences: int) -&gt; float:
+    """Reading weights and caches on the L40S, 1,240 tokens in every request."""
+    return 1000 * (weights + cache * 1_240 * sequences) / 864e9
+
+
+def round_ms(sequences: int, depth: int) -&gt; float:
+    return ms(8_190_427_136, 147_456, sequences) + depth * ms(751_566_848, 114_688, sequences)
+
+
+def token_ms(alpha: float, sequences: int, depth: int) -&gt; float:
+    return round_ms(sequences, depth) / sum(alpha**i for i in range(depth + 1))
+
+
+@dataclass
+class Controller:
+    alpha: float = 0.5                    # the initial estimate of the acceptance rate
+    weight: float = 0.05                  # the weight of one observation
+    margin: float = 0.05                  # a smaller gain does not justify drafting
+    probe: int = 10                       # a draft that is off is tried again this often
+    idle: int = 0
+
+    def depth(self, sequences: int) -&gt; int:
+        best = min(DEPTHS, key=lambda k: token_ms(self.alpha, sequences, k))
+        if token_ms(self.alpha, sequences, 0) &lt; (1 + self.margin) * token_ms(self.alpha, sequences, best):
+            self.idle += 1
+            return 1 if self.idle % self.probe == 0 else 0
+        return best
+
+    def observe(self, depth: int, accepted: int) -&gt; None:
+        checked = min(accepted + 1, depth)                # tokens after the first rejected one are not judged
+        for i in range(checked):
+            self.alpha += self.weight * ((1.0 if i &lt; accepted else 0.0) - self.alpha)
+
+
+def run(phases: tuple[Phase, ...], fixed: int | None, rounds: int = 2_000) -&gt; tuple[list[float], list[float]]:
+    """Mean time per token and mean depth in every phase."""
+    rng, controller = random.Random(8), Controller()
+    times, depths = [], []
+    for _, sequences, alpha in phases:
+        spent, tokens, drafted = 0.0, 0, 0
+        for _ in range(rounds):
+            depth = controller.depth(sequences) if fixed is None else fixed
+            accepted = 0
+            while accepted &lt; depth and rng.random() &lt; alpha:
+                accepted += 1
+            controller.observe(depth, accepted)
+            spent, tokens, drafted = spent + round_ms(sequences, depth), tokens + accepted + 1, drafted + depth
+        times.append(spent / tokens)
+        depths.append(drafted / rounds)
+    return times, depths
+
+
+if __name__ == "__main__":
+    print("; ".join(f"{name}: n={n}, α {alpha}" for name, n, alpha in PHASES))
+    table = {str(k): run(PHASES, k)[0] for k in DEPTHS}
+    table["adaptive"], chosen = run(PHASES, None)
+    for label, times in table.items():
+        print(f"depth {label}: " + ", ".join(f"{t:.1f}" for t in times) + " ms")
+    print("mean depth: " + ", ".join(f"{d:.1f}" for d in chosen))
+    for i in range(len(PHASES)):
+        best = min(times[i] for label, times in table.items() if label.isdigit())
+        assert table["adaptive"][i] &lt; 1.10 * best</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="return 1 if self.idle">line 38</span><p>Without trial tokens a draft that has been switched off would never come back, even once the text became predictable.</p></div>
+    <div><span class="at" data-anchor="checked = min(accepted + 1, depth)">line 42</span><p>The tokens after the first rejected one were not checked. Counting them as rejected would bias the estimate of α downwards.</p></div>
+    <div><span class="at" data-anchor="while accepted &lt; depth and">line 56</span><p>This is a simplified model: all requests in a phase are equally predictable, and one request stands for the whole step.</p></div>
+  </div>
+</figure>
+
+<p>We set four artificial phases of a day. Standard questions about symptoms are predictable, with α = 0.8, and open conversation has α = 0.3. A step holds 3 requests in the quiet hour and 48 at the peak. The cells give the mean time per token.</p>
+
+<div class="tw" data-kind="computed" data-ref="adaptive_depth"><table>
+<thead><tr><th>Phase</th><th>No draft</th><th>Depth 4</th><th>By measurement</th></tr></thead>
+<tbody>
+<tr><th scope="row">Quiet hour, standard question</th><td>10.1 ms</td><td>4.6 ms</td><td>4.7 ms</td></tr>
+<tr><th scope="row">Quiet hour, conversation</th><td>10.1 ms</td><td>10.9 ms</td><td>9.1 ms</td></tr>
+<tr><th scope="row">Peak, standard question</th><td>19.6 ms</td><td>16.1 ms</td><td>15.5 ms</td></tr>
+<tr><th scope="row">Peak, conversation</th><td>19.6 ms</td><td>38.1 ms</td><td>20.0 ms</td></tr>
+</tbody></table></div>
+
+<p>A fixed depth of 4 works well while the text is predictable. In conversation at the peak it almost doubles the time per token. Choosing by measurement stays close to the best depth in every phase, and in conversation at the peak the trial tokens raise the time from <data data-kind="computed" data-ref="adaptive_depth">19.6 ms</data> to <data data-kind="computed" data-ref="adaptive_depth">20.0 ms</data>.</p>
+
+<p>The servers can change the depth themselves, but do not do so by default:</p>
+<ul>
+<li>vLLM accepts a table, <code>num_speculative_tokens_per_batch_size</code>, that assigns a depth to each range of request counts. The documentation lists EAGLE, EAGLE-3 and DFlash as tested and warns that the table may not work with other methods.<a class="src" data-source="vllm-spec-dynamic" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/dynamic_speculative_decoding.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Dynamic Speculative Decoding</a></li>
+<li>vLLM with the field <code>enable_adaptive_verification</code> decides at every step how many draft tokens to verify. For this the server estimates the acceptance rate and measures the cost of a step at start-up.<a class="src" data-source="vllm-spec-adaptive" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/adaptive_verification.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Adaptive Verification</a></li>
+<li>SGLang with <code>--speculative-adaptive</code> tracks the mean number of accepted tokens. The mode works for EAGLE and EAGLE-3 with a single token candidate per step. By default it stops drafting from 64 requests upwards.<a class="src" data-source="sglang-adaptive" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/adaptive_speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Adaptive Speculative Decoding</a></li>
+<li>TensorRT LLM switches the draft off when the number of requests exceeds <code>max_concurrency</code>. The field works only with the PyTorch backend and is not set by default.<a class="src" data-source="trtllm-llm-args" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/tensorrt_llm/llmapi/llm_args.py" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, llm_args.py</a></li>
+</ul>
+
+<p>For a plain draft model the documentation of SGLang promises no switching by load. The documentation of vLLM offers <code>enable_adaptive_verification</code> for every method with a draft model or module, but a comment in the configuration code of the same version names only the DSpark method. Test the mode on your own pair of models first. Without it the depth is chosen once, for the peak load. TPOT and the number of tokens per round show whether the draft helps. vLLM returns the second number in the field <code>mean_acceptance_length</code> when the server is started with <code>--per-request-spec-decode-metrics summary</code>. The field is filled for requests with a single answer, and in a stream it arrives only together with the token usage. Its developers call this feature experimental.<a class="src" data-source="vllm-spec-metrics" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/acceptance_metrics.md" target="_blank" rel="noreferrer">vLLM 0.36.0, acceptance metrics</a></p>
+
+<p>For Meridian we leave speculative decoding off. The requirement is met without it, the expected saving is <data data-kind="computed" data-ref="expected_speedup">2.0%</data> of the <data data-kind="required" data-ref="CF2">800 ms</data> at α = 0.7, and the draft model lengthens prefill and takes almost half of the cache. If the load test of <a href="#s-3-7" data-secref="3.7">Section 3.7</a> finds TPOT near the <data data-kind="computed" data-ref="ch-3/goodput">20 ms</data> limit, the EAGLE-3 module becomes the first candidate. By calculation it saves almost as much, <data data-kind="computed" data-ref="expected_speedup">15 ms</data> at α = 0.6 and a depth of 3, and leaves <data data-kind="computed" data-ref="expected_speedup">234,712</data> tokens for the cache.</p>
+
+<h3 id="s-8-6"><span class="num">8.6</span>Exercise: a draft model</h3>
+
+<p>The test shows how far the real gain falls short of the calculated one and how it depends on the text. We have not run it, so only the calculation is given below. A laptop is enough. Run Qwen3 8B with Q4_K_M weights under llama-server, build b13793, and take as the draft model Qwen3 0.6B with Q8_0 weights, a file of 639 MB.<a class="src" data-source="qwen3-06b-gguf" href="https://huggingface.co/Qwen/Qwen3-0.6B-GGUF" target="_blank" rel="noreferrer">Qwen3 0.6B GGUF</a> <a href="#s-9-6" data-secref="9.6">Section 9.6</a> describes these weight formats.</p>
+
+<p>Start the server twice, with the draft and without it. The common options are <code>--parallel 4</code>, <code>--ctx-size 8192</code>, <code>--no-cache-prompt</code>, <code>--reasoning off</code> and <code>--metrics</code>. For the draft, add the file of the small model in <code>--spec-draft-model</code>, the method <code>--spec-type draft-simple</code> and the depth <code>--spec-draft-n-max 3</code>. The temperature is zero, so that repeated runs can be compared.</p>
+
+<p>Send requests one at a time and four at once. Use prompts of 512 tokens, and fix the answer at 256 tokens with <code>ignore_eos</code>. Prepare texts of two kinds: a question with a free answer, and a request to rewrite a given text with a small change. Send 32 requests for each of the eight combinations, and put the runs in random order, so that the warming of the laptop does not distort the comparison.</p>
+
+<p>The prediction follows the same step model and is calculated for a laptop with an Apple M3 Max. Its memory delivers <data data-kind="cited" data-ref="apple-m3-max">400 GB/s</data>, the cache of a request holds 640 tokens on average, and the depth is 3. An ordinary step takes at least <data data-kind="computed" data-ref="expected_speedup">11.9 ms</data> for one request and <data data-kind="computed" data-ref="expected_speedup">12.6 ms</data> for four.</p>
+
+<div class="tw" data-kind="computed" data-ref="expected_speedup"><table>
+<thead><tr><th>Acceptance rate α</th><th>Gain, 1 request</th><th>Gain, 4 requests</th></tr></thead>
+<tbody>
+<tr><th scope="row">0.3</th><td>0.98</td><td>0.91</td></tr>
+<tr><th scope="row">0.5</th><td>1.29</td><td>1.21</td></tr>
+<tr><th scope="row">0.7</th><td>1.75</td><td>1.63</td></tr>
+<tr><th scope="row">0.9</th><td>2.37</td><td>2.21</td></tr>
+</tbody></table></div>
+
+<p>For rewriting we expect a higher α, because the next token is often already in the prompt. The calculation does not predict the values of α themselves.</p>
+
+<p>The result is read in this order. First find the mean number of tokens per round in the server log, which prints it as <code>mean len</code> next to the share of accepted tokens.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> That number and the formula of <a href="#s-8-3" data-secref="8.3">Section 8.3</a> give α and with it the row of the table. Then compare the gain in TPOT as measured by the client. The calculation leaves out compute time, so the measured gain will probably be lower. If it falls much more steeply with four requests than the table does, compute sets the limit. If the texts with and without the draft differ, rounding may be the cause, because a pass handles a different number of tokens. In that case compare the quality of the answers.</p>
+
+<h3 id="s-8-7" data-level="3"><span class="num">8.7</span>In depth: why the output distribution is preserved</h3>
+
+<h4 data-level="3">The proof for one token</h4>
+<p data-level="3">Token x can enter the answer in two ways. In the first, the draft model proposes x and it is accepted. The probability of this is q(x) · min(1, p(x)/q(x)) = min(q(x), p(x)).</p>
+<p data-level="3">In the second, the draft token is rejected and x is drawn as the replacement. Let β be the sum of min(p(y), q(y)) over all tokens y. This is the probability of acceptance, so a rejection has probability 1 − β. The difference p(y) − min(p(y), q(y)) equals max(0, p(y) − q(y)). All p(y) add up to one, so these differences add up to 1 − β. That is the sum used to normalise them, and the replacement is x with probability max(0, p(x) − q(x)) / (1 − β). Multiplied by 1 − β, this gives max(0, p(x) − q(x)).</p>
+<p data-level="3">Adding the two ways gives min(p(x), q(x)) + max(0, p(x) − q(x)). If p(x) is greater than q(x), the sum is q(x) + p(x) − q(x), which is p(x). If p(x) is not greater than q(x), it is p(x) + 0. Either way the result is p(x), whatever the draft model is. Only β depends on the draft model, and β determines the speed.</p>
+<p data-level="3">In the example of <code>accept_reject.py</code> the minima for the three words are 0.5, 0.2 and 0.1, so β is <data data-kind="computed" data-ref="accept_reject">80%</data>. The differences are 0, 0.1 and 0.1, and after division by 0.2 the replacement is “afternoon” or “evening” with equal probability.</p>
+
+<h4 data-level="3">From one token to the whole answer</h4>
+<p data-level="3">A draft token is checked only if every token before it has already entered the answer. Both p and q are therefore computed for the same beginning of the text that the user will receive, and the proof applies at every position. The tokens after a rejected one are discarded and have no influence on the answer. The probability of an answer is the product of the probabilities of its tokens, as in ordinary decoding. The program confirms this by enumeration: at depths 1, 2 and 3 the probabilities of all <data data-kind="computed" data-ref="accept_reject">81</data> four-word answers agree exactly.</p>
+
+<h4 data-level="3">A greedy draft</h4>
+<p data-level="3">Instead of sampling, the draft model can always propose its most likely token. Then q is one for a single token, that token is accepted with probability p(x), and the replacement comes from p with this token removed. The proof still holds. The distributions of the draft model need not be stored, but when the target samples, fewer tokens are accepted. In our example β would be 0.5 instead of 0.8.</p>
+<p data-level="3">Both vLLM and llama.cpp use a greedy draft by default. The full rule is selected in vLLM by setting the field <code>draft_sample_method</code> to probabilistic, and in llama.cpp by giving <code>--spec-draft-sampling</code> the same value.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a><a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a> Without it llama.cpp samples a token from the target model and compares it with the draft token, which gives the same acceptance probability p(x).<a class="src" data-source="llama-sampling" href="https://github.com/ggml-org/llama.cpp/blob/b13793/common/sampling.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, sampling.cpp</a> In SGLang <code>--speculative-use-rejection-sampling</code> turns on the check by the ratio p/q.<a class="src" data-source="sglang-speculative" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/speculative_decoding.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Speculative Decoding</a></p>
+
+<h4 data-level="3">Why the text may still change</h4>
+<p data-level="3">The proof concerns the distribution and says nothing about a single answer. When tokens are sampled, the same request with the same seed can return a different text, because the random numbers are used up in a different order. Every answer remains as frequent as before.</p>
+<p data-level="3">With greedy selection the texts should agree, yet differences are possible here too. Floating-point sums are rounded, and the result depends on the order of operations, which changes with the number of tokens in a pass. When two tokens are almost equally likely, the last digit decides which comes first. The vLLM documentation calls the method lossless up to the precision of the hardware and warns separately that precision and batch size can affect the text.<a class="src" data-source="vllm-speculative" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Speculative Decoding</a> A mismatch in one answer therefore does not prove an error. What has to be checked is the quality on a set of tasks, as described in <a href="#s-9-5" data-secref="9.5">Section 9.5</a>.</p>
+
+<h4 data-level="3">Relaxed acceptance rules</h4>
+<p data-level="3">Acceptance can be made more lenient to obtain longer runs of tokens, but the proof then no longer applies. Leviathan and co-authors multiply q(x) by a factor l below one. No token becomes more likely than p(x)/l, but there is no longer a lower bound on its probability. For their T5-XXL model a factor of 0.5 raises the calculated speed-up from <data data-kind="cited" data-ref="speculative-decoding">2.5</data> to <data data-kind="cited" data-ref="speculative-decoding">3.1</data> times.<a class="src" data-source="speculative-decoding" href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noreferrer">Leviathan et al., 2022</a></p>
+<p data-level="3">The servers offer similar modes, all switched off by default. For MTP, TensorRT LLM can accept a token that is among the most likely ones while the model is thinking.<a class="src" data-source="trtllm-speculative" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/speculative-decoding.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Speculative Decoding</a> In vLLM the FLy rule sometimes accepts a rejected token if the following draft tokens agree with the target model. The documentation states that the rule is approximate and may degrade the answers.<a class="src" data-source="vllm-spec-fly" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/features/speculative_decoding/fly.md" target="_blank" rel="noreferrer">vLLM 0.36.0, FLy Verification</a> With such a rule the server is in effect running a different model. For a clinic it should pass a quality check first, just like a move to weights with fewer bits.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A server reports that 44% of draft tokens were accepted at a depth of 4. What is α, and how many tokens does a round yield?</summary>
+<div class="ans"><p>About 0.44 × 4, or 1.77 tokens, are accepted per round, and the target model adds one more. A round yields 2.77 tokens, which by the formula corresponds to α = 0.7. The server counted the tokens after the first rejected one in the denominator, although nobody checked them.</p></div>
+</details>
+<details>
+<summary>After a draft model was introduced, TPOT fell at night and rose during the day. What explains this, and what should be changed?</summary>
+<div class="ans"><p>A step holds more requests during the day. The draft model reads the cache of each of them in every one of its steps, and the check multiplies the compute of the target model. The break-even α rises above the rate actually reached. Reduce the depth to suit the daytime load, set it by the number of requests, or move to a module with a small cache of its own.</p></div>
+</details>
+<details>
+<summary>Why can the draft model not be blamed for worse answers if the acceptance rule is followed?</summary>
+<div class="ans"><p>With correct acceptance and correct replacement, the output distribution equals that of the target model for any draft model. A poor draft model only reduces the speed. If quality has dropped, check whether a relaxed rule is switched on and whether the weights or the sampling settings of the target model have changed.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>The target model checks several draft tokens in one pass, because the weights and the KV cache are read only once.</li>
+<li>Acceptance with probability min(1, p/q) and replacement from the positive difference preserve the output distribution. Comparing with the most likely token distorts it when tokens are sampled.</li>
+<li>The gain depends on the acceptance rate, the depth and the load. For Qwen3 8B with Qwen3 0.6B on the L40S, the break-even α rises from 0.30 with one request to 0.74 with 64.</li>
+<li>A draft model reads its cache in every step, an EAGLE-3 module has almost no cache, and an n-gram search helps where the answer repeats the prompt.</li>
+<li>The Meridian line meets its requirement without a draft. A draft would shorten the wait for the first sound by about 2%, so we leave it off.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-1" data-secref="1">Chapter 1: the speed bounds of prefill and decode</a>
+<a href="#ch-6" data-secref="6">Chapter 6: the contents of a step and the number of simultaneous requests</a>
+<a href="#ch-9" data-secref="9">Chapter 9: weight formats and the quality check</a>
+<a href="#ch-14" data-secref="14">Chapter 14: model server metrics</a>
+</p>
+</div>
+</section>

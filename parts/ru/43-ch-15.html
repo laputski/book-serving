@@ -1,0 +1,1140 @@
+<!-- ────────────────────────── ГЛАВА 15 ────────────────────────── -->
+<section class="chapter" id="ch-15">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава пятнадцатая</p>
+    <span class="strata" role="img" aria-label="Слои A, C и G: нагрузка и целевые уровни, сервер модели и планировщик, безопасность, арендаторы и стоимость">
+      <i data-s="A"></i><i></i><i data-s="C"></i><i></i><i></i><i></i><i data-s="G"></i>
+    </span>
+  </div>
+  <h2 id="s-15"><span class="num">15</span>Мультиарендность</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>показать расчётом, как всплеск одного арендатора задерживает всех остальных;</li>
+<li>распределить время карт между арендаторами с помощью виртуальных счётчиков и весов;</li>
+<li>назначить квоту в токенах и ответить на её превышение кодом 429 и заголовком Retry-After;</li>
+<li>разместить на одном сервере несколько адаптеров LoRA (низкоранговая адаптация) и рассчитать память под них;</li>
+<li>разделить стоимость парка так, чтобы сумма счетов была равна его цене.</li>
+</ul>
+</div>
+
+<h3 id="s-15-1"><span class="num">15.1</span>Задача: пять подразделений Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">учёт по потреблению</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Пять бизнес-единиц Orion делят восемь реплик Qwen3 8B в формате FP8 (восьмибитные числа с плавающей точкой), по одной на карту NVIDIA L4. Это тот же парк, что и в <a href="#s-11-1" data-secref="11.1">разделе 11.1</a>. Досье требует делить затраты по фактическому потреблению. Требований к задержке и данных о нагрузке в нём нет, поэтому частоту запросов, размер всплеска и число адаптеров мы предполагаем.</p>
+
+<p>Для сервера такие единицы становятся арендаторами. У каждой свои приложения, своя длина запросов и своё расписание, а карты общие. В таблице приведены средние размеры запросов из <a href="#s-7-1" data-secref="7.1">раздела 7.1</a>. Второй столбец содержит токены, которых нет в кэше префиксов, третий содержит токены ответа, а последний показывает, сколько времени карты занимает один запрос. Как получено это время, объясняет <a href="#s-15-3" data-secref="15.3">раздел 15.3</a>.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Единица</th><th>Вне кэша</th><th>Ответ</th><th>Время карты</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>150</td><td>80</td><td><data data-kind="computed" data-ref="fair_scheduler">232 мс</data></td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>400</td><td>250</td><td><data data-kind="computed" data-ref="fair_scheduler">721 мс</data></td></tr>
+<tr><th scope="row">домашний интернет</th><td>250</td><td>120</td><td><data data-kind="computed" data-ref="fair_scheduler">350 мс</data></td></tr>
+<tr><th scope="row">оптовые услуги</th><td>800</td><td>400</td><td><data data-kind="computed" data-ref="fair_scheduler">1 164 мс</data></td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>4 200</td><td>300</td><td><data data-kind="computed" data-ref="fair_scheduler">1 094 мс</data></td></tr>
+</tbody></table></div>
+
+<p>Запрос оптовых услуг занимает карту в пять раз дольше, чем запрос массового рынка. Поэтому ни число запросов, ни число токенов само по себе не показывает, сколько ресурсов получила единица. Orion нужно решить три задачи. Всплеск одной единицы не должен портить обслуживание остальных, каждая единица должна получить свой вариант модели, а стоимость парка должна делиться без остатка.</p>
+
+<h3 id="s-15-2"><span class="num">15.2</span>Общая очередь и шумный арендатор</h3>
+
+<dl class="def">
+<dt>Арендатор <span class="en">(tenant)</span></dt>
+<dd>Группа пользователей, которая делит сервер с другими группами и учитывается отдельно от них.</dd>
+<dt>Шумный арендатор <span class="en">(noisy tenant)</span></dt>
+<dd>Арендатор, нагрузка которого ухудшает обслуживание остальных.</dd>
+</dl>
+
+<p>Одна общая очередь передаёт всплеск одного арендатора всем остальным. Мы рассчитали это для аварии в сети. Каждая единица присылает в среднем один запрос в секунду. На 60-й секунде эксплуатация сети за <data data-kind="computed" data-ref="naive_fifo">10 с</data> отправляет ещё 400 длинных журналов на разбор. Очередь на весь парк одна и работает по правилу FIFO (first in, first out, первым пришёл, первым обслужен). Время шага взято из <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>. В таблице указано время до первого токена (time to first token, TTFT) для запросов, пришедших в первую минуту после начала всплеска.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_fifo"><table>
+<thead><tr><th>Единица</th><th>Без всплеска</th><th>Со всплеском</th><th>Наибольшее</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>0,05 с</td><td>31,0 с</td><td>53,4 с</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>0,07 с</td><td>30,6 с</td><td>53,7 с</td></tr>
+<tr><th scope="row">домашний интернет</th><td>0,06 с</td><td>30,2 с</td><td>53,2 с</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>0,09 с</td><td>31,4 с</td><td>53,4 с</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>0,45 с</td><td>22,6 с</td><td>54,3 с</td></tr>
+</tbody></table></div>
+
+<p>Четыре единицы не изменили своей нагрузки, но их клиенты ждут первого токена в среднем полминуты. Каждый новый запрос встаёт за сотнями журналов. Последний журнал получает первый токен через <data data-kind="computed" data-ref="naive_fifo">64 с</data> после начала всплеска, и всё это время очередь общая для всех.</p>
+
+<p>Всплеск вредит остальным арендаторам и через кэш. Журналы вместе с ответами записывают в него 1 800 000 токенов, а кэш всего парка вмещает 686 592. В нашем расчёте общие начала запросов защищены от удаления. На реальном сервере блоки чужих диалогов будут удалены, и следующие вопросы этих диалогов придётся вычислять заново.</p>
+
+<p>Настройки самих серверов очередь по арендаторам не делят. В vLLM 0.36.0 есть два правила планирования, порядок поступления и приоритет.<a class="src" data-source="vllm-request-queue" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/request_queue.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_queue.py</a> SGLang 1.0.1 предлагает больше правил, но ни одно не ведёт счёт по арендаторам.<a class="src" data-source="sglang-schedule-policies" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/schedule_policies/policy.py" target="_blank" rel="noreferrer">SGLang 1.0.1, schedule_policies/policy.py</a> Приоритет подходит, когда одна работа всегда важнее другой. Если отдать низкий приоритет эксплуатации сети, во время аварии её журналы будут ждать, пока не опустеет очередь остальных. При постоянной нагрузке это приводит к голоданию (<a href="#s-6-8" data-secref="6.8">раздел 6.8</a>).</p>
+
+<div class="warn"><b>Типичная ошибка</b>Всем арендаторам назначают одинаковый предел числа запросов в минуту. Один журнал занимает карту на <data data-kind="computed" data-ref="fair_scheduler">1 094 мс</data>, а запрос массового рынка на <data data-kind="computed" data-ref="fair_scheduler">232 мс</data>. При одинаковом пределе первая единица получает почти в пять раз больше времени карт, и предел защищает парк только от самых коротких запросов.</div>
+
+<h3 id="s-15-3"><span class="num">15.3</span>Справедливое распределение</h3>
+
+<dl class="def">
+<dt>Справедливое распределение <span class="en">(fair sharing)</span></dt>
+<dd>Правило, при котором арендаторы с ожидающими запросами получают равные или пропорциональные весам доли обслуживания.</dd>
+<dt>Виртуальный счётчик токенов <span class="en">(virtual token counter, VTC)</span></dt>
+<dd>Накопленная стоимость обслуживания арендатора, по которой планировщик выбирает следующий запрос.</dd>
+</dl>
+
+<p>Планировщик с виртуальными счётчиками выбирает следующий запрос у того арендатора, который до сих пор получил меньше всех. Алгоритм описан в статье «Fairness in Serving Large Language Models».<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024</a> У каждого арендатора своя очередь и свой счётчик. Когда запрос принят, к счётчику прибавляется стоимость его токенов, а затем стоимость каждого токена ответа. Счётчик растёт по мере порождения, поэтому длину ответа не нужно знать заранее.</p>
+
+<p>Для арендатора, который долго молчал, нужна отдельная поправка. Без неё его счётчик отстал бы, и после возвращения он занял бы все карты, пока не догонит остальных. Поэтому счётчик вернувшегося арендатора поднимается до наименьшего значения среди тех, кто уже ждёт. Простой не создаёт запаса на будущее. Карты при этом не простаивают, пока в какой-нибудь очереди есть запрос.</p>
+
+<h4>Сколько стоит токен</h4>
+
+<p>Токен запроса и токен ответа занимают карту на разное время, и счётчик должен это учитывать. По модели шага токен prefill добавляет <data data-kind="computed" data-ref="fair_scheduler">0,0613 мс</data>. Токен ответа добавляет <data data-kind="computed" data-ref="ch-6/naive_static_batching">1,65 мс</data> на свою последовательность и долю постоянной части шага. Когда заняты все 24 места, эта доля равна 27,3 / 24, и вместе получается <data data-kind="computed" data-ref="fair_scheduler">2,79 мс</data>. Токен ответа стоит как 45 токенов запроса.</p>
+
+<p>Авторы статьи считают токен ответа вдвое дороже токена запроса и ссылаются на цены OpenAI.<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024, раздел 5</a> Для Orion такие веса исказили бы картину. С ними журнал из 4 200 токенов вне кэша оказался бы втрое дороже оптового запроса, хотя времени карты он занимает немного меньше. Веса следует выводить из измерений своей модели на своей карте.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="fair_scheduler">
+<svg viewBox="0 0 880 330" role="img" aria-label="В одной очереди 277 запросов эксплуатации сети стоят перед запросами остальных единиц, а при отдельных очередях следующим выбран домашний интернет, у которого наименьший счётчик среди ожидающих" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar15a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="26" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Одна очередь</text>
+  <text x="20" y="60" font-family="Inter,sans-serif" font-size="12" fill="var(--muted)">порядок поступления</text>
+  <rect x="180" y="42" width="19.2" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="199.2" y="42" width="18" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="217.2" y="42" width="14.4" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="231.6" y="42" width="19.2" height="26" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <rect x="250.8" y="42" width="332.4" height="26" rx="2" fill="var(--sG)" fill-opacity="0.16" stroke="var(--sG)" stroke-width="1.3"/>
+  <text x="417" y="59" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">277 запросов эксплуатации сети</text>
+  <text x="180" y="85" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">16, 15, 12 и 16 запросов остальных единиц</text>
+  <path d="M589.2,55 L752,55" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15a)"/>
+  <rect x="756" y="30" width="104" height="50" rx="4" fill="var(--sC)" fill-opacity="0.1" stroke="var(--sC)" stroke-width="1.4"/>
+  <text x="808" y="51" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">самый старый</text>
+  <text x="808" y="67" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <path d="M20,104 L860,104" stroke="var(--line)" stroke-width="1.3"/>
+  <text x="20" y="130" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Очередь у каждой единицы</text>
+  <text x="545" y="130" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Счётчик сверх наименьшего</text>
+  <text x="20" y="163" font-family="Inter,sans-serif" font-size="12" fill="currentColor">массовый рынок</text>
+  <rect x="180" y="148" width="1.2" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="191.2" y="163" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">1</text>
+  <rect x="545" y="151" width="114" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="665" y="163" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">19,00 с</text>
+  <text x="20" y="197" font-family="Inter,sans-serif" font-size="12" fill="currentColor">корпоративные клиенты</text>
+  <text x="190" y="197" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0</text>
+  <text x="551" y="197" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">0,00 с</text>
+  <text x="20" y="231" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">домашний интернет</text>
+  <rect x="180" y="216" width="3.6" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="193.6" y="231" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">3</text>
+  <rect x="545" y="219" width="113.88" height="16" rx="2" fill="var(--sC)" fill-opacity="0.3" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="664.88" y="231" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">18,98 с</text>
+  <text x="20" y="265" font-family="Inter,sans-serif" font-size="12" fill="currentColor">оптовые услуги</text>
+  <rect x="180" y="250" width="1.2" height="22" rx="2" fill="var(--sA)" fill-opacity="0.16" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="191.2" y="265" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">1</text>
+  <rect x="545" y="253" width="117.36" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="668.36" y="265" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">19,56 с</text>
+  <text x="20" y="299" font-family="Inter,sans-serif" font-size="12" fill="currentColor">эксплуатация сети</text>
+  <rect x="180" y="284" width="340.8" height="22" rx="2" fill="var(--sG)" fill-opacity="0.16" stroke="var(--sG)" stroke-width="1.3"/>
+  <text x="350.4" y="299" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">284</text>
+  <rect x="545" y="287" width="144.48" height="16" rx="2" fill="var(--sC)" fill-opacity="0.12" stroke="var(--sC)" stroke-width="1.3"/>
+  <text x="695.48" y="299" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">24,08 с</text>
+  <text x="215" y="197" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">никого в очереди, выбирать нечего</text>
+  <rect x="756" y="194" width="104" height="66" rx="4" fill="var(--sC)" fill-opacity="0.1" stroke="var(--sC)" stroke-width="1.4"/>
+  <text x="808" y="214" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">наименьший</text>
+  <text x="808" y="230" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">счётчик среди</text>
+  <text x="808" y="246" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">ожидающих</text>
+  <path d="M722,227 L752,227" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15a)"/>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Ожидающие запросы через <data data-kind="computed" data-ref="fair_scheduler">18 с</data> после начала всплеска при одной очереди и при виртуальных счётчиках. Длина полос пропорциональна числу запросов и полученному времени карт. Запросы общей очереди сгруппированы по единицам.</figcaption>
+</figure>
+
+<p>На диаграмме видно, почему счётчик корпоративных клиентов никого не задерживает. Он наименьший, но запросов у этой единицы сейчас нет, и выбор делается среди остальных. Счётчик эксплуатации сети наибольший, поэтому её журналы идут последними.</p>
+
+<h4>Результат для Orion</h4>
+
+<p>Мы повторили расчёт с той же нагрузкой и виртуальными счётчиками. В таблице сравниваются средние TTFT при одной очереди и при счётчиках, а в последнем столбце стоит наибольшее значение при счётчиках.</p>
+
+<div class="tw" data-kind="computed" data-ref="fair_scheduler"><table>
+<thead><tr><th>Единица</th><th>Одна очередь</th><th>Счётчики</th><th>Наибольшее</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>31,03 с</td><td>0,23 с</td><td>1,54 с</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>30,60 с</td><td>0,31 с</td><td>0,97 с</td></tr>
+<tr><th scope="row">домашний интернет</th><td>30,16 с</td><td>0,27 с</td><td>1,22 с</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>31,37 с</td><td>0,96 с</td><td>3,16 с</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>22,63 с</td><td>27,84 с</td><td>65,53 с</td></tr>
+</tbody></table></div>
+
+<p>Среднее TTFT четырёх единиц снизилось с тридцати секунд до одной секунды и меньше. Задержка достаётся тому арендатору, который создал всплеск. Последний журнал получает первый токен через <data data-kind="computed" data-ref="fair_scheduler">76 с</data> вместо <data data-kind="computed" data-ref="fair_scheduler">64 с</data>.</p>
+
+<p>Темп ответа счётчики не защищают. Среднее время на токен (time per output token, TPOT) у массового рынка выросло с <data data-kind="computed" data-ref="fair_scheduler">38 мс</data> без всплеска до <data data-kind="computed" data-ref="fair_scheduler">84 мс</data>. Место в шаге занимают запросы всех единиц, и длительность шага у них общая. Чтобы ограничить и TPOT, нужно ограничить число одновременных запросов шумного арендатора (<a href="#s-15-4" data-secref="15.4">раздел 15.4</a>).</p>
+
+<div class="tabs" data-tabs>
+<div role="tablist" aria-label="Одна очередь и виртуальные счётчики">
+<button role="tab" aria-selected="false" data-level="2">Наивно</button>
+<button role="tab" aria-selected="true">Продуманно</button>
+<button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+</div>
+<div role="tabpanel" data-title="Наивно" data-level="2">
+<p>Программа моделирует восемь карт с одной очередью и сравнивает TTFT без всплеска и со всплеском.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">naive_fifo.py</span></figcaption>
+<pre><code>"""Одна очередь на весь парк: всплеск одной бизнес-единицы задерживает все остальные."""
+import heapq
+import random
+from collections import defaultdict, deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+CARDS, PLACES, BUDGET, LIMIT = 8, 24, 2_048, 1_024            # парк и настройки сервера Orion
+CACHE = 1_341 * 64                                            # токенов KV-кэша на карте, глава 7
+SHARED = 450 + 1_100 + 650 + 1_700 + 1_800                    # общие начала пяти единиц лежат в кэше
+# Допущение, главы 7 и 11: токены запроса вне кэша и токены ответа.
+UNITS = {"массовый рынок": (150, 80), "корпоративные клиенты": (400, 250), "домашний интернет": (250, 120),
+         "оптовые услуги": (800, 400), "эксплуатация сети": (4_200, 300)}
+NOISY = "эксплуатация сети"
+RATE, LENGTH = 1.0, 240               # допущения: запросов/с у каждой единицы, длина расчёта, с
+START, SPREAD, LOGS = 60, 10, 400     # допущение: на 60-й секунде за 10 с приходят 400 журналов
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    left: int = 0                     # сколько prefill осталось
+    first: float = 0.0
+    finished: float = 0.0
+
+    def __post_init__(self) -&gt; None:
+        self.left, self.answer = UNITS[self.unit]
+        self.size = self.left + self.answer                   # место в кэше сверх общего начала
+
+
+class Card:
+    def __init__(self) -&gt; None:
+        self.joining: list[Request] = []                      # prefill не закончен
+        self.answering, self.steps, self.used = 0, 0, SHARED
+        self.ends: defaultdict[int, list[Request]] = defaultdict(list)    # номер последнего шага
+        self.busy = False
+
+    def step(self, queue: deque[Request]) -&gt; float:
+        """Сначала начатые запросы, затем новые из очереди, пока есть бюджет, места и кэш."""
+        left = BUDGET - self.answering
+        prefill = 0
+
+        def compute(r: Request) -&gt; None:
+            nonlocal left, prefill
+            part = min(r.left, left, LIMIT)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+
+        for r in self.joining:
+            compute(r)
+        while (queue and left &gt; 0 and len(self.joining) + self.answering &lt; PLACES
+               and self.used + queue[0].size &lt;= CACHE):
+            r = queue.popleft()                               # всегда самый старый запрос
+            self.used += r.size
+            self.joining.append(r)
+            compute(r)
+        running = len(self.joining) + self.answering
+        return STEP + PER_SEQUENCE * running + PER_TOKEN * prefill if running else 0.0
+
+    def finish_step(self, now: float) -&gt; list[Request]:
+        self.steps += 1
+        ended = self.ends.pop(self.steps, [])
+        for r in ended:
+            r.finished, self.used = now, self.used - r.size
+        ready = [r for r in self.joining if r.left == 0]
+        self.joining = [r for r in self.joining if r.left &gt; 0]
+        self.answering += len(ready) - len(ended)
+        for r in ready:                                       # шаг дал первый токен
+            r.first = now
+            self.ends[self.steps + r.answer - 1].append(r)
+        return ended
+
+
+def load(logs: int) -&gt; list[Request]:
+    rng = random.Random(15)
+    requests = []
+    for unit in UNITS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            requests.append(Request(unit, now * 1_000))
+            now += rng.expovariate(RATE)
+    requests += [Request(NOISY, (START + SPREAD * i / logs) * 1_000) for i in range(logs)]
+    return sorted(requests, key=lambda r: r.arrived)
+
+
+def simulate(requests: list[Request]) -&gt; list[Request]:
+    cards = [Card() for _ in range(CARDS)]
+    queue: deque[Request] = deque()
+    events: list[tuple[float, int, Request | Card]] = [(r.arrived, i, r) for i, r in enumerate(requests)]
+    number = len(events)
+    done: list[Request] = []
+    while events:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            queue.append(item)
+            card = min(cards, key=lambda c: c.busy)           # простаивающая карта, если она есть
+            if card.busy:
+                continue
+        else:
+            card = item
+            done += card.finish_step(now)
+        duration = card.step(queue)
+        card.busy = duration &gt; 0
+        if card.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, card))
+    return done
+
+
+def ttft(done: list[Request], unit: str) -&gt; tuple[float, float]:
+    """Среднее и наибольшее TTFT в секундах для запросов первой минуты после начала всплеска."""
+    waits = [(r.first - r.arrived) / 1_000 for r in done
+             if r.unit == unit and START &lt;= r.arrived / 1_000 &lt; START + 60]
+    return sum(waits) / len(waits), max(waits)
+
+
+if __name__ == "__main__":
+    print(f"допущения: {RATE:.0f} запрос/с у каждой единицы, на {START}-й секунде {LOGS} журналов за {SPREAD} с")
+    calm, burst = simulate(load(0)), simulate(load(LOGS))
+    for unit in UNITS:
+        (mean, top), (slow, worst) = ttft(calm, unit), ttft(burst, unit)
+        print(f"{unit}: TTFT без всплеска {mean:.2f} с, наибольшее {top:.2f} с; "
+              f"со всплеском {slow:.1f} с, наибольшее {worst:.1f} с")
+        assert slow &gt; 20 * mean
+    end = max(r.first for r in burst if r.unit == NOISY and r.arrived &lt; (START + SPREAD) * 1_000) / 1_000
+    print(f"последний журнал получил первый токен через {end - START:.0f} с после начала всплеска")
+    written = LOGS * sum(UNITS[NOISY])
+    print(f"всплеск записал в кэш {written:,} токенов, кэш парка вмещает {CARDS * CACHE:,}, "
+          f"в {written / (CARDS * CACHE):.1f} раза меньше")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="SHARED = 450">строка 10</span><p>Общие начала всё время лежат в кэше каждой карты. Это упрощение в пользу общей очереди.</p></div>
+<div><span class="at" data-anchor="r = queue.popleft()">строка 53</span><p>Планировщик не смотрит, чей это запрос. Если самому старому запросу не хватает кэша, ждут и все остальные.</p></div>
+<div><span class="at" data-anchor="card = min(cards, key=lambda c: c.busy)">строка 96</span><p>Очередь одна на весь парк, и запрос забирает карта, которая первой закончила шаг.</p></div>
+<div><span class="at" data-anchor="if r.unit == unit and START &lt;=">строка 112</span><p>Учитываются запросы первой минуты всплеска, иначе спокойное время сгладило бы среднее.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="Продуманно">
+<p>Программа добавляет очередь и счётчик для каждой единицы, а карты и нагрузку оставляет прежними.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">fair_scheduler.py</span></figcaption>
+<pre><code>"""Очередь у каждой бизнес-единицы и виртуальные счётчики: следующим идёт тот, кто получил меньше всех."""
+import heapq
+import random
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+CARDS, PLACES, BUDGET, LIMIT = 8, 24, 2_048, 1_024            # парк и настройки сервера Orion
+CACHE = 1_341 * 64                                            # токенов KV-кэша на карте, глава 7
+SHARED = 450 + 1_100 + 650 + 1_700 + 1_800                    # общие начала пяти единиц лежат в кэше
+# Цена токена во времени карты, мс: токен ответа несёт и долю постоянной части шага.
+INPUT, OUTPUT = PER_TOKEN, STEP / PLACES + PER_SEQUENCE
+# Допущение, главы 7 и 11: токены запроса вне кэша и токены ответа.
+UNITS = {"массовый рынок": (150, 80), "корпоративные клиенты": (400, 250), "домашний интернет": (250, 120),
+         "оптовые услуги": (800, 400), "эксплуатация сети": (4_200, 300)}
+NOISY, SECOND = "эксплуатация сети", "оптовые услуги"
+RATE, LENGTH = 1.0, 240               # допущения: запросов/с у каждой единицы, длина расчёта, с
+START, SPREAD, LOGS = 60, 10, 400     # допущение: на 60-й секунде за 10 с приходят 400 журналов
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    left: int = 0                     # сколько prefill осталось
+    first: float = 0.0
+    finished: float = 0.0
+
+    def __post_init__(self) -&gt; None:
+        self.left, self.answer = UNITS[self.unit]
+        self.size = self.left + self.answer                   # место в кэше сверх общего начала
+
+
+class Fifo:
+    """Одна очередь в порядке поступления; учёт ведётся только для сравнения."""
+
+    def __init__(self) -&gt; None:
+        self.waiting: dict[str, deque[Request]] = {unit: deque() for unit in UNITS}
+        self.service = defaultdict[str, float](float)         # полученное время карты, мс
+
+    def push(self, r: Request) -&gt; None:
+        self.waiting[r.unit].append(r)
+
+    def choose(self) -&gt; str | None:
+        """Единица, чей запрос будет следующим."""
+        waiting = [u for u, q in self.waiting.items() if q]
+        return min(waiting, key=lambda u: self.waiting[u][0].arrived, default=None)
+
+    def charge(self, unit: str, cost: float) -&gt; None:
+        self.service[unit] += cost
+
+
+class Fair(Fifo):
+    """Virtual Token Counter: наименьший счётчик среди тех, у кого есть ожидающие запросы."""
+
+    def __init__(self, weights: dict[str, float] | None = None) -&gt; None:
+        super().__init__()
+        self.weights = weights or {}
+        self.counter = dict.fromkeys(UNITS, 0.0)
+        self.last = NOISY                                     # кого обслужили последним
+
+    def push(self, r: Request) -&gt; None:
+        if not self.waiting[r.unit]:                          # единица вернулась: простой не даёт запаса
+            others = [self.counter[u] for u, q in self.waiting.items() if q]
+            level = min(others) if others else self.counter[self.last]
+            self.counter[r.unit] = max(self.counter[r.unit], level)
+        super().push(r)
+
+    def choose(self) -&gt; str | None:
+        waiting = [u for u, q in self.waiting.items() if q]
+        return min(waiting, key=lambda u: self.counter[u], default=None)
+
+    def charge(self, unit: str, cost: float) -&gt; None:
+        super().charge(unit, cost)
+        self.counter[unit] += cost / self.weights.get(unit, 1.0)
+        self.last = unit
+
+
+class Card:
+    def __init__(self) -&gt; None:
+        self.joining: list[Request] = []                      # prefill не закончен
+        self.answering: Counter[str] = Counter()
+        self.steps, self.used, self.busy = 0, SHARED, False
+        self.ends: defaultdict[int, list[Request]] = defaultdict(list)    # номер последнего шага
+
+    def step(self, queue: Fifo) -&gt; float:
+        """Сначала начатые запросы, затем выбранные очередью, пока есть бюджет, места и кэш."""
+        left = BUDGET - self.answering.total()
+        prefill = 0
+
+        def compute(r: Request) -&gt; None:
+            nonlocal left, prefill
+            part = min(r.left, left, LIMIT)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+
+        for r in self.joining:
+            compute(r)
+        while left &gt; 0 and len(self.joining) + self.answering.total() &lt; PLACES and (unit := queue.choose()):
+            r = queue.waiting[unit][0]
+            if self.used + r.size &gt; CACHE:
+                break
+            queue.waiting[unit].popleft()
+            queue.charge(unit, INPUT * r.left)                # prefill учитывается сразу при приёме
+            self.used += r.size
+            self.joining.append(r)
+            compute(r)
+        for unit, count in self.answering.items():
+            queue.charge(unit, OUTPUT * count)                # каждый шаг даёт по токену на ответ
+        running = len(self.joining) + self.answering.total()
+        return STEP + PER_SEQUENCE * running + PER_TOKEN * prefill if running else 0.0
+
+    def finish_step(self, now: float) -&gt; list[Request]:
+        self.steps += 1
+        ended = self.ends.pop(self.steps, [])
+        for r in ended:
+            r.finished, self.used = now, self.used - r.size
+            self.answering[r.unit] -= 1
+        for r in [r for r in self.joining if r.left == 0]:    # шаг дал первый токен
+            r.first = now
+            self.joining.remove(r)
+            self.answering[r.unit] += 1
+            self.ends[self.steps + r.answer - 1].append(r)
+        self.answering = +self.answering
+        return ended
+
+
+def load(units: list[str], bursts: dict[str, int]) -&gt; list[Request]:
+    """Ровный поток каждой единицы и всплески; поток единицы не зависит от остальных."""
+    requests = []
+    rng = random.Random(15)
+    for unit in UNITS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            requests += [Request(unit, now * 1_000)] if unit in units else []
+            now += rng.expovariate(RATE)
+    for unit, count in bursts.items():
+        requests += [Request(unit, (START + SPREAD * i / count) * 1_000) for i in range(count)]
+    return sorted(requests, key=lambda r: r.arrived)
+
+
+def simulate[Q: Fifo](queue: Q, requests: list[Request], count: int = CARDS,
+                      until: float = 1e9) -&gt; tuple[list[Request], Q]:
+    cards = [Card() for _ in range(count)]
+    events: list[tuple[float, int, Request | Card]] = [(r.arrived, i, r) for i, r in enumerate(requests)]
+    number = len(events)
+    while events and events[0][0] &lt;= until * 1_000:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            queue.push(item)
+            card = min(cards, key=lambda c: c.busy)           # простаивающая карта, если она есть
+            if card.busy:
+                continue
+        else:
+            card = item
+            card.finish_step(now)
+        duration = card.step(queue)
+        card.busy = duration &gt; 0
+        if card.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, card))
+    return [r for r in requests if r.finished], queue
+
+
+def quality(done: list[Request], unit: str) -&gt; tuple[float, float, float]:
+    """Среднее и наибольшее TTFT в секундах и среднее TPOT в мс за первую минуту всплеска."""
+    seen = [r for r in done if r.unit == unit and START &lt;= r.arrived / 1_000 &lt; START + 60]
+    waits = [(r.first - r.arrived) / 1_000 for r in seen]
+    return sum(waits) / len(waits), max(waits), sum((r.finished - r.first) / (r.answer - 1) for r in seen) / len(seen)
+
+
+def last_log(done: list[Request]) -&gt; float:
+    return max(r.first for r in done if r.unit == NOISY and r.arrived &lt; (START + SPREAD) * 1_000) / 1_000 - START
+
+
+if __name__ == "__main__":
+    print(f"цена токена: запрос {INPUT:.4f} мс, ответ {OUTPUT:.2f} мс, отношение {OUTPUT / INPUT:.0f}")
+    for unit, (prompt, answer) in UNITS.items():
+        print(f"{unit}: запрос стоит {INPUT * prompt + OUTPUT * answer:,.0f} мс времени карты, "
+              f"при весах 1 и 2 {prompt + 2 * answer:,}")
+    units = list(UNITS)
+    quiet = [u for u in units if u != NOISY]
+    calm = simulate(Fifo(), load(units, {}))[0]
+    fifo = simulate(Fifo(), load(units, {NOISY: LOGS}))[0]
+    fair = simulate(Fair(), load(units, {NOISY: LOGS}))[0]
+    pools = {k: simulate(Fifo(), load(quiet, {}), CARDS - k)[0] + simulate(Fifo(), load([NOISY], {NOISY: LOGS}), k)[0]
+             for k in (2, 3)}
+    for title, done in (("без всплеска", calm), ("одна очередь", fifo), ("счётчики", fair),
+                        *((f"отдельные {k} карты", done) for k, done in pools.items())):
+        print(f"{title}:")
+        for unit in units:
+            mean, top, pace = quality(done, unit)
+            print(f"  {unit}: TTFT {mean:.2f} с, наибольшее {top:.2f} с, TPOT {pace:.0f} мс")
+        if done is not calm:
+            print(f"  последний журнал получил первый токен через {last_log(done):.0f} с")
+    assert all(quality(fair, u)[0] &lt; 1 &lt; 30 &lt; quality(fifo, u)[0] for u in quiet)
+    for title, queue in (("одна очередь", Fifo()), ("счётчики", Fair())):
+        q = simulate(queue, load(units, {NOISY: LOGS}), until=START + 18)[1]
+        print(f"через 18 с, {title}: ждут " + ", ".join(f"{u} {len(w)}" for u, w in q.waiting.items()))
+        if isinstance(q, Fair):
+            low = min(q.counter.values())
+            print(f"  следующей идёт единица {q.choose()}, счётчики сверх наименьшего: "
+                  + ", ".join(f"{u} {(c - low) / 1_000:.2f} с" for u, c in q.counter.items()))
+    both = load(units, {NOISY: LOGS, SECOND: LOGS})
+    for weight in (1.0, 2.0):
+        got: dict[int, dict[str, float]] = {}
+        gaps = []
+        for moment in range(0, 121, 15):                      # полученное время карт к каждому моменту
+            again = [Request(r.unit, r.arrived) for r in both]
+            got[moment] = dict(simulate(Fair({NOISY: weight}), again, until=START + moment)[1].service)
+            one, two = ((got[moment][u] - got[0][u]) / 1_000 for u in (NOISY, SECOND))
+            gaps.append(abs(one / weight - two))
+            if moment == 90:
+                print(f"два всплеска, вес {weight:.0f} : 1, время карт за 90 с: {NOISY} {one:.0f} с, "
+                      f"{SECOND} {two:.0f} с, отношение {one / two:.2f}")
+        print(f"  наибольшая разница с учётом веса за 120 с: {max(gaps):.0f} с")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="INPUT, OUTPUT = PER_TOKEN">строка 12</span><p>Цена токена выведена из модели шага для полной карты. На полупустой карте токен ответа дороже, но тогда нет и очереди.</p></div>
+<div><span class="at" data-anchor="self.counter[r.unit] = max(">строка 66</span><p>Подъём счётчика при возвращении. Без этой строки единица, молчавшая час, получила бы час преимущества.</p></div>
+<div><span class="at" data-anchor="self.counter[unit] += cost / self.weights">строка 75</span><p>Арендатор с весом 2 платит за то же обслуживание половину и поэтому получает вдвое больше.</p></div>
+<div><span class="at" data-anchor="queue.charge(unit, INPUT * r.left)">строка 103</span><p>Учитываются только токены вне кэша, потому что остальные карту почти не занимают.</p></div>
+<div><span class="at" data-anchor="queue.charge(unit, OUTPUT * count)">строка 108</span><p>Стоимость ответа растёт с каждым шагом, и длинный ответ виден планировщику до его окончания.</p></div>
+<div><span class="at" data-anchor="pools = {k: simulate">строка 184</span><p>Для сравнения парк делится на две части, и журналы получают две или три отдельные карты.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="В чём разница" data-level="2">
+<p>Наивный вариант хранит только порядок поступления. Он справедлив по отношению к отдельным запросам, но арендатор с сотней запросов получает в сто раз больше, чем арендатор с одним.</p>
+<p>Во втором варианте порядок поступления действует только внутри очереди одного арендатора. Между арендаторами решает счётчик. Работы карты выполняют столько же, меняется лишь её порядок.</p>
+</div>
+</div>
+
+<h4>Весовые коэффициенты арендаторов</h4>
+
+<p>Равные доли нужны не всегда. Если эксплуатация сети оплачивает больше ресурсов, её вес увеличивают, и счётчик растёт медленнее. Мы рассчитали два одновременных всплеска по 400 запросов, у эксплуатации сети и у оптовых услуг. При равных весах за <data data-kind="computed" data-ref="fair_scheduler">90 с</data> они получили <data data-kind="computed" data-ref="fair_scheduler">287 с</data> и <data data-kind="computed" data-ref="fair_scheduler">312 с</data> времени карт. При весах 2 : 1 вышло <data data-kind="computed" data-ref="fair_scheduler">388 с</data> и <data data-kind="computed" data-ref="fair_scheduler">205 с</data>, то есть отношение 1,89.</p>
+
+<p data-level="2">Точного равенства в каждый момент не бывает. Принятый запрос не прерывают, и он ещё долго увеличивает счётчик своего арендатора. За две минуты разница между двумя единицами с равными весами доходила до <data data-kind="computed" data-ref="fair_scheduler">64 с</data> времени карт. Авторы алгоритма доказали, что для двух арендаторов с непустыми очередями разница ограничена постоянной величиной и со временем не накапливается.<a class="src" data-source="vtc-paper" href="https://arxiv.org/abs/2401.00588" target="_blank" rel="noreferrer">Sheng et al., 2024, теорема 4.4</a></p>
+
+<h4>Где стоит планировщик</h4>
+
+<p>Счётчики должны находиться там, где видны запросы ко всем репликам, то есть в маршрутизаторе. В llm-d 1.1.0 для этого есть управление потоком (flow control). Маршрутизатор держит отдельную очередь для каждой пары из арендатора и приоритета и задерживает запросы, пока вся группа реплик перегружена.<a class="src" data-source="llmd-flow-control" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/router/flow-control.md" target="_blank" rel="noreferrer">llm-d 1.1.0, Flow Control</a> По умолчанию эта возможность выключена. Арендатора указывает заголовок <code>x-llm-d-inference-fairness-id</code>. Шлюз должен удалять такой заголовок из внешних запросов и ставить свой, иначе клиент сможет назваться чужим именем.</p>
+
+<p>Правило выбора между очередями задаёт плагин. Плагин <code>round-robin-fairness-policy</code> даёт очередям равное число запросов, а размера запроса не учитывает.<a class="src" data-source="llmd-round-robin" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin/README.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, round robin</a> Ближе всего к виртуальным счётчикам плагин <code>weighted-fair-share-fairness-policy</code>. В нём задаются веса арендаторов и стоимость токенов запроса и ответа, по умолчанию 1 и 2.<a class="src" data-source="llmd-weighted-fair" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/README.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, weighted fair share</a> Стоимость он учитывает только после завершения запроса, поэтому на всплеск отвечает с опозданием. В версии 1.1.0 плагин имеет статус alpha и требует отдельного разрешения экспериментальных плагинов.</p>
+
+<p>Справедливость теряется, если маршрутизатор отдаёт запросы слишком рано. Запрос, который уже стоит в очереди vLLM, обслуживается по порядку поступления. Поэтому на реплике должно ждать лишь несколько запросов, а остальные должны оставаться в маршрутизаторе.</p>
+
+<h3 id="s-15-4"><span class="num">15.4</span>Квоты в токенах и контроль допуска</h3>
+
+<dl class="def">
+<dt>Квота <span class="en">(quota)</span></dt>
+<dd>Наибольший расход, разрешённый арендатору за заданное время.</dd>
+<dt>Контроль допуска <span class="en">(admission control)</span></dt>
+<dd>Решение принять запрос, отложить его или отклонить до начала вычислений.</dd>
+<dt>Корзина токенов <span class="en">(token bucket)</span></dt>
+<dd>Счётчик, который пополняется с постоянной скоростью до заданного предела и уменьшается на расход каждого запроса.</dd>
+</dl>
+
+<p>Квота нужна и при справедливом планировщике. Счётчики определяют порядок, но не уменьшают очередь, и 400 журналов по-прежнему ждут внутри системы. Квота ограничивает расход арендатора и сразу сообщает клиенту, когда вернуться. Считать её следует в токенах, поскольку запросы сильно различаются по размеру.</p>
+
+<p>Трудность в том, что длина ответа при допуске неизвестна. Шлюз видит запрос и поле <code>max_tokens</code>, то есть верхнюю границу. Есть два способа учесть ответ. Первый списывает расход, когда ответ закончен. Второй при допуске резервирует запрос вместе с <code>max_tokens</code>, а после ответа возвращает неиспользованное.</p>
+
+<p>Мы сравнили оба способа на том же всплеске из 400 журналов. Квота эксплуатации сети составляет <data data-kind="computed" data-ref="token_quota">12 600 токенов/с</data>, вдвое больше её обычного расхода, а корзина вмещает <data data-kind="computed" data-ref="token_quota">378 000 токенов</data>, то есть расход за тридцать секунд. Это допущения. Отклонённый запрос клиент повторяет, когда истечёт указанный срок. В таблице приведены число журналов, допущенных за первые <data data-kind="computed" data-ref="token_quota">10 с</data>, число отказов и время последнего ответа.</p>
+
+<div class="tw" data-kind="computed" data-ref="token_quota"><table>
+<thead><tr><th>Способ</th><th>Допущено</th><th>Отказов</th><th>Последний</th></tr></thead>
+<tbody>
+<tr><th scope="row">списание после ответа</th><td>400</td><td>0</td><td>27 с</td></tr>
+<tr><th scope="row">резерв, <code>max_tokens</code> 300</th><td>79</td><td>337</td><td>188 с</td></tr>
+<tr><th scope="row">резерв, <code>max_tokens</code> 1 000</th><td>71</td><td>344</td><td>210 с</td></tr>
+<tr><th scope="row">резерв, <code>max_tokens</code> 8 000</th><td>35</td><td>373</td><td>432 с</td></tr>
+</tbody></table></div>
+
+<p>Списание после ответа всплеск не остановило. Первый ответ длится <data data-kind="computed" data-ref="token_quota">17 с</data>, а все журналы пришли за десять, и к этому времени не было списано ни одного токена. Квота сработала позже и по-другому. Корзина ушла в долг на 2 016 315 токенов, и следующие <data data-kind="computed" data-ref="token_quota">160 с</data> эксплуатация сети не сможет отправить ничего. Парк при этом уже получил весь всплеск.</p>
+
+<p>Резерв удержал расход в пределах корзины, но его точность зависит от клиента. При <code>max_tokens</code> 8 000 корзина заполнена обещаниями, которых никто не использует, и допущено вдвое меньше журналов. Клиентам следует указывать предел, близкий к настоящей длине ответа, а шлюзу стоит подставлять разумное значение, если поле не заполнено.</p>
+
+<p>Agent Router 1.3.0 (прежнее название Envoy AI Gateway) использует первый способ.<a class="src" data-source="agent-router-readme" href="https://github.com/envoyproxy/ai-gateway/blob/v1.3.0/README.md" target="_blank" rel="noreferrer">Agent Router 1.3.0, README</a><a class="src" data-source="agent-router-rate-limit" href="https://github.com/envoyproxy/ai-gateway/blob/v1.3.0/site/docs/capabilities/traffic/usage-based-ratelimiting.md" target="_blank" rel="noreferrer">Agent Router 1.3.0, Usage-based Rate Limiting</a> Он умеет считать отдельно токены запроса, токены из кэша и токены ответа, а арендатора определяет по заголовку. Расход списывается после ответа, и начатые ответы не прерываются. От постоянного перерасхода это защищает, а от короткого всплеска нет, поэтому рядом нужен предел одновременных запросов на арендатора.</p>
+
+<h4>Как отказать в приёме запроса</h4>
+
+<p>Арендатору, превысившему квоту, отвечают кодом 429 (Too Many Requests). Стандарт позволяет добавить к нему заголовок Retry-After.<a class="src" data-source="rfc-6585" href="https://www.rfc-editor.org/rfc/rfc6585#section-4" target="_blank" rel="noreferrer">RFC 6585, раздел 4</a> В нём указывают дату или число секунд, после которых стоит повторить запрос.<a class="src" data-source="rfc-9110-retry" href="https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3" target="_blank" rel="noreferrer">RFC 9110, раздел 10.2.3</a> Корзина знает этот срок точно, потому что скорость пополнения постоянна.</p>
+
+<p>Одинаковый срок для всех отказов создаёт новый всплеск. Когда каждый клиент получает время, через которое хватит на один запрос, все возвращаются вместе, и успевает только первый. В расчёте это дало 27 825 отказов вместо 344. Наша программа назначает каждому следующему отказу более поздний срок, от <data data-kind="computed" data-ref="token_quota">1 с</data> до <data data-kind="computed" data-ref="token_quota">174 с</data>.</p>
+
+<p>Код 503 сообщает о другом. Он означает, что перегружен сам сервер, и уменьшать нагрузку должны все. В vLLM 0.36.0 с этим кодом отклоняются запросы сверх предела <code>--max-num-queued-reqs</code>. Предел ограничивает число исполняемых и ожидающих запросов вместе, и он общий для всех арендаторов.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Во время аварии его займут журналы, а отказы получат и остальные единицы. Поэтому квоту проверяют раньше, на шлюзе, который знает арендатора по ключу доступа (<a href="#s-16-2" data-secref="16.2">раздел 16.2</a>).</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">token_quota.py</span></figcaption>
+<pre><code>"""Квота в токенах: корзина на арендатора, резерв max_tokens при допуске и возврат после ответа."""
+import heapq
+import math
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+PROMPT, CACHED, ANSWER = 6_000, 1_800, 300                    # запрос эксплуатации сети, глава 7
+LOGS, SPREAD = 400, 10                # допущение: столько журналов приходит за 10 с
+RATE = 2 * (PROMPT + ANSWER)          # допущение: токенов/с, вдвое больше обычного потока в 1 запрос/с
+DEPTH = 30 * RATE                     # допущение: запас квоты за 30 с
+TIME = ((PROMPT - CACHED) * PER_TOKEN + ANSWER * (STEP + 17 * PER_SEQUENCE)) / 1_000    # с, на карте 17 журналов
+
+
+@dataclass
+class Bucket:
+    """Корзина токенов (token bucket): наполняется с постоянной скоростью до предела."""
+    rate: float = RATE
+    depth: float = DEPTH
+    level: float = DEPTH
+    seen: float = 0.0
+    turn: float = 0.0                                         # до какого момента квота уже обещана
+    held: dict[int, int] = field(default_factory=dict)
+
+    def refill(self, now: float) -&gt; None:
+        self.level = min(self.depth, self.level + (now - self.seen) * self.rate)
+        self.seen = now
+
+    def admit(self, key: int, now: float, need: int, queued: bool = True) -&gt; int:
+        """0, если запрос допущен; иначе число секунд для заголовка Retry-After."""
+        self.refill(now)
+        if need &gt; self.depth:
+            raise ValueError("запрос больше всей корзины: повтор не поможет, это ошибка 400")
+        if self.level &gt;= need:
+            self.level -= need
+            self.held[key] = need
+            return 0
+        ready = now + (need - self.level) / self.rate
+        if queued:                                            # следующий отказ получит более поздний срок
+            self.turn = max(ready, self.turn + need / self.rate)
+            ready = self.turn
+        return max(1, math.ceil(ready - now))
+
+    def settle(self, key: int, now: float, used: int) -&gt; None:
+        """После ответа резерв заменяется настоящим расходом."""
+        self.refill(now)
+        self.level = min(self.depth, self.level + self.held.pop(key) - used)
+
+
+@dataclass
+class ChargeLater(Bucket):
+    """Расход списывается после ответа; допуск смотрит только на то, что уже списано."""
+
+    def admit(self, key: int, now: float, need: int, queued: bool = True) -&gt; int:
+        self.refill(now)
+        if self.level &gt; 0:
+            self.held[key] = 0
+            return 0
+        return math.ceil(-self.level / self.rate) + 1
+
+
+def run(bucket: Bucket, max_tokens: int, queued: bool = True) -&gt; tuple[Counter[int], int, float, int]:
+    """Клиент повторяет отклонённый запрос через Retry-After; ответы: допуски по секундам, отказы, конец, пик."""
+    events: list[tuple[float, int, int]] = [(SPREAD * i / LOGS, 1, i) for i in range(LOGS)]
+    admitted, refused, active, peak, now = Counter[int](), 0, 0, 0, 0.0
+    while events:
+        now, kind, i = heapq.heappop(events)
+        if kind == 0:
+            bucket.settle(i, now, PROMPT + ANSWER)
+            active -= 1
+        elif wait := bucket.admit(i, now, PROMPT + max_tokens, queued):
+            refused += 1
+            heapq.heappush(events, (now + wait, 1, i))
+        else:
+            admitted[int(now)] += 1
+            active += 1
+            peak = max(peak, active)
+            heapq.heappush(events, (now + TIME, 0, i))
+    return admitted, refused, now, peak
+
+
+if __name__ == "__main__":
+    print(f"квота: {RATE:,} токенов/с, корзина {DEPTH:,} токенов; один ответ длится {TIME:.0f} с")
+    cases: list[tuple[str, Callable[[], Bucket], int, bool]] = [
+        ("списание после ответа", ChargeLater, 1_000, True), ("резерв, max_tokens 1 000", Bucket, 1_000, True),
+        ("резерв, max_tokens 300", Bucket, 300, True), ("резерв, max_tokens 8 000", Bucket, 8_000, True),
+        ("резерв, одинаковый Retry-After", Bucket, 1_000, False)]
+    for title, kind, limit, queued in cases:
+        admitted, refused, end, peak = run(kind(), limit, queued)
+        first = sum(n for second, n in admitted.items() if second &lt; SPREAD)
+        print(f"{title}: за первые {SPREAD} с допущено {first} ({first * (PROMPT + ANSWER):,} токенов), "
+              f"отказов {refused:,}, одновременно до {peak}, последний ответ через {end:.0f} с")
+        assert sum(admitted.values()) == LOGS
+    bucket = Bucket()
+    waits = [bucket.admit(i, SPREAD * i / LOGS, PROMPT + 1_000) for i in range(LOGS)]
+    refusals = [w for w in waits if w]
+    late = ChargeLater()
+    run(late, 1_000)
+    debt = -late.level
+    print(f"списание после ответа оставляет долг {debt:,.0f} токенов, его погасят через {debt / RATE:.0f} с")
+    print(f"429 Too Many Requests, Retry-After: первый отказ {refusals[0]} с, последний {refusals[-1]} с")
+    bucket.settle(0, SPREAD, PROMPT + ANSWER)
+    print(f"возврат одного резерва: {PROMPT + 1_000:,} - {PROMPT + ANSWER:,} = {1_000 - ANSWER} токенов")
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="RATE = 2 * (PROMPT + ANSWER)">строка 11</span><p>Квота считает все токены запроса, включая взятые из кэша. Так клиент может проверить её сам.</p></div>
+<div><span class="at" data-anchor="if need &gt; self.depth:">строка 33</span><p>Такой запрос не пройдёт никогда. Ответ 429 заставил бы клиента повторять его без конца.</p></div>
+<div><span class="at" data-anchor="self.turn = max(ready, self.turn">строка 41</span><p>Каждый следующий отказ получает место после предыдущего, и клиенты возвращаются по одному.</p></div>
+<div><span class="at" data-anchor="self.level + self.held.pop(key) - used">строка 48</span><p>Резерв возвращается целиком, и списывается настоящий расход из поля usage.</p></div>
+<div><span class="at" data-anchor="if self.level &gt; 0:">строка 57</span><p>При списании после ответа запросы в работе корзине не видны.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-5"><span class="num">15.5</span>LoRA-адаптеры на одном сервере</h3>
+
+<dl class="def">
+<dt>LoRA <span class="en">(low-rank adaptation, низкоранговая адаптация)</span></dt>
+<dd>Способ дообучения, при котором веса модели не меняются, а поправка к каждой матрице хранится как произведение двух узких матриц.</dd>
+<dt>Адаптер <span class="en">(adapter)</span></dt>
+<dd>Набор таких узких матриц для одной задачи или одного арендатора.</dd>
+<dt>Слот адаптера <span class="en">(adapter slot)</span></dt>
+<dd>Место в памяти ускорителя, подготовленное для одного адаптера.</dd>
+</dl>
+
+<p>Адаптеры позволяют пяти единицам пользоваться пятью вариантами модели и хранить на карте одну копию весов. Матрица слоя с входом 4 096 и выходом 12 288 получает поправку из двух матриц, 4 096 × r и r × 12 288.<a class="src" data-source="lora-paper" href="https://arxiv.org/abs/2106.09685" target="_blank" rel="noreferrer">Hu et al., 2021</a> Число r называется рангом. Пять отдельных дообученных моделей потребовали бы пяти наборов весов, и каждый пришлось бы обслуживать на своих картах.</p>
+
+<p>Размер адаптера следует из размеров матриц Qwen3 8B и пропорционален рангу. В таблице приведён размер одного адаптера в формате BF16 (шестнадцатибитные числа), время его чтения с диска и доля KV-кэша (key-value cache, кэш ключей и значений), которую займут пять слотов.</p>
+
+<div class="tw" data-kind="computed" data-ref="lora_slots"><table>
+<thead><tr><th>Ранг</th><th>Адаптер</th><th>С диска</th><th>Пять слотов</th><th>Доля кэша</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>43,6 МБ</td><td>6,4 мс</td><td>218 МБ</td><td>1,7 %</td></tr>
+<tr><th scope="row">16</th><td>87,3 МБ</td><td>12,8 мс</td><td>436 МБ</td><td>3,4 %</td></tr>
+<tr><th scope="row">32</th><td>174,6 МБ</td><td>25,7 мс</td><td>873 МБ</td><td>6,9 %</td></tr>
+<tr><th scope="row">64</th><td>349,2 МБ</td><td>51,3 мс</td><td>1 746 МБ</td><td>13,8 %</td></tr>
+</tbody></table></div>
+
+<p>Адаптер ранга 16 занимает 1,3 % от размера линейных слоёв модели. Память под слоты берётся из той же памяти карты, что и KV-кэш, поэтому лишние слоты и завышенный ранг уменьшают число одновременных запросов. vLLM 0.36.0 выделяет все слоты при запуске, и каждый рассчитан на наибольший разрешённый ранг.<a class="src" data-source="vllm-lora-layers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/lora/layers/base_linear.py" target="_blank" rel="noreferrer">vLLM 0.36.0, lora/layers/base_linear.py</a> Если один адаптер из пяти имеет ранг 64, а остальные ранг 8, память расходуется так, словно ранг 64 у всех.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="lora_slots">
+<svg viewBox="0 0 880 340" role="img" aria-label="Пять адаптеров лежат на диске и в памяти CPU, на карте они занимают пять слотов рядом с одной копией базовых весов, и один шаг обслуживает запросы с разными адаптерами" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar15b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="20" y="20" width="150" height="206" rx="4" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="34" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Диск</text>
+  <text x="34" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--lora-modules</text>
+  <rect x="34" y="76" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="91" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 1</text>
+  <rect x="34" y="104" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 2</text>
+  <rect x="34" y="132" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="147" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 3</text>
+  <rect x="34" y="160" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="175" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 4</text>
+  <rect x="34" y="188" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="95" y="203" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 5</text>
+  <rect x="240" y="20" width="150" height="206" rx="4" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="254" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Память CPU</text>
+  <text x="254" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--max-cpu-loras</text>
+  <rect x="254" y="76" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="91" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 1</text>
+  <rect x="254" y="104" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 2</text>
+  <rect x="254" y="132" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="147" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 3</text>
+  <rect x="254" y="160" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="175" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 4</text>
+  <rect x="254" y="188" width="122" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="315" y="203" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">адаптер 5</text>
+  <path d="M174,140 L236,140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15b)"/>
+  <text x="205" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">12,8 мс</text>
+  <path d="M394,140 L484,140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar15b)"/>
+  <text x="427" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">2,7 мс</text>
+  <rect x="460" y="20" width="400" height="300" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.6"/>
+  <text x="476" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Карта L4</text>
+  <text x="476" y="62" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">--max-loras</text>
+  <rect x="488" y="76" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="91" font-family="Inter,sans-serif" font-size="11" fill="currentColor">1  массовый рынок</text>
+  <rect x="488" y="104" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="119" font-family="Inter,sans-serif" font-size="11" fill="currentColor">2  корпоративные клиенты</text>
+  <rect x="488" y="132" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="147" font-family="Inter,sans-serif" font-size="11" fill="currentColor">3  домашний интернет</text>
+  <rect x="488" y="160" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="175" font-family="Inter,sans-serif" font-size="11" fill="currentColor">4  оптовые услуги</text>
+  <rect x="488" y="188" width="180" height="22" rx="4" fill="var(--sB)" fill-opacity="0.1" stroke="var(--sB)" stroke-width="1.3"/>
+  <text x="498" y="203" font-family="Inter,sans-serif" font-size="11" fill="currentColor">5  эксплуатация сети</text>
+  <rect x="684" y="76" width="160" height="134" rx="4" fill="var(--sB)" fill-opacity="0.2" stroke="var(--sB)" stroke-width="1.4"/>
+  <text x="764" y="130" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">базовые веса</text>
+  <text x="764" y="149" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">одна копия</text>
+  <text x="764" y="168" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">линейные слои 6,95 ГБ</text>
+  <text x="476" y="240" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Один шаг для запросов разных единиц</text>
+  <rect x="476" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="510" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <text x="510" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">веса + 4</text>
+  <rect x="551" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="585" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <text x="585" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">веса + 1</text>
+  <rect x="626" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="660" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <text x="660" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">веса + 5</text>
+  <rect x="701" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="735" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <text x="735" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">веса + 1</text>
+  <rect x="776" y="252" width="68" height="50" rx="4" fill="var(--sA)" fill-opacity="0.1" stroke="var(--sA)" stroke-width="1.3"/>
+  <text x="810" y="272" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text>
+  <text x="810" y="290" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">веса + 3</text>
+  <text x="20" y="262" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Адаптер ранга 16 занимает 87,3 МБ,</text>
+  <text x="20" y="281" font-family="Inter,sans-serif" font-size="12" fill="currentColor">все пять слотов вместе 436 МБ.</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Размещение пяти адаптеров ранга 16. Базовые веса на карте одни, а каждый запрос шага добавляет к ним свой адаптер.</figcaption>
+</figure>
+
+<h4>Сколько нужно слотов</h4>
+
+<p>Запросы с разными адаптерами выполняются в одном шаге. Базовые веса умножаются на весь батч сразу, а поправка каждой последовательности вычисляется со своими матрицами.<a class="src" data-source="punica" href="https://arxiv.org/abs/2310.18547" target="_blank" rel="noreferrer">Punica, 2023</a> Ограничение задаёт число слотов. Если адаптера запроса на карте нет, а все слоты заняты адаптерами работающих запросов, запрос ждёт.<a class="src" data-source="vllm-lora-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py#L1145" target="_blank" rel="noreferrer">vLLM 0.36.0, sched/scheduler.py</a></p>
+
+<p>Мы рассчитали одну карту Orion с пятью адаптерами и разным числом слотов. На карту приходится восьмая часть потока, <data data-kind="computed" data-ref="lora_slots">0,625 запроса/с</data>. Свободный слот отдаётся по правилу LRU (least recently used, удаляется тот, что дольше всех не использовался). В таблице указаны доля запросов, которым пришлось ждать слота, и время ожидания.</p>
+
+<div class="tw" data-kind="computed" data-ref="lora_slots"><table>
+<thead><tr><th>Слотов</th><th>Ждут слота</th><th>В среднем</th><th>Наибольшее</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>80,1 %</td><td>38,8 с</td><td>256 с</td></tr>
+<tr><th scope="row">2</th><td>59,5 %</td><td>8,8 с</td><td>104 с</td></tr>
+<tr><th scope="row">3</th><td>31,0 %</td><td>1,7 с</td><td>49 с</td></tr>
+<tr><th scope="row">4</th><td>6,9 %</td><td>0,1 с</td><td>13 с</td></tr>
+<tr><th scope="row">5</th><td>0,0 %</td><td>0,0 с</td><td>0 с</td></tr>
+</tbody></table></div>
+
+<p>При одном слоте карта обслуживает единицы по очереди, и батчинг между ними невозможен. Именно такое значение стоит в vLLM 0.36.0 по умолчанию: <code>--max-loras</code> равно 1, а <code>--max-lora-rank</code> равно 16.<a class="src" data-source="vllm-lora-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/lora.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/lora.py</a> Для Orion мы выбираем пять слотов. При ранге 16 они отнимают у кэша 2 960 токенов, а ожидание исчезает.</p>
+
+<p>Время копирования на этом фоне мало. Адаптер ранга 16 переходит из памяти CPU на карту за <data data-kind="computed" data-ref="lora_slots">2,7 мс</data>. Но в vLLM загрузка с диска идёт в том же потоке, который выполняет шаги, и на это время останавливаются все последовательности.<a class="src" data-source="vllm-lora-manager" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/lora/worker_manager.py" target="_blank" rel="noreferrer">vLLM 0.36.0, lora/worker_manager.py</a> Поэтому параметр <code>--max-cpu-loras</code> задают не меньше числа всех адаптеров. Тогда с диска каждый из них читается один раз.</p>
+
+<p>В SGLang 1.0.1 число слотов задаёт <code>--max-device-loras</code>, по умолчанию 8, и один из них нужен запросам к базовой модели.<a class="src" data-source="sglang-lora-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/lora.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, LoRA Serving</a> Для пяти адаптеров и базовой модели нужно шесть слотов.</p>
+
+<h4>Правила для адаптеров</h4>
+
+<p>Адаптер выбирают полем <code>model</code> в запросе, и сервер показывает его в списке моделей наравне с базовой.<a class="src" data-source="vllm-lora" href="https://docs.vllm.ai/en/v0.36.0/features/lora/" target="_blank" rel="noreferrer">vLLM 0.36.0, LoRA Adapters</a> Сервер не проверяет, имеет ли клиент право на этот адаптер. Соответствие между ключом доступа и именем модели должен проверять шлюз.</p>
+
+<p>Загрузка адаптеров во время работы удобна, но опасна. В vLLM она выключена, и документация разрешает её только в изолированной доверенной среде.<a class="src" data-source="vllm-multitenant" href="https://docs.vllm.ai/en/v0.36.0/usage/security/#multi-tenant-deployments" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a><a class="src" data-source="vllm-lora" href="https://docs.vllm.ai/en/v0.36.0/features/lora/" target="_blank" rel="noreferrer">vLLM 0.36.0, LoRA Adapters</a> Orion перечисляет адаптеры при запуске, а новую версию выпускает так же, как новую версию модели (<a href="#s-14-4" data-secref="14.4">раздел 14.4</a>).</p>
+
+<p>Адаптеры разделяют кэш префиксов. Ключи и значения зависят от весов, и имя адаптера входит в хеш блока.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a> Две единицы с одинаковыми инструкциями, но разными адаптерами хранят их дважды. Кроме того, в vLLM 0.36.0 LoRA не работает вместе со спекулятивным декодированием из <a href="#ch-8" data-secref="8">главы 8</a>.<a class="src" data-source="vllm-features" href="https://docs.vllm.ai/en/v0.36.0/features/" target="_blank" rel="noreferrer">vLLM 0.36.0, совместимость возможностей</a></p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">lora_slots.py</span></figcaption>
+<pre><code>"""LoRA-адаптеры на одной карте: сколько памяти занимает слот и как часто запрос ждёт адаптер."""
+import heapq
+import random
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
+
+HIDDEN, HEADS, KV_HEADS, HEAD, INNER, LAYERS = 4_096, 32, 8, 128, 12_288, 36     # config.json Qwen3 8B
+# Линейные слои блока: вход и выход матрицы.
+MATRICES = {"q_proj": (HIDDEN, HEADS * HEAD), "k_proj": (HIDDEN, KV_HEADS * HEAD),
+            "v_proj": (HIDDEN, KV_HEADS * HEAD), "o_proj": (HEADS * HEAD, HIDDEN),
+            "gate_proj": (HIDDEN, INNER), "up_proj": (HIDDEN, INNER), "down_proj": (INNER, HIDDEN)}
+BF16, FP8 = 2, 1                                              # байт на число
+KV_TOKEN, KV_TOKENS = 147_456, 1_341 * 64                     # байт на токен и токенов в кэше карты
+DISK, PCIE = 6.8e9, 32e9                                      # байт/с, глава 7
+# Допущения: ответы единиц в токенах, поток единицы на одну карту из восьми, время шага.
+ANSWERS = {"массовый рынок": 80, "корпоративные клиенты": 250, "домашний интернет": 120,
+           "оптовые услуги": 400, "эксплуатация сети": 300}
+RATE, LENGTH, STEP = 1.0 / 8, 20_000, 0.038                   # запросов/с, с, с
+
+
+def adapter_bytes(rank: int) -&gt; int:
+    """Матрица A (вход x ранг) и матрица B (ранг x выход) для каждого линейного слоя."""
+    return sum((a + b) * rank for a, b in MATRICES.values()) * LAYERS * BF16
+
+
+@dataclass(eq=False)
+class Request:
+    unit: str
+    arrived: float
+    loaded: bool = False              # адаптер пришлось копировать в слот
+
+
+class Slots:
+    """Слоты на GPU: LRU, но слот занятого адаптера освободить нельзя."""
+
+    def __init__(self, count: int) -&gt; None:
+        self.count = count
+        self.ready: OrderedDict[str, None] = OrderedDict()    # от давнего к недавнему
+        self.running: Counter[str] = Counter()
+
+    def take(self, r: Request) -&gt; bool:
+        if r.unit not in self.ready:
+            if len(self.ready) == self.count:
+                victim = next((u for u in self.ready if not self.running[u]), None)
+                if victim is None:
+                    return False                              # все слоты заняты, запрос ждёт
+                del self.ready[victim]
+            self.ready[r.unit] = None
+            r.loaded = True
+        self.ready.move_to_end(r.unit)
+        self.running[r.unit] += 1
+        return True
+
+
+def simulate(count: int) -&gt; tuple[float, float, float, float]:
+    """Доли запросов, которые копируют адаптер и ждут слота; среднее и наибольшее ожидание, с."""
+    rng = random.Random(15)
+    events: list[tuple[float, int, bool, Request]] = []
+    for unit in ANSWERS:
+        now = rng.expovariate(RATE)
+        while now &lt; LENGTH:
+            events.append((now, len(events), True, Request(unit, now)))
+            now += rng.expovariate(RATE)
+    heapq.heapify(events)
+    total = number = len(events)
+    slots, waiting, waits, loads = Slots(count), deque[Request](), [], 0
+    while events:
+        now, _, arrival, r = heapq.heappop(events)
+        if arrival:
+            waiting.append(r)
+        else:
+            slots.running[r.unit] -= 1
+        for r in list(waiting):                               # запрос без слота пропускают, следующих проверяют
+            if slots.take(r):
+                waiting.remove(r)
+                waits.append(now - r.arrived)
+                loads += r.loaded
+                heapq.heappush(events, (now + ANSWERS[r.unit] * STEP, number := number + 1, False, r))
+    return loads / total, sum(w &gt; 0 for w in waits) / total, sum(waits) / total, max(waits)
+
+
+if __name__ == "__main__":
+    base = sum(a * b for a, b in MATRICES.values()) * LAYERS * FP8
+    print(f"линейные слои Qwen3 8B в FP8: {base / 1e9:.2f} ГБ, KV-кэш карты: {KV_TOKEN * KV_TOKENS / 1e9:.2f} ГБ")
+    for rank in (8, 16, 32, 64):
+        size = adapter_bytes(rank)
+        print(f"ранг {rank}: адаптер {size / 1e6:.1f} МБ, {size / base:.1%} линейных слоёв; "
+              f"с диска {size / DISK * 1e3:.1f} мс, из памяти CPU {size / PCIE * 1e3:.1f} мс; "
+              f"5 слотов {5 * size / 1e6:,.0f} МБ = {5 * size / KV_TOKEN:,.0f} токенов KV-кэша, "
+              f"{5 * size / KV_TOKEN / KV_TOKENS:.1%}")
+    print(f"поток на карту {RATE * len(ANSWERS):.3f} запроса/с, шаг {STEP * 1e3:.0f} мс")
+    for count in range(1, 6):
+        loads, share, mean, top = simulate(count)
+        print(f"слотов {count}: копируют адаптер {loads:.1%} запросов, ждут слота {share:.1%}, "
+              f"ожидание в среднем {mean:.1f} с, наибольшее {top:.0f} с")
+    assert share == 0 and adapter_bytes(64) == 8 * adapter_bytes(8)
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="MATRICES = {&quot;q_proj&quot;">строка 9</span><p>Размеры взяты из файла config.json. Таблица векторов токенов и выходной слой в расчёт не входят, поскольку vLLM по умолчанию их не адаптирует.</p></div>
+<div><span class="at" data-anchor="return sum((a + b) * rank">строка 23</span><p>Матрица a × b заменена двумя матрицами с общей стороной r, поэтому складываются вход и выход.</p></div>
+<div><span class="at" data-anchor="victim = next((u for u in self.ready">строка 44</span><p>Слот работающего запроса освободить нельзя, иначе ответ продолжился бы с чужим адаптером.</p></div>
+<div><span class="at" data-anchor="for r in list(waiting):">строка 73</span><p>Так же поступает планировщик vLLM. Запрос без слота остаётся в очереди и не задерживает тех, кто стоит за ним.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-6"><span class="num">15.6</span>Внутренний перерасчёт затрат</h3>
+
+<p>Внутренний перерасчёт (chargeback) делит цену парка между единицами по записанному расходу. Цену восьми карт за сутки мы принимаем за 100 условных единиц. Настоящие цены рассматривает <a href="#s-17-2" data-secref="17.2">раздел 17.2</a>.</p>
+
+<h4>Что записывать о каждом запросе</h4>
+
+<p>Источником служит поле <code>usage</code> в каждом ответе. В нём есть <code>prompt_tokens</code>, <code>completion_tokens</code> и подробности о токенах, взятых из кэша.<a class="src" data-source="vllm-usage-protocol" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/serve/engine/protocol.py" target="_blank" rel="noreferrer">vLLM 0.36.0, serve/engine/protocol.py</a> Подробности vLLM 0.36.0 сообщает только с параметром <code>--enable-prompt-tokens-details</code>. Параметр <code>--enable-force-include-usage</code> добавляет расход и в потоковые ответы, даже если клиент его не запросил. Оба параметра по умолчанию выключены.<a class="src" data-source="vllm-cli-args" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/common/cli_args.py" target="_blank" rel="noreferrer">vLLM 0.36.0, common/cli_args.py</a> Шлюз дополняет запись именем арендатора, именем модели и временем и пишет её в журнал.</p>
+
+<p>Метрики сервера для счёта не подходят. Счётчики токенов vLLM 0.36.0 помечены только именем модели и номером движка, арендатора в них нет.<a class="src" data-source="vllm-metrics-labels" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py#L513" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> Они нужны для сверки. Сумма токенов в журнале за сутки должна совпасть с приростом счётчиков, а расхождение укажет на потерянные записи.</p>
+
+<p>Добавлять в метрики метку с именем пользователя не следует. Каждое сочетание меток создаёт в Prometheus отдельный временной ряд, и документация прямо предостерегает от идентификаторов пользователей.<a class="src" data-source="prometheus-labels" href="https://prometheus.io/docs/practices/naming/" target="_blank" rel="noreferrer">Prometheus, Metric and label naming</a> Пять бизнес-единиц увеличат число рядов в пять раз, а десятки тысяч сотрудников перегрузят хранилище. Маршрутизатор llm-d 1.1.0 ограничивает число значений метки арендатора, по умолчанию их 1 000, и остальные записывает под именем <code>other</code>.<a class="src" data-source="llmd-epp-metrics" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/docs/metrics.md" target="_blank" rel="noreferrer">llm-d-router 1.1.0, Metrics</a></p>
+
+<h4>Как разделить затраты</h4>
+
+<p>Расход переводится во время карты с теми же ценами токенов, что и в <a href="#s-15-3" data-secref="15.3">разделе 15.3</a>. Токен из кэша мы по соглашению считаем вдесятеро дешевле вычисленного, поскольку он почти не занимает карту, но занимает память. По нашим допущениям о числе запросов расход за сутки равен <data data-kind="computed" data-ref="chargeback">24,7 %</data> времени карт. Ответы составляют <data data-kind="computed" data-ref="chargeback">90,4 %</data> этого расхода, токены запросов вне кэша <data data-kind="computed" data-ref="chargeback">8,6 %</data>, токены из кэша <data data-kind="computed" data-ref="chargeback">1,0 %</data>.</p>
+
+<p>Цена токена выведена для полного батча, поэтому расход показывает долю использованной мощности. По часам карты заняты дольше, поскольку при таком потоке батч заполнен лишь частично. Простоем мы называем весь остаток, то есть и время без запросов, и свободные места в батче.</p>
+<p>Три четверти цены приходится на простой, и правило его распределения влияет на счёт сильнее, чем цена токена. Мы сравнили три правила. По первому все токены стоят одинаково. По второму простой делится пропорционально расходу. По третьему каждая единица заранее заказывает долю парка и платит за простой по этой доле. Доли заказа мы приняли равными 20, 20, 15, 15 и 30 %.</p>
+
+<div class="tw" data-kind="computed" data-ref="chargeback"><table>
+<thead><tr><th>Единица</th><th>За токен</th><th>По расходу</th><th>По заказу</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>19,06</td><td>22,06</td><td>20,51</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>15,33</td><td>21,37</td><td>20,34</td></tr>
+<tr><th scope="row">домашний интернет</th><td>14,29</td><td>16,63</td><td>15,40</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>12,70</td><td>17,25</td><td>15,56</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>38,62</td><td>22,69</td><td>28,19</td></tr>
+<tr><th scope="row">сумма</th><td>100,00</td><td>100,00</td><td>100,00</td></tr>
+</tbody></table></div>
+
+<p>Равная цена токена завышает счёт эксплуатации сети. Её длинные запросы дают больше всего токенов, но большая их часть вычисляется быстро или берётся из кэша. Деление простоя по расходу исправляет это, однако счёт единицы начинает зависеть от соседей. Если они сократят нагрузку, её доля вырастет, хотя сама она ничего не изменила.</p>
+
+<p>Для Orion мы предлагаем третье правило. Парк такого размера содержат ради всплесков, и платит за запас тот, кто его заказал. Заказанная доля служит одновременно весом в планировщике и основанием для квоты, поэтому единица получает то, за что платит. Счёт эксплуатации сети составляет 28,19 единицы, из них 5,61 за расход и 22,59 за простой. Сумма округлённых слагаемых отличается от итога на одну сотую.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Единицам выставляют счёт только за расход, а простой оставляют на общем бюджете. В нашем расчёте так распределяется 24,71 единицы из 100, и ни у кого нет причины отказаться от лишнего запаса. Счёт за простой должен иметь получателя, даже если это сама служба, которая содержит парк.</div>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">chargeback.py</span></figcaption>
+<pre><code>"""Перерасчёт затрат: записи usage превращаются в доли, сумма которых равна стоимости парка."""
+import random
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN, PLACES = 27.3, 1.65, 0.0613, 24    # модель шага из главы 6
+UNCACHED, OUTPUT = PER_TOKEN, STEP / PLACES + PER_SEQUENCE    # мс времени карты на токен, раздел 15.3
+CACHED = UNCACHED / 10                # соглашение: повтор почти не занимает карту, но занимает память кэша
+FLEET, CARDS, DAY = 100.0, 8, 86_400  # условных единиц за сутки, карт, секунд
+
+
+@dataclass(frozen=True)
+class Unit:
+    requests: int                     # допущение: запросов за сутки
+    prompt: int                       # токенов запроса, глава 7
+    shared: int                       # из них общее начало
+    answer: int                       # средняя длина ответа
+    reserve: float                    # допущение: доля парка, которую единица заказала заранее
+
+
+UNITS = {"массовый рынок": Unit(160_000, 600, 450, 80, 0.20),
+         "корпоративные клиенты": Unit(50_000, 1_500, 1_100, 250, 0.20),
+         "домашний интернет": Unit(80_000, 900, 650, 120, 0.15),
+         "оптовые услуги": Unit(25_000, 2_500, 1_700, 400, 0.15),
+         "эксплуатация сети": Unit(35_000, 6_000, 1_800, 300, 0.30)}
+
+
+def journal() -&gt; Iterator[tuple[str, dict[str, int]]]:
+    """Шлюз пишет строку на каждый ответ: кто спрашивал и что вернул сервер в поле usage."""
+    rng = random.Random(15)
+    for name, u in UNITS.items():
+        for _ in range(u.requests):
+            hit = rng.random() &lt; 0.97                         # допущение: в 3% случаев начало вытеснено
+            yield name, {"prompt_tokens": u.prompt, "cached_tokens": u.shared if hit else 0,
+                         "completion_tokens": rng.randint(u.answer // 2, u.answer * 3 // 2)}
+
+
+def rounded(parts: dict[str, float], total: float) -&gt; dict[str, float]:
+    """Округление до сотых, при котором сумма сохраняется (метод наибольших остатков)."""
+    cents = {k: int(v * 100) for k, v in parts.items()}
+    rest = round(total * 100) - sum(cents.values())
+    for k in sorted(parts, key=lambda k: parts[k] * 100 - cents[k], reverse=True)[:rest]:
+        cents[k] += 1
+    return {k: c / 100 for k, c in cents.items()}
+
+
+if __name__ == "__main__":
+    tokens = Counter[str]()
+    time, kinds = defaultdict[str, float](float), defaultdict[str, float](float)
+    for name, usage in journal():
+        cached, output = usage["cached_tokens"], usage["completion_tokens"]
+        fresh = usage["prompt_tokens"] - cached
+        tokens[name] += usage["prompt_tokens"] + output
+        for kind, cost in (("из кэша", cached * CACHED), ("вне кэша", fresh * UNCACHED), ("ответ", output * OUTPUT)):
+            time[name] += cost / 1_000                        # секунды времени карты
+            kinds[kind] += cost / 1_000
+    capacity = CARDS * DAY
+    used = sum(time.values())
+    price = FLEET / capacity                                  # условных единиц за секунду карты
+    print(f"парк: {capacity:,} с времени карт за сутки, расход при полном батче {used:,.0f} с, {used / capacity:.1%}")
+    print("расход: " + ", ".join(f"{k} {v / used:.1%}" for k, v in kinds.items()))
+    idle = FLEET - used * price
+    print(f"расход стоит {used * price:.2f} единицы, простой {idle:.2f}")
+    by_tokens = rounded({n: FLEET * t / sum(tokens.values()) for n, t in tokens.items()}, FLEET)
+    by_use = rounded({n: FLEET * t / used for n, t in time.items()}, FLEET)
+    by_reserve = rounded({n: t * price + idle * UNITS[n].reserve for n, t in time.items()}, FLEET)
+    for n in UNITS:
+        print(f"{n}: токенов {tokens[n] / 1e6:.1f} млн, карта {time[n]:,.0f} с; поровну за токен {by_tokens[n]:.2f}, "
+              f"простой по расходу {by_use[n]:.2f}, простой по резерву {by_reserve[n]:.2f} "
+              f"(расход {time[n] * price:.2f} + простой {idle * UNITS[n].reserve:.2f})")
+    for title, bill in (("поровну за токен", by_tokens), ("по расходу", by_use), ("по резерву", by_reserve)):
+        assert round(sum(bill.values()), 2) == FLEET
+        print(f"{title}: сумма {sum(bill.values()):.2f}")
+    assert abs(sum(u.reserve for u in UNITS.values()) - 1) &lt; 1e-9
+</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="CACHED = UNCACHED / 10">строка 9</span><p>Модель шага дала бы токену из кэша нулевую цену. Десятая доля выбрана нами, и её следует согласовать с единицами до первого счёта.</p></div>
+<div><span class="at" data-anchor="hit = rng.random() &lt; 0.97">строка 34</span><p>При промахе весь запрос вычисляется заново. Единица платит за промах, даже если блок удалили из-за соседа.</p></div>
+<div><span class="at" data-anchor="def rounded(parts">строка 39</span><p>При обычном округлении сумма пяти счетов может разойтись с ценой парка на несколько сотых.</p></div>
+<div><span class="at" data-anchor="by_reserve = rounded(">строка 67</span><p>Правило простоя записано одной строкой. Его легко показать финансовой службе и легко изменить.</p></div>
+</div>
+</figure>
+
+<h3 id="s-15-7" data-level="3"><span class="num">15.7</span>Вглубь: границы изоляции</h3>
+
+<p data-level="3">Планировщик и квоты делят производительность, но не создают границы безопасности. Документация vLLM 0.36.0 прямо говорит, что арендаторы одного процесса не изолированы, их запросы планируются вместе и используют общие кэши.<a class="src" data-source="vllm-multitenant" href="https://docs.vllm.ai/en/v0.36.0/usage/security/#multi-tenant-deployments" target="_blank" rel="noreferrer">vLLM 0.36.0, Multi-Tenant Deployments</a> Для арендаторов, которых нужно изолировать, она советует запускать отдельный сервер для каждого арендатора и ставить перед серверами шлюз, который проверяет подлинность клиентов и привязывает соль кэша к арендатору. Одна только соль кэша арендаторов не изолирует.</p>
+
+<h4 data-level="3">Что остаётся общим</h4>
+
+<p data-level="3">Общий кэш выдаёт чужие запросы через время ответа, и от этого помогает соль (<a href="#s-7-7" data-secref="7.7">раздел 7.7</a>). Общий шаг выдаёт меньше, но тоже заметен. TPOT арендатора зависит от того, сколько последовательностей сейчас на карте и сколько там чужого prefill, и по изменению темпа он может судить о нагрузке соседей. Соль этого не скрывает. Мы не нашли в документации обоих серверов настройки, которая бы это устраняла.</p>
+
+<p data-level="3">Соль не защищает и от вытеснения. Блоки арендаторов лежат в одной памяти и удаляются в общем порядке, поэтому всплеск журналов удаляет чужие диалоги независимо от соли. Доля попаданий у соседей падает, их TTFT растёт, а в журнале расхода появляется больше токенов вне кэша. Помогает предел одновременных запросов шумного арендатора, потому что он ограничивает и объём записи в кэш.</p>
+
+<p data-level="3">Адаптеры тоже не образуют границы. Все они загружены в один процесс, и ошибка в его коде открывает доступ к любому из них. Отказ процесса прерывает ответы всех арендаторов.</p>
+
+<h4 data-level="3">Более жёсткие границы</h4>
+
+<p data-level="3">Каждая следующая граница изолирует сильнее и требует больше ресурсов. В таблице перечислены меры, которые есть в распоряжении Orion, и то, что при каждой из них остаётся общим.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Граница</th><th>Что разделяет</th><th>Что общее</th></tr></thead>
+<tbody>
+<tr><th scope="row">счётчики и квоты</th><td>очередь и время карт</td><td>шаг, кэш, процесс</td></tr>
+<tr><th scope="row">соль кэша</th><td>попадания в кэш</td><td>шаг, память кэша, процесс</td></tr>
+<tr><th scope="row">экземпляр MIG</th><td>память и блоки карты</td><td>карта и узел</td></tr>
+<tr><th scope="row">отдельные реплики</th><td>процесс, кэш и карта</td><td>узел, сеть, шлюз</td></tr>
+</tbody></table></div>
+
+<p data-level="3">MIG (multi-instance GPU, разделение ускорителя на экземпляры) для этого парка недоступен, поскольку карта L4 его не поддерживает. Условия его применения разобраны в <a href="#s-12-7" data-secref="12.7">разделе 12.7</a>. Orion остаётся выбор между общим парком и отдельными репликами.</p>
+
+<h4 data-level="3">Цена отдельных пулов</h4>
+
+<p data-level="3">Мы рассчитали тот же всплеск для парка, в котором эксплуатация сети получает собственные карты. В таблице указано среднее TTFT массового рынка и эксплуатации сети, а также время, через которое последний журнал получил первый токен.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="fair_scheduler"><table>
+<thead><tr><th>Парк</th><th>Рынок</th><th>Сеть</th><th>Последний</th></tr></thead>
+<tbody>
+<tr><th scope="row">общий, счётчики</th><td>0,23 с</td><td>27,84 с</td><td>76 с</td></tr>
+<tr><th scope="row">6 и 2 карты</th><td>0,05 с</td><td>125,00 с</td><td>247 с</td></tr>
+<tr><th scope="row">5 и 3 карты</th><td>0,06 с</td><td>78,06 с</td><td>160 с</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Отдельные карты защищают соседей почти полностью, и их TTFT остаётся таким же, как без всплеска. Но разбор аварии с двумя картами длится втрое дольше, хотя остальные шесть карт загружены слабо. Общий парк отдаёт свободные места тому, у кого есть очередь, а разделённый оставляет их пустыми. Как такая потеря загрузки влияет на цену токена, показывает <a href="#s-17-3" data-secref="17.3">раздел 17.3</a>.</p>
+
+<p data-level="3">Поэтому Orion начинает с общего парка, счётчиков, квот и соли на каждую единицу. Отдельные реплики нужны тогда, когда данные единицы по договору или по закону нельзя обрабатывать в одном процессе с чужими. Производительность сама по себе такого решения не требует.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details><summary>Маршрутизатор использует виртуальные счётчики, но во время всплеска одной единицы TTFT остальных всё равно растёт до десятков секунд. На каждой реплике vLLM ждут по 40 запросов. В чём причина?</summary><div class="ans"><p>Маршрутизатор отдаёт запросы репликам слишком рано. В очереди vLLM они обслуживаются по порядку поступления, и счётчики на них уже не действуют. Нужно ограничить число запросов, которые маршрутизатор передаёт реплике, чтобы ожидание происходило в его собственных очередях.</p></div></details>
+<details><summary>Пять адаптеров ранга 16 работают на сервере vLLM с настройками по умолчанию. Карта загружена слабо, но запросы часто ждут. Что изменить и сколько памяти это займёт?</summary><div class="ans"><p>По умолчанию в батче может быть только один адаптер. Значение <code>--max-loras</code> следует увеличить до 5, а <code>--max-cpu-loras</code> сделать не меньше. Пять слотов ранга 16 займут <data data-kind="computed" data-ref="lora_slots">436 МБ</data>, то есть <data data-kind="computed" data-ref="lora_slots">3,4 %</data> места, отведённого KV-кэшу.</p></div></details>
+<details><summary>Домашний интернет сократил нагрузку вдвое, и счёт корпоративных клиентов вырос, хотя их расход прежний. По какому правилу делится простой и как этого избежать?</summary><div class="ans"><p>Простой делится пропорционально расходу. Когда одна единица расходует меньше, доли остальных увеличиваются, а с ними и их часть простоя. Если делить простой по заранее заказанным долям, счёт корпоративных клиентов будет зависеть только от их собственного расхода и небольшого изменения общей суммы простоя.</p></div></details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>При одной очереди всплеск из 400 журналов увеличил среднее TTFT массового рынка с <data data-kind="computed" data-ref="naive_fifo">0,05 с</data> до <data data-kind="computed" data-ref="naive_fifo">31,0 с</data>. С виртуальными счётчиками оно ни у одной из четырёх остальных единиц не превысило <data data-kind="computed" data-ref="fair_scheduler">0,96 с</data>.</li>
+<li>Справедливость измеряется временем карты. Для Qwen3 8B на L4 токен ответа стоит как 45 токенов запроса.</li>
+<li>Квота с резервом <code>max_tokens</code> останавливает всплеск при допуске. Списание после ответа замечает его, когда парк уже занят.</li>
+<li>Число слотов должно быть не меньше числа адаптеров, которые нужны одновременно. Адаптер ранга 16 для Qwen3 8B занимает <data data-kind="computed" data-ref="lora_slots">87,3 МБ</data>.</li>
+<li>Счёт складывается из расхода и простоя. Правило для простоя нужно записать явно, и сумма счетов должна равняться цене парка.</li>
+<li>В одном процессе границы безопасности между арендаторами нет. Она появляется только с отдельными репликами.</li>
+</ul>
+<p class="seealso"><b>См. также</b> <a href="#s-6-8" data-secref="6.8">Раздел 6.8: порядок очереди и голодание</a> <a href="#s-7-7" data-secref="7.7">Раздел 7.7: изоляция арендаторов и соль хеша</a> <a href="#s-11-2" data-secref="11.2">Раздел 11.2: маршрутизация с учётом кэша</a> <a href="#s-16-2" data-secref="16.2">Раздел 16.2: границы доверия сервера модели</a> <a href="#s-17-3" data-secref="17.3">Раздел 17.3: загрузка карт как главный множитель стоимости</a></p>
+</div>
+</section>

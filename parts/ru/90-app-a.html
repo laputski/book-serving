@@ -1,0 +1,166 @@
+<section class="chapter" id="app-a">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Приложение A</p></div>
+  <h2 id="s-a"><span class="num">A</span>Справочник параметров и метрик серверов</h2>
+</div>
+
+<p>Таблицы содержат параметры и метрики, которые чаще всего меняют или наблюдают при эксплуатации. Ссылка в последнем столбце ведёт в раздел, где объяснено действие параметра или величина, которую показывает метрика. Имена и значения по умолчанию относятся к версиям vLLM 0.36.0, SGLang 1.0.1 и llama.cpp b13793. Для другой версии сервера их нужно сверить заново, потому что от версии к версии меняются и имена, и значения.</p>
+
+<h3 id="s-a-1"><span class="num">A.1</span>Параметры vLLM</h3>
+
+<p>Параметры передаются команде <code>vllm serve</code>. Предел числа последовательностей и бюджет токенов по умолчанию зависят от объёма памяти карты. Меньшие значения действуют для карт с памятью менее 70 ГиБ и для карты A100.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, arg_utils.py</a></p>
+
+<div class="tw"><table data-server="vllm">
+<thead><tr><th>Параметр</th><th>Что задаёт</th><th>По умолчанию</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--gpu-memory-utilization</code></th><td>доля памяти карты, которую занимает сервер</td><td>измеряется при запуске</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-memory-bytes</code></th><td>объём KV-кэша на карту, измерение памяти пропускается</td><td>не задан</td><td><a href="#s-5-8" data-secref="5.8">5.8</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-dtype</code></th><td>формат ключей и значений в кэше</td><td>auto</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--max-model-len</code></th><td>наибольшая длина запроса вместе с ответом</td><td>из модели</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>--max-num-seqs</code></th><td>число последовательностей в одном шаге</td><td>256 или 1 024, зависит от карты</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--max-num-batched-tokens</code></th><td>бюджет токенов одного шага</td><td>2 048, 8 192 или 16 384, зависит от карты</td><td><a href="#s-6-4" data-secref="6.4">6.4</a></td></tr>
+<tr><th scope="row"><code>--long-prefill-token-threshold</code></th><td>предел токенов одного запроса в шаге</td><td>0, предел выключен</td><td><a href="#s-6-4" data-secref="6.4">6.4</a></td></tr>
+<tr><th scope="row"><code>--max-num-queued-reqs</code></th><td>число принятых запросов, исполняемых и ожидающих; остальные получают код 503</td><td>без предела</td><td><a href="#s-15-4" data-secref="15.4">15.4</a></td></tr>
+<tr><th scope="row"><code>--scheduling-policy</code></th><td>порядок приёма запросов в батч</td><td>fcfs</td><td><a href="#s-6-8" data-secref="6.8">6.8</a></td></tr>
+<tr><th scope="row"><code>--watermark</code></th><td>доля блоков кэша, свободная при приёме запроса</td><td>0</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-prefix-caching</code></th><td>повторное использование кэша общих префиксов</td><td>включено</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--prefix-caching-hash-algo</code></th><td>функция хеширования блоков</td><td>sha256</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--kv-offloading-size</code></th><td>память узла под выгруженный кэш, в гибибайтах</td><td>выключено</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--speculative-config</code></th><td>способ и глубина спекулятивного декодирования</td><td>выключено</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--tensor-parallel-size</code></th><td>число карт тензорного параллелизма</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--pipeline-parallel-size</code></th><td>число ступеней конвейера</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--enable-expert-parallel</code></th><td>размещение экспертов MoE целиком на разных картах</td><td>выключено</td><td><a href="#s-10-4" data-secref="10.4">10.4</a></td></tr>
+<tr><th scope="row"><code>--kv-transfer-config</code></th><td>передача кэша между репликами</td><td>не задан</td><td><a href="#s-11-5" data-secref="11.5">11.5</a></td></tr>
+<tr><th scope="row"><code>--load-format</code></th><td>способ чтения весов</td><td>auto</td><td><a href="#s-13-4" data-secref="13.4">13.4</a></td></tr>
+<tr><th scope="row"><code>--revision</code></th><td>ревизия весов</td><td>ветка по умолчанию</td><td><a href="#s-5-3" data-secref="5.3">5.3</a></td></tr>
+<tr><th scope="row"><code>--shutdown-timeout</code></th><td>время на завершение начатых запросов, в секундах</td><td>0, запросы прерываются</td><td><a href="#s-13-6" data-secref="13.6">13.6</a></td></tr>
+<tr><th scope="row"><code>--enforce-eager</code></th><td>запуск без графов CUDA</td><td>выключено</td><td><a href="#s-5-8" data-secref="5.8">5.8</a></td></tr>
+<tr><th scope="row"><code>--max-loras</code></th><td>число адаптеров LoRA в одном батче</td><td>1</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--max-cpu-loras</code></th><td>число адаптеров в памяти узла</td><td>равно <code>--max-loras</code></td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--max-lora-rank</code></th><td>наибольший ранг адаптера</td><td>16</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--enable-prompt-tokens-details</code></th><td>число токенов из кэша в ответе</td><td>выключено</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--api-key</code></th><td>ключ доступа к путям API</td><td>не задан</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+<tr><th scope="row"><code>--trust-remote-code</code></th><td>исполнение кода из репозитория модели</td><td>выключено</td><td><a href="#s-16-7" data-secref="16.7">16.7</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-2"><span class="num">A.2</span>Параметры SGLang</h3>
+
+<p>Параметры передаются команде <code>python -m sglang.launch_server</code>. Если число одновременных запросов, размер части prefill и доля памяти не заданы, сервер выбирает их при запуске.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, параметры сервера</a></p>
+
+<div class="tw"><table data-server="sglang">
+<thead><tr><th>Параметр</th><th>Что задаёт</th><th>По умолчанию</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--mem-fraction-static</code></th><td>доля памяти карты под веса и KV-кэш</td><td>автоматически</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--context-length</code></th><td>наибольшая длина запроса вместе с ответом</td><td>из модели</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--max-running-requests</code></th><td>число одновременно исполняемых запросов</td><td>не задан</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-dtype</code></th><td>формат ключей и значений в кэше</td><td>auto</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--chunked-prefill-size</code></th><td>наибольшая часть prefill в токенах</td><td>не задан</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-mixed-chunk</code></th><td>prefill и decode в одном шаге</td><td>выключено</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--schedule-policy</code></th><td>порядок приёма запросов</td><td>fcfs</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--schedule-conservativeness</code></th><td>осторожность при приёме новых запросов</td><td>1.0</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-hierarchical-cache</code></th><td>выгрузка кэша в память узла</td><td>выключено</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--hicache-ratio</code></th><td>размер кэша в памяти узла относительно кэша на карте</td><td>2.0 при включённой выгрузке</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--speculative-algorithm</code></th><td>способ спекулятивного декодирования</td><td>выключено</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--speculative-adaptive</code></th><td>изменение глубины по доле принятых токенов</td><td>выключено</td><td><a href="#s-8-5" data-secref="8.5">8.5</a></td></tr>
+<tr><th scope="row"><code>--tensor-parallel-size</code></th><td>число карт тензорного параллелизма</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--disaggregation-mode</code></th><td>роль сервера: prefill или decode</td><td>не задан</td><td><a href="#s-11-5" data-secref="11.5">11.5</a></td></tr>
+<tr><th scope="row"><code>--max-device-loras</code></th><td>число адаптеров в памяти карты, включая место базовой модели</td><td>8</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--enable-metrics</code></th><td>публикация метрик</td><td>выключено</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--allow-auto-truncate</code></th><td>отбрасывание конца слишком длинного запроса</td><td>выключено</td><td><a href="#s-5-7" data-secref="5.7">5.7</a></td></tr>
+<tr><th scope="row"><code>--api-key</code></th><td>ключ доступа к API</td><td>не задан</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--admin-api-key</code></th><td>отдельный ключ управляющих путей</td><td>не задан</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+<tr><th scope="row"><code>--no-allow-local-media-files</code></th><td>запрет читать файлы узла по запросу клиента</td><td>чтение разрешено</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-3"><span class="num">A.3</span>Параметры llama-server</h3>
+
+<p>Программа <code>llama-server</code> входит в llama.cpp. Почти каждый её параметр можно задать и переменной окружения, имя которой начинается с <code>LLAMA_ARG_</code>.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<div class="tw"><table data-server="llama-server">
+<thead><tr><th>Параметр</th><th>Что задаёт</th><th>По умолчанию</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--ctx-size</code></th><td>общий контекст всех мест в токенах</td><td>из модели</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--parallel</code></th><td>число мест, то есть одновременных запросов</td><td>автоматически</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--n-gpu-layers</code></th><td>число слоёв в памяти ускорителя</td><td>auto</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--cache-type-k</code></th><td>формат ключей в кэше</td><td>f16</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--cache-type-v</code></th><td>формат значений в кэше</td><td>f16</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--cache-ram</code></th><td>память узла под прежние запросы, в мебибайтах</td><td>8 192</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--no-cache-prompt</code></th><td>отключение кэша запросов</td><td>кэш включён</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>--slot-prompt-similarity</code></th><td>доля совпадения, при которой запрос получает место с готовым кэшем</td><td>0,10</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--spec-type</code></th><td>способ спекулятивного декодирования</td><td>none</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--spec-draft-n-max</code></th><td>число черновых токенов за проверку</td><td>3</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--metrics</code></th><td>публикация метрик</td><td>выключено</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>--api-key-file</code></th><td>файл с ключами доступа</td><td>не задан</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--no-slots</code></th><td>отключение пути с состоянием мест</td><td>путь открыт</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--offline</code></th><td>запрет обращаться к сети</td><td>выключено</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--tools</code></th><td>встроенные инструменты, включая запуск команд</td><td>выключено</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-4"><span class="num">A.4</span>Метрики серверов</h3>
+
+<p>Метрики доступны по пути <code>/metrics</code> в формате Prometheus. vLLM публикует их всегда, SGLang с параметром <code>--enable-metrics</code>, а llama-server с параметром <code>--metrics</code>. Ниже перечислены метрики vLLM.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Метрика</th><th>Что показывает</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>vllm:time_<wbr>to_<wbr>first_<wbr>token_<wbr>seconds</code></th><td>время до первого токена, гистограмма</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:inter_<wbr>token_<wbr>latency_<wbr>seconds</code></th><td>время между токенами, гистограмма</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>time_<wbr>per_<wbr>output_<wbr>token_<wbr>seconds</code></th><td>среднее время на токен одного запроса, гистограмма</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>queue_<wbr>time_<wbr>seconds</code></th><td>ожидание в очереди, гистограмма</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>prefill_<wbr>time_<wbr>seconds</code></th><td>длительность prefill, гистограмма</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>requests_<wbr>running</code></th><td>число исполняемых запросов</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>requests_<wbr>waiting</code></th><td>число запросов в очереди</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:kv_<wbr>cache_<wbr>usage_<wbr>perc</code></th><td>занятая доля KV-кэша, от 0 до 1</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>preemptions_<wbr>total</code></th><td>число вытеснений с момента запуска</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:prefix_<wbr>cache_<wbr>hits_<wbr>total</code></th><td>токены, найденные в кэше префиксов</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>vllm:prefix_<wbr>cache_<wbr>queries_<wbr>total</code></th><td>токены, для которых искали кэш</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>success_<wbr>total</code></th><td>завершённые запросы с причиной завершения</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:admission_<wbr>rejections_<wbr>total</code></th><td>запросы, отклонённые при приёме</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+</tbody>
+</table></div>
+
+<p>SGLang публикует похожие метрики под другими именами.<a class="src" data-source="sglang-metrics-doc" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/references/production_metrics.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Production Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Метрика</th><th>Что показывает</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>sglang:time_<wbr>to_<wbr>first_<wbr>token_<wbr>seconds</code></th><td>время до первого токена, гистограмма</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>sglang:inter_<wbr>token_<wbr>latency_<wbr>seconds</code></th><td>время между токенами, гистограмма</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>sglang:num_<wbr>running_<wbr>reqs</code></th><td>число исполняемых запросов</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:num_<wbr>queue_<wbr>reqs</code></th><td>число запросов в очереди</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:token_<wbr>usage</code></th><td>занятая доля мест для токенов в KV-кэше</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:cache_<wbr>hit_<wbr>rate</code></th><td>доля попаданий в кэш префиксов</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+</tbody>
+</table></div>
+
+<p>Метрики llama-server показывают занятость мест и средние скорости. Гистограмм времени ответа среди них нет, поэтому процентили времени ответа измеряют на стороне клиента.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Метрика</th><th>Что показывает</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>llamacpp:requests_<wbr>processing</code></th><td>число исполняемых запросов</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:requests_<wbr>deferred</code></th><td>число отложенных запросов</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:n_<wbr>busy_<wbr>slots_<wbr>per_<wbr>decode</code></th><td>среднее число занятых мест за шаг</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:prompt_<wbr>tokens_<wbr>seconds</code></th><td>средняя скорость prefill</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:predicted_<wbr>tokens_<wbr>seconds</code></th><td>средняя скорость порождения</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-5"><span class="num">A.5</span>Метрики карт NVIDIA</h3>
+
+<p>Эти метрики публикует dcgm-exporter 4.9.0. Счётчик времени работы при перегреве в стандартном наборе отключён, поэтому его нужно включить в файле со списком счётчиков.<a class="src" data-source="dcgm-counters" href="https://github.com/NVIDIA/dcgm-exporter/blob/4.9.0/etc/default-counters.csv" target="_blank" rel="noreferrer">dcgm-exporter 4.9.0, default-counters.csv</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Метрика</th><th>Что показывает</th><th>Раздел</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>SM_<wbr>CLOCK_<wbr>HERTZ</code></th><td>частота вычислительных блоков</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>GPU_<wbr>UTIL_<wbr>RATIO</code></th><td>доля времени, когда карта выполняла хотя бы одну программу</td><td><a href="#s-13-2" data-secref="13.2">13.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>GPU_<wbr>THERMAL_<wbr>THROTTLE_<wbr>SECONDS_<wbr>TOTAL</code></th><td>время работы со сниженной из-за нагрева частотой</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>ROW_<wbr>REMAP_<wbr>FAILED</code></th><td>неудавшаяся замена строки памяти</td><td><a href="#s-14-5" data-secref="14.5">14.5</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>XID_<wbr>ERROR</code></th><td>код последней ошибки драйвера</td><td><a href="#s-14-5" data-secref="14.5">14.5</a></td></tr>
+</tbody>
+</table></div>
+</section>

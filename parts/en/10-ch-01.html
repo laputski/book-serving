@@ -1,0 +1,510 @@
+<!-- ────────────────────────── CHAPTER 1 ────────────────────────── -->
+<section class="chapter" id="ch-1">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter one</p>
+    <span class="strata" role="img" aria-label="Layers B, C and E: the model, the model server and scheduler, accelerators and network">
+      <i></i><i data-s="B"></i><i data-s="C"></i><i></i><i data-s="E"></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-1"><span class="num">1</span>The path of a request through a model server</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>follow a request through a model server and name the parts of its latency;</li>
+<li>explain why compute limits the first token and memory bandwidth limits the tokens after it;</li>
+<li>calculate both speed bounds for a given model and card;</li>
+<li>estimate how the speed changes when the server handles many sequences at once;</li>
+<li>measure the time to first token and the gaps between tokens in a client.</li>
+</ul>
+</div>
+
+<h3 id="s-1-1"><span class="num">1.1</span>The task: an answer on a Helix plant terminal</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Case CF6 · Helix Manufacturing</a></span>
+  <span class="tag">3,200 tokens in, 300 out</span>
+  <span class="tag">Qwen3 8B</span>
+  <span class="tag">first token in under <data data-kind="required" data-ref="CF6">2 s</data></span>
+  <span>a maker of hydraulic assemblies</span>
+</div>
+
+<p>At a Helix plant the inspection system rejects a part, and a language model explains the reason to the operator. An average request consists of 3,200 tokens, and the answer has 300. A token is a word or a piece of a word. The answer has to start appearing on the terminal in under <data data-kind="required" data-ref="CF6">2 s</data>.</p>
+
+<p>At three plants without an outside network the model runs on the plant's own node, which has two cards. Before the cards are bought, two questions need an answer: when the first word appears on the terminal, and how fast the rest of the answer follows. Different characteristics of the card limit these two times, so we calculate them separately.</p>
+
+<p>The requirements of Helix fix only the amount of memory on a card. For the calculation we take the NVIDIA L4, a server card with <data data-kind="cited" data-ref="nvidia-l4">24 GB</data> of memory and a power limit of <data data-kind="cited" data-ref="nvidia-l4">72 W</data>.<a class="src" data-source="nvidia-l4" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA Ada GPU Architecture, Appendix D</a> Two such cards use less than a tenth of the <data data-kind="required" data-ref="CF6">1.5 kW</data> that the plant cabinet allows. <a href="#ch-4" data-secref="4">Chapter 4</a> compares other cards.</p>
+
+<h3 id="s-1-2"><span class="num">1.2</span>The prefill phase and the decode phase</h3>
+
+<dl class="def">
+<dt>Model server</dt>
+<dd>A program that loads a model, accepts requests over HTTP and returns the generated text. vLLM, SGLang and llama.cpp each include one.</dd>
+<dt>Token</dt>
+<dd>An entry in the vocabulary of the model: a word, a part of a word or a punctuation mark. The model reads and produces only the numbers of tokens. The embedding table of Qwen3 8B has 151,936 rows, and 151,669 of them belong to tokens of the vocabulary.<a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a><a class="src" data-source="qwen3-8b-tokenizer" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json" target="_blank" rel="noreferrer">Qwen3 8B, tokenizer_config.json</a></dd>
+<dt>Accelerator</dt>
+<dd>A processor that multiplies matrices on thousands of cores in parallel and has its own memory. In most servers it is a graphics processing unit (GPU) on a separate card.</dd>
+<dt>Step</dt>
+<dd>One pass through all layers of the model. The server can process many requests in one step.</dd>
+<dt>Prefill</dt>
+<dd>The phase in which the model reads the request. All its tokens pass through the layers together, and the phase ends with the first token of the answer.</dd>
+<dt>Decode</dt>
+<dd>The phase in which the model produces the rest of the answer. Each step takes the latest token and yields the next one.</dd>
+<dt>Memory bandwidth</dt>
+<dd>The number of bytes that an accelerator can read from its memory or write to it in one second.</dd>
+</dl>
+
+<p>The model cannot produce the whole answer in one step, because every token depends on the tokens before it. To avoid reading the request again at each step, the server keeps intermediate results in the KV cache (key-value cache). During prefill the attention layers compute a key and a value for every token and store them. During decode they read the stored keys and values from memory. <a href="#ch-2" data-secref="2">Chapter 2</a> calculates the size of this cache.</p>
+
+<p>Both phases use the same weights, the numbers learned in training, but they do different amounts of arithmetic for every byte they read. The prefill of a Helix request reads the weights once and applies them to 3,200 tokens. A decode step for one sequence reads the same weights and applies them to a single token. A sequence here is a request together with the part of the answer that already exists.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Property</th><th>Prefill</th><th>Decode</th></tr></thead>
+<tbody>
+<tr><th scope="row">What it does</th><td>reads the request</td><td>produces the answer</td></tr>
+<tr><th scope="row">Tokens of one sequence in a step</th><td>all tokens of the request</td><td>one</td></tr>
+<tr><th scope="row">Main work of the card</th><td>multiplying matrices</td><td>reading weights and the KV cache from memory</td></tr>
+<tr><th scope="row">What limits the speed</th><td>compute rate</td><td>memory bandwidth</td></tr>
+<tr><th scope="row">What the user notices</th><td>the wait for the first word</td><td>the speed at which text appears</td></tr>
+</tbody></table></div>
+
+<p>The compute rate therefore limits prefill, and the memory bandwidth limits decode. The authors of Splitwise came to the same conclusion from measurements and describe the first phase as compute-intensive and the second as memory-intensive.<a class="src" data-source="splitwise" href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noreferrer">Patel et al., Splitwise, 2023</a> The table holds for requests of thousands of tokens. A request of a few hundred tokens needs so little arithmetic that memory limits its prefill as well.</p>
+
+<h3 id="s-1-3"><span class="num">1.3</span>The timeline of one request</h3>
+
+<p>A request passes through three parts of the server. The first accepts the HTTP call and turns the text into tokens. The second, the scheduler, keeps the queue and decides which sequences enter the next step. The third runs the step on the accelerator. Each new token then travels back, becomes text and goes to the client. In vLLM 0.36.0 these parts are separate processes: the API server, the engine core and one worker for each card.<a class="src" data-source="vllm-architecture" href="https://docs.vllm.ai/en/v0.36.0/design/arch_overview/" target="_blank" rel="noreferrer">vLLM 0.36.0, Architecture Overview</a></p>
+
+<p>Two metrics describe the latency that the user sees. The time to first token (TTFT) runs from the arrival of the request to the first token of the answer, so it covers the queue and prefill. The inter-token latency (ITL) is the gap between neighbouring tokens, and in the simplest case it equals the length of one decode step. An answer of <i>n</i> tokens takes the TTFT plus <i>n</i> − 1 steps.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="request_timeline">
+<svg viewBox="0 0 880 270" role="img" aria-label="The timeline of one request: the wait in the queue, the prefill phase, the first token of the answer, decode steps of one token each and the last token" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <g data-step="1" data-caption="The request reaches the server and waits in the queue until the scheduler admits it to a step. The wait of 150 ms is an assumption of the calculation."><text x="40" y="84" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">request arrives</text><line x1="40" y1="90" x2="40" y2="116" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar1a)"/><rect x="40" y="120" width="150" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="115" y="139" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">queue</text><text x="115" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">150 ms</text></g>
+  <g data-step="2" data-caption="Prefill passes all 3,200 tokens of the request through the model together. At the speed bound of the card this takes 196 ms."><rect x="190" y="120" width="196" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="288" y="139" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">prefill</text><text x="288" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3,200 tokens</text></g>
+  <g data-step="3" data-caption="Prefill ends with the first token of the answer. The time to first token (TTFT) is the queue plus prefill, 346 ms."><rect x="383" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><text x="386" y="98" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">token 1</text><path d="M40,62 V54 H386 V62" fill="none" stroke="currentColor" stroke-width="1.3"/><text x="213" y="44" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">time to first token (TTFT), 346 ms</text><line x1="386" y1="164" x2="386" y2="171" stroke="currentColor" stroke-width="1.3"/><text x="386" y="185" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">346 ms</text></g>
+  <g data-step="4" data-caption="Each decode step adds one token. The gap between neighbouring tokens (ITL) equals the length of a step, 29 ms."><rect x="386" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="412" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="415" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="441" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="444" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="470" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="473" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="499" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="502" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="528" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="531" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="557" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="560" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="586" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="589" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="615" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="618" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="644" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="647" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="673" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><path d="M444,62 V54 H473 V62" fill="none" stroke="currentColor" stroke-width="1.3"/><text x="483" y="62" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">inter-token latency (ITL), 29 ms</text><text x="422" y="185" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">decode, 299 steps</text></g>
+  <g data-step="5" data-caption="After 299 decode steps the last token is ready. The whole request takes 9.02 s, and decode accounts for 96% of it."><rect x="730" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="756" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="759" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="785" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="788" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="814" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><line x1="684" y1="142" x2="722" y2="142" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><text x="817" y="98" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">token 300</text><line x1="817" y1="164" x2="817" y2="171" stroke="currentColor" stroke-width="1.3"/><text x="817" y="185" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">9.02 s</text><path d="M40,202 V210 H690 M716,210 H817 V202" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="690" y1="204" x2="690" y2="216" stroke="currentColor" stroke-width="1.3"/><line x1="716" y1="204" x2="716" y2="216" stroke="currentColor" stroke-width="1.3"/><text x="428.5" y="230" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">whole request, 9.02 s</text></g>
+  <rect x="40" y="248" width="14" height="10" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="62" y="257" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">server scheduler</text>
+  <rect x="230" y="248" width="14" height="10" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="252" y="257" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">accelerator</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The queue and prefill determine when the answer starts, and the decode steps determine when it ends. The widths are to scale, and the dashed stretch stands for the steps that are left out.</figcaption>
+</figure>
+
+<p>The diagram shows a calculated timeline and rests on three assumptions. The request has the card to itself, the card reaches the speed bounds that we derive in <a href="#s-1-4" data-secref="1.4">Section 1.4</a>, and the wait in the queue is set to <data data-kind="computed" data-ref="request_timeline">150 ms</data>. The time to turn text into tokens and the time on the network are left out. A real server is slower than this.</p>
+
+<p>The first token appears after <data data-kind="computed" data-ref="request_timeline">346 ms</data>, well within the limit of <data data-kind="required" data-ref="CF6">2 s</data>. The other 299 tokens take <data data-kind="computed" data-ref="request_timeline">8.67 s</data>, or <data data-kind="computed" data-ref="request_timeline">96%</data> of the whole time. The requirement of Helix thus concerns only the queue and prefill, while the time at which the operator has the complete answer depends almost entirely on decode.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Ways to calculate the latency">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+    <figure class="code" data-fold="12">
+      <figcaption><span class="file">naive_latency.py</span></figcaption>
+      <pre><code>"""The naive calculation applies one average speed to every token of a request."""
+TOKENS, SECONDS = 3_500, 8.9          # a Helix request without the queue: 3,200 tokens in, 300 out
+
+
+def latency(prompt: int, answer: int) -&gt; tuple[float, float]:
+    """The time to the first token and the time of the whole request."""
+    speed = TOKENS / SECONDS
+    return prompt / speed, (prompt + answer) / speed
+
+
+if __name__ == "__main__":
+    print(f"average speed {TOKENS / SECONDS:.0f} tokens/s")
+    for prompt, answer in ((3_200, 300), (300, 3_200)):
+        first, whole = latency(prompt, answer)
+        print(f"{prompt} in, {answer} out: first token {first:.1f} s, whole request {whole:.1f} s")
+    assert latency(3_200, 300)[0] &gt; 2     # the wrong conclusion: the card is too slow for Helix</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">request_timeline.py</span></figcaption>
+      <pre><code>"""The timeline of one Helix request on a card that reaches its speed bounds."""
+from dataclasses import dataclass
+
+PREFILL_SPEED = 16_300                # input tokens per second, the bound from Section 1.4
+STEP = 0.029                          # seconds per decode step for one sequence, the same section
+
+
+@dataclass(frozen=True)
+class Timeline:
+    """All moments are in seconds after the arrival of the request."""
+    queue: float
+    prefill: float
+    answer: int                       # tokens in the answer
+
+    def token(self, number: int) -&gt; float:
+        """When token number 1, 2, … of the answer is ready."""
+        return self.queue + self.prefill + (number - 1) * STEP
+
+
+def timeline(prompt: int, answer: int, queue: float = 0.0) -&gt; Timeline:
+    return Timeline(queue, prompt / PREFILL_SPEED, answer)
+
+
+if __name__ == "__main__":
+    helix = timeline(prompt=3_200, answer=300, queue=0.150)     # the wait in the queue is assumed
+    first, last = helix.token(1), helix.token(300)
+    print(f"queue {helix.queue * 1000:.0f} ms, prefill {helix.prefill * 1000:.0f} ms, step {STEP * 1000:.0f} ms")
+    print(f"token 1 at {first * 1000:.0f} ms, token 2 at {helix.token(2) * 1000:.0f} ms, token 300 at {last:.2f} s")
+    print(f"decode: {helix.answer - 1} steps, {last - first:.2f} s, {(last - first) / last:.0%} of the request")
+    for prompt, answer in ((3_200, 300), (300, 3_200)):
+        alone = timeline(prompt, answer)
+        print(f"{prompt} in, {answer} out, no queue: first token {alone.token(1) * 1000:.0f} ms, "
+              f"whole request {alone.token(answer):.1f} s")
+    assert first &lt; 2                                             # the Helix requirement
+    assert timeline(300, 3_200).token(3_200) &gt; 10 * timeline(3_200, 300).token(300)</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="PREFILL_SPEED = 16_300">line 4</span><p>Two speeds replace the single average. Both are rounded results of the listing in Section 1.4.</p></div>
+        <div><span class="at" data-anchor="(number - 1) * STEP">line 17</span><p>Prefill already yields the first token, so token number <i>n</i> needs <i>n</i> − 1 decode steps.</p></div>
+        <div><span class="at" data-anchor="timeline(300, 3_200).token(3_200)">line 35</span><p>The assertion compares two requests with the same total of 3,500 tokens. The one with the long answer takes more than ten times as long.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The naive calculation divides the 3,500 tokens of a request by its total time and obtains an average of <data data-kind="computed" data-ref="naive_latency">393 tokens/s</data>. It then applies this speed to the input and predicts the first token after <data data-kind="computed" data-ref="naive_latency">8.1 s</data>. From that figure Helix would conclude that the card misses the requirement. Without a queue, prefill takes <data data-kind="computed" data-ref="request_timeline">196 ms</data>.</p>
+    <p>The average also fails for a request of another shape. For 300 tokens in and 3,200 out the naive calculation gives the same <data data-kind="computed" data-ref="naive_latency">8.9 s</data>, because the total number of tokens has not changed. The calculation with two speeds gives <data data-kind="computed" data-ref="request_timeline">92.8 s</data>, because almost all of the tokens now come from decode steps.</p>
+  </div>
+</div>
+
+<p>On a running server the same intervals are available as metrics. vLLM records the wait in <code>vllm:request_queue_time_seconds</code>, prefill in <code>vllm:request_prefill_time_seconds</code> and the TTFT in <code>vllm:time_to_first_token_seconds</code>.<a class="src" data-source="vllm-metrics-design" href="https://docs.vllm.ai/en/v0.36.0/design/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics design</a> When the TTFT grows, the first two metrics show whether the queue or prefill is the cause.</p>
+
+<h3 id="s-1-4"><span class="num">1.4</span>The bound on generation speed</h3>
+
+<p>A step cannot be shorter than the time its arithmetic takes at the peak compute rate, and it cannot be shorter than the time its data take at the peak memory bandwidth. The larger of the two times is the lower bound on the length of the step. Both peaks are in the data sheet of the card. For the L4 NVIDIA gives <data data-kind="cited" data-ref="nvidia-l4">242 trillion</data> operations per second in FP8 (eight-bit floating point) and a memory bandwidth of <data data-kind="cited" data-ref="nvidia-l4">300 GB/s</data>.<a class="src" data-source="nvidia-l4" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA Ada GPU Architecture, Appendix D</a></p>
+
+<p><b>Prefill.</b> The arithmetic is about two operations per parameter and token, one multiplication and one addition. Attention adds about 7% for a request of 3,200 tokens. The total is 47.5 trillion operations, which take the L4 <data data-kind="computed" data-ref="decode_bound">196 ms</data>. Reading the weights and writing the cache takes only <data data-kind="computed" data-ref="decode_bound">29 ms</data>. Compute sets the bound, and it equals <data data-kind="computed" data-ref="decode_bound">16,312 tokens/s</data>.</p>
+
+<p><b>Decode.</b> A step reads the weights and the KV cache of the sequence. We take the FP8 weights chosen for Helix in <a href="#s-2-5" data-secref="2.5">Section 2.5</a>, which occupy <data data-kind="computed" data-ref="ch-2/capacity">8.79 GiB</data>. The embedding table accounts for 1.16 GiB of them, and a step reads only one of its rows per token. That leaves <data data-kind="computed" data-ref="decode_bound">7.63 GiB</data>, or <data data-kind="computed" data-ref="decode_bound">8.19 GB</data> in the decimal units of the data sheet. Halfway through the answer the cache holds 3,350 tokens of 144 KiB each, and the step reads <data data-kind="computed" data-ref="decode_bound">8.68 GB</data> in total.</p>
+
+<p>At <data data-kind="cited" data-ref="nvidia-l4">300 GB/s</data> this takes <data data-kind="computed" data-ref="decode_bound">28.9 ms</data>, and the bound for one sequence is <data data-kind="computed" data-ref="decode_bound">34.5 tokens/s</data>. The arithmetic of the step takes <data data-kind="computed" data-ref="decode_bound">0.07 ms</data>, so for almost the entire step the compute units wait for data. A card with twice the compute rate would produce the answer no faster, whereas twice the memory bandwidth would double the bound.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="decode_bound">
+<svg viewBox="0 0 880 290" role="img" aria-label="Compute time and memory time in one step: in prefill the compute time is longer, 196 ms against 29 ms, and in decode the memory time is longer, 28.9 ms for one sequence and 66.8 ms for twenty-four" xmlns="http://www.w3.org/2000/svg">
+  <line x1="250" y1="22" x2="250" y2="250" stroke="var(--line)" stroke-width="1"/><text x="250" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="450" y1="22" x2="450" y2="250" stroke="var(--line)" stroke-width="1"/><text x="450" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <line x1="650" y1="244" x2="650" y2="250" stroke="var(--line)" stroke-width="1"/><text x="650" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <text x="450" y="284" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">milliseconds in one step</text>
+  <text x="14" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">prefill</text><text x="14" y="64" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3,200 tokens</text><text x="242" y="43" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">compute</text><rect x="250" y="30" width="392.36" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="650.36" y="43" font-family="Inter,sans-serif" font-size="11" fill="currentColor">196 ms</text><text x="242" y="69" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">memory</text><rect x="250" y="56" width="57.76" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="315.76" y="69" font-family="Inter,sans-serif" font-size="11" fill="currentColor">29 ms</text><text x="866" y="69" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">up to 16,312 tokens/s</text>
+  <text x="14" y="120" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">decode</text><text x="14" y="140" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1 sequence</text><text x="242" y="119" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">compute</text><rect x="250" y="106" width="0.1412" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="258.141" y="119" font-family="Inter,sans-serif" font-size="11" fill="currentColor">0.07 ms</text><text x="242" y="145" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">memory</text><rect x="250" y="132" width="57.9" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="315.9" y="145" font-family="Inter,sans-serif" font-size="11" fill="currentColor">28.9 ms</text><text x="866" y="145" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">up to 34.5 tokens/s</text>
+  <text x="14" y="196" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">decode</text><text x="14" y="216" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">24 sequences</text><text x="242" y="195" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">compute</text><rect x="250" y="182" width="3.39" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="261.39" y="195" font-family="Inter,sans-serif" font-size="11" fill="currentColor">1.70 ms</text><text x="242" y="221" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">memory</text><rect x="250" y="208" width="133.64" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="391.64" y="221" font-family="Inter,sans-serif" font-size="11" fill="currentColor">66.8 ms</text><text x="866" y="221" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">up to 359 tokens/s in total</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The longer bar of each pair sets the bound. In prefill it is compute, and in decode it is memory, both for one sequence and for 24.</figcaption>
+</figure>
+
+<p>The number of bytes read also explains the effect of the weight format. With weights in BF16 (16-bit bfloat16 format) a step reads 1.8 times as much and takes <data data-kind="computed" data-ref="decode_bound">52.1 ms</data>, which lowers the bound to <data data-kind="computed" data-ref="decode_bound">19.2 tokens/s</data>. Moving from BF16 to FP8 therefore speeds up decode as well as saving memory.</p>
+
+<p>Batching raises the total speed, because one reading of the weights serves all sequences of a step. Each sequence adds only its own cache to the bytes read. The table gives the bounds of the L4 for sequences with 3,350 tokens in the cache.</p>
+
+<div class="tw" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Sequences in a step</th><th>Bytes read</th><th>Length of a step</th><th>Speed of each sequence</th><th>Total speed</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>8.68 GB</td><td>28.9 ms</td><td>34.5 tokens/s</td><td>35 tokens/s</td></tr>
+<tr><th scope="row">8</th><td>12.14 GB</td><td>40.5 ms</td><td>24.7 tokens/s</td><td>198 tokens/s</td></tr>
+<tr><th scope="row">24</th><td>20.05 GB</td><td>66.8 ms</td><td>15.0 tokens/s</td><td>359 tokens/s</td></tr>
+</tbody></table></div>
+
+<p>With 24 sequences the card produces ten times as many tokens per second as with one, while each operator receives text at less than half the speed. An answer of 300 tokens then takes at least <data data-kind="computed" data-ref="decode_bound">20 s</data>. The gain is also limited. The caches have to be read for every sequence, so the total speed stays below <data data-kind="computed" data-ref="decode_bound">607 tokens/s</data> however many sequences there are.</p>
+
+<p>For Helix the calculation answers the question about the first token. Ten prefills fit into <data data-kind="required" data-ref="CF6">2 s</data> one after another. If eleven requests arrive at the same moment and are read in turn, the last one gets its first token after <data data-kind="computed" data-ref="decode_bound">2.2 s</data> at best. These are bounds, and a real server needs a margin, which has to be measured under load (<a href="#ch-3" data-secref="3">Chapter 3</a>).</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">decode_bound.py</span></figcaption>
+  <pre><code>"""Speed bounds for prefill and decode from two characteristics of a card."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Card:
+    operations: float                 # peak compute rate, operations per second
+    bandwidth: float                  # peak memory bandwidth, bytes per second
+
+
+@dataclass(frozen=True)
+class Work:
+    """What the accelerator does in one step."""
+    operations: float
+    bytes: float
+
+    def times(self, card: Card) -&gt; tuple[float, float]:
+        """Milliseconds the operations take and milliseconds the memory traffic takes."""
+        return 1000 * self.operations / card.operations, 1000 * self.bytes / card.bandwidth
+
+
+# Qwen3 8B: the parameters of the 36 layers are in FP8, the output matrix is in BF16.
+LAYERS = 6_945_767_424                # parameters, one byte each
+OUTPUT = 4_096 * 151_936              # parameters, two bytes each
+WEIGHTS = LAYERS + 2 * OUTPUT         # bytes read in every step
+CACHE = 147_456                       # bytes of KV cache per token
+ATTENTION = 4 * 36 * 32 * 128         # operations per cached token: 36 layers, 32 heads of size 128
+
+
+def prefill(prompt: int) -&gt; Work:
+    attention = ATTENTION * prompt * (prompt + 1) / 2
+    return Work(2 * LAYERS * prompt + 2 * OUTPUT + attention, WEIGHTS + CACHE * prompt)
+
+
+def decode(sequences: int, cached: int, weights: int = WEIGHTS) -&gt; Work:
+    one = 2 * (LAYERS + OUTPUT) + ATTENTION * cached
+    return Work(one * sequences, weights + CACHE * cached * sequences)
+
+
+L4 = Card(operations=242e12, bandwidth=300e9)     # NVIDIA L4, FP8 without sparsity
+M3_MAX_BANDWIDTH = 400e9                          # Apple M3 Max with 40 GPU cores
+LAPTOP_WEIGHTS = {"Q4_K_M": 4_671_766_528, "Q8_0": 8_042_336_256}   # the file less the embedding table
+
+if __name__ == "__main__":
+    print(f"weights read per step: {WEIGHTS / 2**30:.2f} GiB, {WEIGHTS / 1e9:.2f} GB")
+    compute, memory = prefill(3_200).times(L4)
+    print(f"prefill of 3,200 tokens: {prefill(3_200).operations / 1e12:.1f} trillion operations, "
+          f"compute {compute:.0f} ms, memory {memory:.0f} ms, bound {3_200 / compute * 1000:.0f} tokens/s")
+    print(f"in 2 s: {2000 // compute:.0f} prefills, the next one ends at {(2000 // compute + 1) * compute / 1000:.1f} s")
+    for sequences in (1, 8, 24):
+        work = decode(sequences, cached=3_350)
+        compute, memory = work.times(L4)
+        print(f"decode, sequences: {sequences}, {work.bytes / 1e9:.2f} GB, compute {compute:.2f} ms, memory {memory:.1f} ms, "
+              f"{1000 / memory:.1f} tokens/s each, {1000 * sequences / memory:.0f} tokens/s in total")
+        assert memory &gt; 15 * compute
+    print(f"an answer of 300 tokens beside 23 others: {299 * memory / 1000:.0f} s")
+    most = decode(1, 3_350).operations / (CACHE * 3_350)      # the caches alone, with no weights to read
+    print(f"limit for many sequences: {L4.bandwidth / (CACHE * 3_350):.0f} tokens/s, {most:.0f} operations per byte")
+    _, memory = decode(1, 3_350, weights=2 * (LAYERS + OUTPUT)).times(L4)
+    print(f"BF16 weights, 1 sequence: {memory:.1f} ms, {1000 / memory:.1f} tokens/s")
+    for name, weights in LAPTOP_WEIGHTS.items():
+        row = [M3_MAX_BANDWIDTH / (weights + CACHE * cached) for cached in (1_024, 8_192, 32_000)]
+        print(f"M3 Max, {name}: " + ", ".join(f"{speed:.1f}" for speed in row) + " tokens/s")
+    print(f"card: {L4.operations / L4.bandwidth:.0f} operations per byte")
+    steps = {"prefill": prefill(3_200)} | {f"decode, sequences: {n}": decode(n, 3_350) for n in (1, 24)}
+    for label, work in steps.items():
+        intensity = work.operations / work.bytes
+        rate = min(L4.operations, L4.bandwidth * intensity)
+        print(f"{label}: {intensity:.1f} operations per byte, attainable {rate / 1e12:.2f} trillion/s, "
+              f"{rate / L4.operations:.1%} of the peak")
+    even = next(n for n in range(1, 3_200) if prefill(n).times(L4)[0] &gt;= prefill(n).times(L4)[1])
+    print(f"prefill is limited by compute from {even} tokens")
+    layer = LAYERS / 36
+    print(f"one layer: {layer / 1e6:.0f} MB, {2 * layer / 1e6:.0f} million operations per token, "
+          f"read in {1e3 * layer / L4.bandwidth:.2f} ms, computed in {1e6 * 2 * layer / L4.operations:.1f} µs")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="WEIGHTS = LAYERS">line 25</span><p>The FP8 file keeps the output matrix in BF16, so its parameters take two bytes each. The embedding table has the same size and is left out, because a step reads only one row of it per token.</p></div>
+    <div><span class="at" data-anchor="ATTENTION = 4">line 27</span><p>Each of the 32 heads multiplies the query by a key of 128 numbers and then adds up values of 128 numbers. That makes four operations per number and cached token.</p></div>
+    <div><span class="at" data-anchor="attention = ATTENTION * prompt">line 31</span><p>During prefill a token attends to itself and to the tokens before it, so the number of pairs is about half the square of the length.</p></div>
+    <div><span class="at" data-anchor="return Work(one * sequences">line 37</span><p>The number of sequences multiplies the operations and the cache. The weights appear once.</p></div>
+  </div>
+</figure>
+
+<div class="warn"><b>Common mistake</b>Choosing a card for a chat assistant by its peak compute rate. Decode for one sequence uses 0.2% of the compute rate of the L4, and with 24 sequences it uses 2.5%. For long answers compare cards by memory bandwidth, and for long requests with short answers compare them by compute rate.</div>
+
+<h3 id="s-1-5"><span class="num">1.5</span>Exercise: generation speed on a laptop against its bound</h3>
+
+<p>The bound is useful only if a real server comes near it and slows down as the formula predicts. The test asks two questions: what share of the bound a server reaches, and whether that share stays the same as the cache grows. We have not run it, so only the calculation is given below. No server card is needed, because the formula applies to any processor whose memory bandwidth is known.</p>
+
+<p>The configuration is the one from <a href="#s-2-6" data-secref="2.6">Section 2.6</a>: Qwen3 8B in the formats Q4_K_M and Q8_0, llama.cpp build b13793 and a laptop with an Apple M3 Max.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, build b13793</a> The variant of the chip with 40 GPU cores has a memory bandwidth of <data data-kind="cited" data-ref="apple-m3-max">400 GB/s</data>.<a class="src" data-source="apple-m3-max" href="https://support.apple.com/en-us/117737" target="_blank" rel="noreferrer">Apple, MacBook Pro Tech Specs, 2023</a> For another laptop, put the bandwidth of its memory into the formula.</p>
+
+<p>Measure the speed with the program llama-bench. It fills the cache with a given number of tokens and then generates new ones. Take the three cache lengths from the table below, generate 64 tokens at each, and repeat every point three times.</p>
+
+<p>The bound is calculated as for the L4. The weights without the embedding table take 4.67 GB in Q4_K_M and 8.04 GB in Q8_0, and the cache adds 144 KiB per token. The table shows the predictions.</p>
+
+<div class="tw" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Weights</th><th>1,024 tokens in the cache</th><th>8,192 tokens</th><th>32,000 tokens</th></tr></thead>
+<tbody>
+<tr><th scope="row">Q4_K_M</th><td>82.9 tokens/s</td><td>68.0 tokens/s</td><td>42.6 tokens/s</td></tr>
+<tr><th scope="row">Q8_0</th><td>48.8 tokens/s</td><td>43.2 tokens/s</td><td>31.3 tokens/s</td></tr>
+</tbody></table></div>
+
+<p>According to the formula, the speed with Q4_K_M almost halves between the first column and the last. The Q8_0 weights are larger, so the same cache slows them down less, by about a third.</p>
+
+<p>Read the result as the ratio of the measured speed to the bound. A constant ratio means that the formula describes the slowdown correctly, and then one measured point is enough to estimate the others. A ratio that falls as the cache grows means that attention costs more than the reading of the cache. A ratio above one points to an error in the count of bytes or in the bandwidth.</p>
+
+<p>A laptop may slow down as it warms up or because another program occupies the GPU, and either looks like the effect of a growing cache. Before the series, therefore, close the programs that use models, and at its end measure the first point again. If the two values differ by more than 5%, discard the series. The ratio itself describes only your laptop and this server. For the L4 with vLLM it has to be measured separately.</p>
+
+<h3 id="s-1-6"><span class="num">1.6</span>Streaming and the latency the client sees</h3>
+
+<p>The operator sees the first word early only if the server sends each token as soon as it is ready. In an OpenAI-compatible interface the client asks for this with the field <code>"stream": true</code>. The server then keeps the connection open and sends server-sent events, a text format in which an event consists of lines such as <code>data: …</code> and ends with an empty line.<a class="src" data-source="sse-standard" href="https://html.spec.whatwg.org/multipage/server-sent-events.html" target="_blank" rel="noreferrer">WHATWG HTML, Server-sent events</a> In vLLM 0.36.0 every event carries a piece of the answer as JSON, and the stream ends with <code>data: [DONE]</code>.<a class="src" data-source="vllm-chat-stream" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/openai/chat_completion/serving.py" target="_blank" rel="noreferrer">vLLM 0.36.0, chat_completion/serving.py</a></p>
+
+<p>Three properties of the stream matter to a client that measures latency.</p>
+
+<ul>
+<li>The network delivers bytes in pieces of any size. A piece may contain two events or end in the middle of one, so the client has to collect bytes until a line is complete.</li>
+<li>The first event of vLLM contains only the role of the author, with an empty text. The TTFT is counted to the first event that has text.</li>
+<li>An event is not always one token. The vLLM option <code>--stream-interval</code> makes the server send several tokens together.<a class="src" data-source="vllm-stream-interval" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> The number of tokens comes from the <code>usage</code> field, which the server sends last if the request sets <code>include_usage</code> in <code>stream_options</code>.</li>
+</ul>
+
+<p>The client below takes a sequence of byte pieces and a clock. In the listing both come from a simulated connection that replays the timeline of Section 1.3, so no network is involved.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">stream_client.py</span></figcaption>
+  <pre><code>"""A client of an OpenAI-compatible server that records when the text of an answer arrives."""
+import json
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from itertools import pairwise
+from statistics import median
+
+
+def events(pieces: Iterable[bytes]) -&gt; Iterator[str]:
+    """The data of every event. A piece may end in the middle of a line."""
+    buffer = b""
+    for piece in pieces:
+        buffer += piece
+        while b"\n" in buffer:
+            line, _, buffer = buffer.partition(b"\n")
+            if line.startswith(b"data:"):
+                yield line.removeprefix(b"data:").strip().decode()
+
+
+@dataclass
+class Record:
+    sent: float                       # when the request was sent
+    arrivals: list[float] = field(default_factory=list)
+    tokens: int = 0                   # the server's own count
+
+    @property
+    def ttft(self) -&gt; float:
+        return self.arrivals[0] - self.sent
+
+    @property
+    def gaps(self) -&gt; list[float]:
+        return [later - earlier for earlier, later in pairwise(self.arrivals)]
+
+
+def read_answer(pieces: Iterable[bytes], clock: Callable[[], float]) -&gt; Record:
+    record = Record(sent=clock())
+    for data in events(pieces):
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("usage"):
+            record.tokens = chunk["usage"]["completion_tokens"]
+        if any(choice["delta"].get("content") for choice in chunk["choices"]):
+            record.arrivals.append(clock())
+    return record
+
+
+class FakeConnection:
+    """Bytes with a schedule in place of the network, and the clock that follows it."""
+    def __init__(self, schedule: list[tuple[float, bytes]]) -&gt; None:
+        self.schedule, self.now = schedule, 0.0
+
+    def clock(self) -&gt; float:
+        return self.now
+
+    def pieces(self) -&gt; Iterator[bytes]:
+        for moment, piece in self.schedule:
+            self.now = moment
+            yield piece
+
+
+def event(delta: dict[str, str] | None, usage: dict[str, int] | None = None) -&gt; bytes:
+    choices = [] if delta is None else [{"index": 0, "delta": delta}]
+    return f"data: {json.dumps({'choices': choices, 'usage': usage})}\n\n".encode()
+
+
+def answer(tokens: int) -&gt; list[tuple[float, bytes]]:
+    """The answer of Section 1.3; the network delivers tokens 100 and 101 together."""
+    ready = [0.346 + 0.029 * k for k in range(tokens)]
+    ready[99] = ready[100]
+    text = [(moment, event({"content": "word "})) for moment in ready]
+    text[9:10] = [(ready[9], text[9][1][:20]), (ready[9], text[9][1][20:])]     # an event cut in two
+    end = event(None, {"completion_tokens": tokens}) + b"data: [DONE]\n\n"
+    return [(0.150, event({"role": "assistant", "content": ""})), *text, (ready[-1], end)]
+
+
+if __name__ == "__main__":
+    direct = answer(300)
+    buffered = [(direct[-1][0], piece) for _, piece in direct]     # a proxy that holds the answer to the end
+    for name, schedule in (("direct", direct), ("buffered", buffered)):
+        connection = FakeConnection(schedule)
+        record = read_answer(connection.pieces(), connection.clock)
+        print(f"{name}: first byte {schedule[0][0] * 1000:.0f} ms, TTFT {record.ttft * 1000:.0f} ms, "
+              f"gaps: median {median(record.gaps) * 1000:.0f} ms, largest {max(record.gaps) * 1000:.0f} ms, "
+              f"{record.tokens} tokens in {connection.now:.2f} s")
+        assert record.tokens == 300 and len(record.arrivals) == 300</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="for piece in pieces:">line 12</span><p>With a real server the pieces come from the method <code>read1()</code> of the response object in <code>http.client</code>. It returns the bytes that have arrived and does not wait for a full buffer.</p></div>
+    <div><span class="at" data-anchor="while b&quot;\n&quot; in buffer:">line 14</span><p>One piece can complete several lines. An incomplete line stays in the buffer until the next piece.</p></div>
+    <div><span class="at" data-anchor="if any(choice[&quot;delta&quot;]">line 43</span><p>The condition skips the event with the role and the final event with the token count, whose list of choices is empty.</p></div>
+    <div><span class="at" data-anchor="ready[99] = ready[100]">line 70</span><p>The delay of one token produces a gap of two steps followed by a gap of zero. The median hides this, and the largest gap shows it.</p></div>
+  </div>
+</figure>
+
+<p>In the simulated stream the first byte arrives after <data data-kind="computed" data-ref="stream_client">150 ms</data> and the first text after <data data-kind="computed" data-ref="stream_client">346 ms</data>. A client that stops the clock at the first byte would report less than half of the real TTFT. The median gap is <data data-kind="computed" data-ref="stream_client">29 ms</data>, the length of a step, and the largest is <data data-kind="computed" data-ref="stream_client">58 ms</data>, because two tokens arrived together.</p>
+
+<p>A proxy between the server and the terminal can cancel streaming. nginx buffers the responses of the server by default, and it passes them on at once only with <code>proxy_buffering off</code> or when the response has the header <code>X-Accel-Buffering: no</code>.<a class="src" data-source="nginx-proxy" href="https://nginx.org/en/docs/http/ngx_http_proxy_module.html" target="_blank" rel="noreferrer">nginx, ngx_http_proxy_module</a> If the proxy holds the whole answer, the client in our example sees the first text after <data data-kind="computed" data-ref="stream_client">9.02 s</data>. The server meets the requirement of Helix, and the terminal misses it.</p>
+
+<p>Reasoning models delay the useful text as well. Qwen3 writes out its reasoning before the answer unless the request sets <code>enable_thinking</code> to false. With a reasoning parser configured, vLLM sends this text in a separate field, <code>reasoning</code>.<a class="src" data-source="vllm-reasoning" href="https://docs.vllm.ai/en/v0.36.0/features/reasoning_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Reasoning Outputs</a> If the terminal does not show it, the operator waits for prefill and for every token of the reasoning. For Helix we switch the reasoning off and count the TTFT to the first text of the answer.</p>
+
+<div class="warn"><b>Common mistake</b>Measuring the TTFT on the server and reporting it as the latency of the user. The server does not see the network, the buffer of a proxy or the hidden reasoning. Measure on the terminal, from the moment the request is sent to the first visible text, and use the server metrics to find the cause of a delay.</div>
+
+<h3 id="s-1-7" data-level="3"><span class="num">1.7</span>In depth: the roofline model and the cost of one layer</h3>
+
+<h4 data-level="3">The roofline model</h4>
+<p data-level="3">The reasoning of Section 1.4 is a special case of the roofline model.<a class="src" data-source="roofline" href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.pdf" target="_blank" rel="noreferrer">Williams et al., Roofline, 2008</a> The model describes a computation by one number, the operations performed per byte of memory traffic. The attainable compute rate is the smaller of two values: the peak compute rate, and the peak memory bandwidth multiplied by that number. This quantity is widely called arithmetic intensity. The authors use the term operational intensity, because they count the traffic between memory and the on-chip cache and leave out the traffic inside the chip. We count it in the same way.</p>
+<p data-level="3">The two limits are equal at the ratio of the peak compute rate to the peak memory bandwidth, which for the L4 is 807 operations per byte. A computation with a lower intensity is limited by memory, and one with a higher intensity is limited by compute.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Step</th><th>Operations per byte</th><th>Attainable rate, trillion operations per second</th><th>Share of the peak</th></tr></thead>
+<tbody>
+<tr><th scope="row">Prefill, 3,200 tokens</th><td>5,480.7</td><td>242.00</td><td>100.0%</td></tr>
+<tr><th scope="row">Decode, 1 sequence</th><td>2.0</td><td>0.59</td><td>0.2%</td></tr>
+<tr><th scope="row">Decode, 24 sequences</th><td>20.5</td><td>6.15</td><td>2.5%</td></tr>
+</tbody></table></div>
+
+<p data-level="3">The intensity of prefill lies far above this ratio and that of decode far below it. More sequences in a step raise the intensity of decode, but only up to a limit. When there are very many sequences, the weights no longer matter, and what remains is the ratio of the operations for one token to the bytes of its cache. For 3,350 cached tokens it is 35 operations per byte. Decode of such sequences on the L4 is therefore limited by memory at any batch size.</p>
+
+<h4 data-level="3">The cost of one layer</h4>
+<p data-level="3">A layer of Qwen3 8B has 193 million parameters, 42 million of them in the attention matrices and 151 million in the feed-forward block. In FP8 this is <data data-kind="computed" data-ref="decode_bound">193 MB</data>. One token needs 386 million operations, not counting the attention to earlier tokens. The L4 performs them in <data data-kind="computed" data-ref="decode_bound">1.6 µs</data> and reads the weights of the layer in <data data-kind="computed" data-ref="decode_bound">0.64 ms</data>, four hundred times longer.</p>
+<p data-level="3">The on-chip cache of the L4 does not help here. It holds <data data-kind="cited" data-ref="nvidia-l4">48 MiB</data>, about a quarter of one layer, so by the next step the weights of all 36 layers have to be read from memory again. The larger the batch, the more tokens share each reading.</p>
+<p data-level="3">Prefill of a short request behaves like decode. Its arithmetic grows with every token, while the weights are read once whatever the length. On the L4 the two times become equal at 475 tokens. Below that length prefill is limited by memory and takes about as long as one decode step, so shortening such a request further does not speed up the first token.</p>
+
+<h4 data-level="3">What the bounds leave out</h4>
+<p data-level="3">The calculation counts the weights, the cache and the matrix operations. It leaves out the intermediate results that a layer writes to memory, the start of each operation on the card and the work of the scheduler between steps. All of these make a step longer, so the bounds remain valid as bounds.</p>
+<p data-level="3">The peak compute rate needs care, because data sheets often print two values. For FP8 the L4 is listed with 242 and with <data data-kind="cited" data-ref="nvidia-l4">485 trillion</data> operations per second, and a footnote says that the second value relies on the sparsity feature. This feature needs weights in which two of every four neighbouring values are zero.<a class="src" data-source="nvidia-sparsity" href="https://developer.nvidia.com/blog/accelerating-inference-with-sparsity-using-ampere-and-tensorrt/" target="_blank" rel="noreferrer">NVIDIA, Accelerating Inference with Sparsity, 2021</a> The config.json of Qwen3 8B in FP8 mentions only the FP8 format and no such preparation, so we use the first value.<a class="src" data-source="qwen3-8b-fp8" href="https://huggingface.co/Qwen/Qwen3-8B-FP8" target="_blank" rel="noreferrer">Qwen3-8B-FP8</a></p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A new card has three times the compute rate of the old one and the same memory bandwidth. What will the operators at Helix notice?</summary>
+<div class="ans"><p>Prefill becomes up to three times shorter, so the answer starts earlier, above all when several requests arrive together. The text then appears at the same speed as before, because decode is limited by memory bandwidth.</p></div>
+</details>
+<details>
+<summary>Why does the total speed grow tenfold and not 24-fold when a step serves 24 sequences instead of one?</summary>
+<div class="ans"><p>The weights are read once per step for all sequences, but every sequence has a KV cache of its own. For 24 sequences the caches add 11.86 GB to the 8.19 GB of weights. The step becomes 2.3 times longer, and 24 divided by 2.3 is about ten.</p></div>
+</details>
+<details>
+<summary>The TTFT on the server is <data data-kind="computed" data-ref="request_timeline">346 ms</data>, and the client reports <data data-kind="computed" data-ref="stream_client">9.02 s</data>. Where do you look for the cause?</summary>
+<div class="ans"><p>The client time equals the time of the whole answer, so something between the server and the client holds the stream. Check first that the request sets <code>stream</code> to true, and then the buffering of the proxy. If the time were longer than the TTFT and shorter than the whole answer, hidden reasoning would be another possible cause.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>A request waits in the queue, passes prefill and then receives one token per decode step. The TTFT covers the first two parts.</li>
+<li>Prefill applies the weights to thousands of tokens in one reading and is limited by the compute rate. A decode step reads the same weights for one token of each sequence and is limited by memory bandwidth.</li>
+<li>The bound on decode for one sequence is the memory bandwidth divided by the bytes of the weights and the KV cache. For Qwen3 8B in FP8 on the L4 it is <data data-kind="computed" data-ref="decode_bound">34.5 tokens/s</data>.</li>
+<li>Batching increases the total speed and lowers the speed of each sequence. The caches limit the gain.</li>
+<li>Latency is measured at the client, from sending the request to the first visible text.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-2" data-secref="2">Chapter 2: the size of the weights and of the KV cache</a>
+<a href="#ch-3" data-secref="3">Chapter 3: latency metrics and load tests</a>
+<a href="#ch-4" data-secref="4">Chapter 4: the characteristics of accelerators</a>
+<a href="#ch-6" data-secref="6">Chapter 6: how the scheduler combines prefill and decode</a>
+</p>
+</div>
+</section>

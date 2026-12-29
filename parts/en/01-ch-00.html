@@ -1,0 +1,139 @@
+<section class="chapter" id="ch-0">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Introduction</p>
+    <span class="strata" role="img" aria-label="Layers of the chapter: none"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+  </div>
+  <h2 id="s-0"><span class="num">0</span>Introduction</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading the introduction you will be able to</p>
+<ul>
+<li>choose a level of detail and a reading order;</li>
+<li>name the seven layers of the service and read their indicator at the head of a chapter;</li>
+<li>tell a measurement from a citation and a calculation;</li>
+<li>identify which listings have been executed and which you must test yourself.</li>
+</ul>
+</div>
+
+<h3 id="s-0-1"><span class="num">0.1</span>Who the book is for</h3>
+<p>The book is for the engineer who is responsible for a language model server: a machine learning engineer, a platform engineer or a reliability engineer. We assume confident Python and a working knowledge of Linux and containers. The structure of a graphics processing unit (GPU) and of a model server is explained from the beginning.</p>
+
+<p>After reading it you will be able to choose an accelerator, deploy an open-weights model, measure and tune its performance, operate the service and calculate what it costs.</p>
+
+<p>We start at the point where running your own server is already an option. The choice between a cloud and your own site for a whole system is covered in <a href="https://fde.ragworld.org/#ch-14" target="_blank" rel="noreferrer">Chapter 14 of the textbook Forward Deployed Engineering</a>. That book opens in the language you last chose there.</p>
+
+<p>Training and fine-tuning, models for images and audio, and embedding models are outside the scope of the book. Finished adapters produced by fine-tuning are discussed in <a href="#ch-15">Chapter 15</a>, because the same server serves them.</p>
+
+<h3 id="s-0-2"><span class="num">0.2</span>The seven layers of the service</h3>
+<p>We divide a language model service into seven layers. A fault often shows in one layer and originates in another. The time to first token, for example, grows at the server, although the cause may be a new replica that the platform is slow to start, or a shortage of memory for the key-value (KV) cache, which keeps the keys and values of earlier tokens.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 388" role="img" aria-label="Requests from the workload pass through the model server to the model, which reads and writes the KV cache; the model and the cache sit on the accelerators, the platform starts the server and allocates cards, and security, tenants and cost surround every layer" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar0a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<g data-step="1" data-caption="The workload determines how many requests arrive and how long they are. The service levels determine how quickly they must be answered."><rect x="32" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/><text x="112" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">workload and</text><text x="112" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">service levels</text><text x="112" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 3, 11, 14, 15, 17</text></g>
+<g data-step="2" data-caption="The model server accepts requests, and its scheduler combines them into a batch for every step."><path d="M192,84 H248" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="220" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">requests</text><rect x="250" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="330" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">model server</text><text x="330" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">and scheduler</text><text x="330" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 1, 5–8, 11, 15</text></g>
+<g data-step="3" data-caption="The model computes the next token of every sequence. It reads the keys and values of earlier tokens from the KV cache."><path d="M410,84 H466" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="438" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">batch</text><rect x="468" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="548" y="95" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">model</text><text x="548" y="111" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 1, 2, 8–10</text><path d="M628,84 H684" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="656" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">write</text><path d="M686,114 H630" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="658" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">read</text><rect x="686" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="766" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">KV cache</text><text x="766" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">and memory</text><text x="766" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 2, 6, 7, 9, 11</text><path d="M468,114 H412" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="440" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">tokens</text><path d="M250,114 H194" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="222" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">tokens</text></g>
+<g data-step="4" data-caption="The computation runs on an accelerator, whose memory holds the weights and the cache. The network connects accelerators when one is not enough."><path d="M548,138 V184" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="556" y="165" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="start">compute</text><path d="M766,138 V184" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="758" y="165" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="end">storage</text><rect x="468" y="186" width="378" height="56" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="657" y="211" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">accelerators and network</text><text x="657" y="227" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 1, 4, 10, 12, 13</text></g>
+<g data-step="5" data-caption="The platform allocates cards, starts the server, changes the number of its copies and watches the metrics."><path d="M330,300 V140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="320" y="224" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="end">starts, monitors</text><path d="M657,300 V244" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="665" y="276" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="start">allocates cards</text><rect x="32" y="302" width="814" height="56" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="439" y="327" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">platform and operations</text><text x="439" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">ch. 3, 5, 12–14, 16</text></g>
+<g data-step="6" data-caption="Security, the division between tenants and cost concern every layer inside the frame."><rect x="12" y="12" width="856" height="364" rx="8" fill="none" stroke="var(--sG)" stroke-width="1.8" stroke-dasharray="6 5"/><text x="32" y="38" font-family="Inter,sans-serif" font-size="13" fill="currentColor">security, tenants, cost</text><text x="846" y="38" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="end">ch. 4, 15–17</text></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> One request touches all seven layers, so the cause of a slow answer may lie in any of them. The chapters that belong to a layer are listed under its name.</figcaption>
+</figure>
+
+<p>The indicator at the head of each chapter marks the layers it belongs to. The same colours stand for the layers in the diagrams. Other books in the series share the palette but give the colours their own meanings.</p>
+
+<h3 id="s-0-3"><span class="num">0.3</span>Three levels of detail</h3>
+<p>The book can be read at three levels of detail. The switch in the bar at the top of the page selects the level, and each level adds text to the one before it.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Level</th><th>What it shows</th></tr></thead>
+<tbody>
+<tr><th scope="row">Overview</th><td>definitions, mechanisms, diagrams, considered solutions, chapter summaries</td></tr>
+<tr><th scope="row">Standard</th><td>also the naive solutions, notes on the lines of the listings, and self-check questions</td></tr>
+<tr><th scope="row">Full</th><td>also the “In depth” sections, with the internals of the mechanisms and the less obvious cases</td></tr>
+</tbody>
+</table></div>
+
+<p>The text at each level is complete and never refers to a hidden passage. If a link leads to a more detailed passage, its chapter opens in full and your chosen level stays as it was.</p>
+
+<h3 id="s-0-4"><span class="num">0.4</span>Where the numbers come from</h3>
+<p>Every performance number in the book carries a visible mark. The mark tells you whether we obtained the number ourselves, found it in a source or calculated it.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Mark</th><th>Origin</th><th>What the build checks</th></tr></thead>
+<tbody>
+<tr><th scope="row">measured</th><td>an experiment on our laptop</td><td>agreement with the raw results kept in the repository</td></tr>
+<tr><th scope="row">cited</th><td>documentation, a paper or a report</td><td>that the source, its date and the number itself are on record</td></tr>
+<tr><th scope="row">computed</th><td>a listing in this book</td><td>agreement with what the listing prints when it is executed</td></tr>
+<tr><th scope="row">required</th><td>the file of a fictional customer</td><td>that the number appears in the file</td></tr>
+</tbody>
+</table></div>
+
+<p>Our own measurements concern one model, Qwen3 8B, on one laptop with an Apple M3 Max processor. We ran nothing on server accelerators, so their speed in this book is always taken from a source or calculated. The conditions of the measurements are listed in <a href="#app-f">Appendix F</a>.</p>
+
+<p>A calculation shows how a model of the system behaves under stated assumptions. A running server will not exceed the speed limit derived from memory bandwidth, but it may be considerably slower. A calculation therefore helps to rule out unsuitable options, while the final decision needs a test with your own load. <a href="#ch-3">Chapter 3</a> describes how to run one. Six chapters contain exercises that you can do on a laptop. We have not done them ourselves, so we give no results.</p>
+
+<p>Server versions, options and card characteristics were checked against documentation, source code or papers in December 2026. The source stands beside the claim, and <a href="#app-e">Appendix E</a> holds the full list.</p>
+
+<h3 id="s-0-5"><span class="num">0.5</span>The listings and how they are checked</h3>
+<p>The book has 82 listings, of which 66 are Python programs and 16 are configurations. The two groups are checked differently.</p>
+
+<p>The programs use only the standard library of Python 3.13 or later. They need no network, no accelerator and no model. When the book is checked, every program is executed and compares its own results with the claims in the text. Among them are simulators of the scheduler and calculations of memory and cost.</p>
+
+<p>The commands that start servers, the Kubernetes manifests and the other configurations are not run at build time, and a note beneath each says so. We check their syntax, their agreement with the schema and the presence of every option in the server version the book describes. This is no substitute for running them. Try a configuration in a test environment before you take it into production.</p>
+
+<p>A chapter begins with a naive solution and shows the conditions under which it fails. The considered solution and an account of the difference stand beside it. The mistakes from all chapters are collected in <a href="#app-d">Appendix D</a>.</p>
+
+<h3 id="s-0-6"><span class="num">0.6</span>How to read the book</h3>
+<p>Everyone needs Chapters 1 and 2, because the others rely on their calculations of speed and memory. After that the order depends on your task.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Task</th><th>Chapters after 1 and 2</th></tr></thead>
+<tbody>
+<tr><th scope="row">choose a card and start one server</th><td>3, 4, 5, 9</td></tr>
+<tr><th scope="row">make a running server faster</th><td>3, 6, 7, 8, 9</td></tr>
+<tr><th scope="row">serve a model on several cards or nodes</th><td>6, 7, 10, 11, 12</td></tr>
+<tr><th scope="row">operate the service</th><td>3, 12, 13, 14, 16</td></tr>
+<tr><th scope="row">share a fleet between departments</th><td>6, 14, 15, 17</td></tr>
+<tr><th scope="row">decide whether you need your own server</th><td>3, 4, 17</td></tr>
+</tbody>
+</table></div>
+
+<p>Each chapter solves a problem for one of four fictional customers. Meridian runs clinics, Transkontinent is a logistics company, Orion is a telecom operator and Helix makes hydraulic assemblies. Their requirements are listed in <a href="#app-g">Appendix G</a>.</p>
+
+<p>For reference there are <a href="#app-a">Appendix A</a> with the options and metrics of the servers, the <a href="#app-b">accelerator memory calculator</a> and the <a href="#app-c">glossary</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A number is marked “computed”. Can you promise a customer that speed?</summary>
+<div class="ans"><p>No. The number was obtained under stated assumptions. The server will not exceed the limit set by memory bandwidth, and only a test with your own load shows its actual speed.</p></div>
+</details>
+<details>
+<summary>A Kubernetes manifest passed the checks when the book was built. What remains to be done before production?</summary>
+<div class="ans"><p>Apply it in a test environment. The build checks the syntax, the schema and the names of the options, but it starts neither a cluster nor a model server.</p></div>
+</details>
+<details>
+<summary>The time to first token has grown. Why is it not enough to examine the model server alone?</summary>
+<div class="ans"><p>The cause may lie in another layer. A queue also grows when memory for the KV cache runs short, when the load surges and when a new replica is slow to start.</p></div>
+</details>
+</div>
+<div class="recap">
+<p class="eyebrow">Introduction takeaways</p>
+<ul>
+<li>The service has seven layers, and the cause of a fault may lie in any of them.</li>
+<li>The Overview level is a complete text, and the Standard and Full levels add to it.</li>
+<li>The mark on a number separates a measurement from a citation, a calculation and a customer requirement.</li>
+<li>The Python programs were executed when the book was checked, while the configurations were checked without being run.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#ch-1" data-secref="1">Chapter 1: the path of a request</a>
+<a href="#app-f" data-secref="F">Appendix F: register of measurements</a>
+<a href="#app-g" data-secref="G">Appendix G: customer files</a>
+</p>
+</div>
+</section>

@@ -1,0 +1,492 @@
+<!-- ────────────────────────── ГЛАВА 2 ────────────────────────── -->
+<section class="chapter" id="ch-2">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава вторая</p>
+    <span class="strata" role="img" aria-label="Слои B и D: модель, KV-кэш и память">
+      <i></i><i data-s="B"></i><i></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-2"><span class="num">2</span>Память модели: веса, KV-кэш, архитектура внимания</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>назвать четыре части, из которых складывается занятая память ускорителя;</li>
+<li>рассчитать память под ключи и значения по полям config.json;</li>
+<li>объяснить, как архитектура внимания меняет этот расчёт;</li>
+<li>определить, сколько последовательностей карта обслуживает одновременно;</li>
+<li>сверить расчёт с работающим сервером и задать параметры памяти vLLM.</li>
+</ul>
+</div>
+
+<h3 id="s-2-1"><span class="num">2.1</span>Задача: узел изолированного завода Helix</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Досье CF6 · Helix Manufacturing</a></span>
+  <span class="tag">2 карты по 24 ГиБ</span>
+  <span class="tag">Qwen3 8B</span>
+  <span class="tag">без внешней сети</span>
+  <span>производитель гидравлических узлов</span>
+</div>
+
+<p>На каждом из трёх изолированных заводов Helix работает один узел с двумя картами по 24 ГиБ. На обеих картах запущены независимые копии модели Qwen3 8B, поэтому при отказе одной карты запросы принимает другая. Модель объясняет оператору, почему система контроля забраковала деталь. Ответ должен начать появляться на терминале быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data>.</p>
+
+<p>Добавить третью карту трудно, потому что шкаф на линии рассчитан на <data data-kind="required" data-ref="CF6">1,5 кВт</data> для всего оборудования. Поэтому мы исходим из имеющейся памяти и отвечаем на три вопроса: помещается ли модель в карту, сколько запросов карта обслуживает одновременно и какими параметрами сервера закрепить это число.</p>
+
+<p>Предварительный ответ уже получен в <a href="https://fde.ragworld.org/#s-14-6" target="_blank" rel="noreferrer">разделе 14.6 учебника Forward Deployed Engineering</a>: 12 последовательностей по 8 000 токенов при условном резерве памяти. Здесь мы уточняем его. Мы берём точное число параметров модели и среднюю длину запроса Helix, 3 500 токенов, из которых 3 200 приходятся на вход и 300 на ответ. Затем мы сверяем формулу с памятью, которую выделил работающий сервер.</p>
+
+<h3 id="s-2-2"><span class="num">2.2</span>Из чего складывается занятая память</h3>
+
+<dl class="def">
+<dt>Веса <span class="en">(weights)</span></dt>
+<dd>Числа, полученные при обучении модели. Сервер загружает их один раз, и их объём не зависит от нагрузки. Он равен числу параметров, умноженному на число байт на параметр.</dd>
+<dt>Последовательность <span class="en">(sequence)</span></dt>
+<dd>Токены одного запроса вместе с уже порождёнными токенами ответа. Сервер продолжает много последовательностей одновременно, по одному токену каждой за шаг.</dd>
+<dt>KV-кэш <span class="en">(key-value cache)</span></dt>
+<dd>Ключи (keys) и значения (values), которые слои внимания вычислили для прежних токенов последовательности. При порождении следующего токена сервер читает их из памяти вместо повторного вычисления.</dd>
+<dt>Резерв памяти <span class="en">(reserve)</span></dt>
+<dd>Часть памяти карты, которую сервер намеренно оставляет свободной, чтобы кратковременный рост буферов не привёл к отказу.</dd>
+</dl>
+
+<p>Память ускорителя занимают веса, KV-кэш, рабочие буферы и резерв. Рабочие буферы содержат активации текущего шага, скомпилированные графы и контекст драйвера. Веса и буферы сервер занимает при запуске, поэтому число одновременных запросов зависит от остатка, отданного под кэш.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="capacity">
+<svg viewBox="0 0 880 266" role="img" aria-label="Две полосы показывают, как память карты на 24 ГиБ делится между весами, рабочими буферами, KV-кэшем и резервом: при весах BF16 под кэш остаётся 5,32 ГиБ, при весах FP8 остаётся 11,79 ГиБ" xmlns="http://www.w3.org/2000/svg">
+  <text x="126" y="79" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">веса BF16</text>
+  <rect x="140" y="46" width="457.8" height="56" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <text x="368.9" y="79" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">веса 15,26 ГиБ</text>
+  <rect x="597.8" y="46" width="45" height="56" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="642.8" y="46" width="159.6" height="56" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/>
+  <rect x="645.3" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="659.802" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="674.304" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="688.806" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="703.308" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="717.81" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="732.312" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="746.814" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="761.316" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="775.818" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="790.32" y="56" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="802.4" y="46" width="57.6" height="56" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="620.3" y="36" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">буферы</text>
+  <text x="831.2" y="36" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">резерв</text>
+  <text x="722.6" y="120" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">кэш 5,32 ГиБ, 11 запросов</text>
+  <text x="126" y="179" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">веса FP8</text>
+  <rect x="140" y="146" width="263.7" height="56" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <text x="271.85" y="179" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">веса 8,79 ГиБ</text>
+  <rect x="403.7" y="146" width="45" height="56" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="448.7" y="146" width="353.7" height="56" rx="3" fill="none" stroke="var(--sD)" stroke-width="1.8"/>
+  <rect x="451.2" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="465.702" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="480.204" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="494.706" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="509.208" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="523.71" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="538.212" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="552.714" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="567.216" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="581.718" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="596.22" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="610.721" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="625.223" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="639.725" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="654.227" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="668.729" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="683.231" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="697.733" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="712.235" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="726.737" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="741.239" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="755.741" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="770.243" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="784.745" y="156" width="9.50195" height="36" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="802.4" y="146" width="57.6" height="56" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="426.2" y="136" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">буферы</text>
+  <text x="831.2" y="136" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">резерв</text>
+  <text x="625.55" y="220" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">кэш 11,79 ГиБ, 24 запроса</text>
+  <text x="500" y="252" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">одна ячейка кэша вмещает запрос на 3 500 токенов</text>
+  <text x="140" y="252" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <text x="860" y="252" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">24 ГиБ</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Веса в формате FP8 (восьмибитный формат с плавающей точкой) освобождают под кэш вдвое больше места, поэтому карта принимает 24 последовательности вместо 11. Рабочие буферы и резерв в обоих случаях одинаковы.</figcaption>
+</figure>
+
+<p>Размеры памяти мы указываем в двоичных единицах: 1 ГиБ равен 2³⁰ байт, а 1 ГБ равен 10⁹ байт. Разница составляет около 7 %. Файл весов Qwen3 8B размером 16,4 ГБ занимает в памяти карты <data data-kind="computed" data-ref="kv_memory">15,3 ГиБ</data>, а карта, у которой указано «24 ГБ» в десятичных единицах, на 1,6 ГиБ меньше карты на 24 ГиБ. Для Helix эта разница равна памяти, которую занимают три запроса.</p>
+
+<h3 id="s-2-3"><span class="num">2.3</span>Расчёт KV-кэша</h3>
+
+<p>Каждый слой внимания хранит для каждого токена один ключ и одно значение на каждую KV-голову. Отсюда следует объём кэша на токен: 2 × число KV-голов × размер головы × число слоёв × число байт на значение. Все множители, кроме последнего, записаны в файле config.json модели, а последний определяется типом данных кэша.</p>
+
+<p>У Qwen3 8B 36 слоёв, 8 KV-голов размером 128, и значения хранятся в 16 битах.<a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a> Произведение равно 147 456 байт, то есть <data data-kind="computed" data-ref="kv_memory">144 КиБ</data> на токен. Запрос Helix длиной 3 500 токенов занимает около половины гибибайта, а двенадцать запросов по 8 000 токенов занимают <data data-kind="computed" data-ref="kv_memory">13,2 ГиБ</data>. Это больше, чем остаётся в памяти карты после загрузки весов в 16 битах.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы рассчитать память">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="0">
+      <figcaption><span class="file">naive_memory.py</span></figcaption>
+      <pre><code>"""Наивный расчёт: веса сравниваются с памятью карты."""
+CARD_GIB = 24
+PARAMETERS = 8_190_735_360            # Qwen3 8B
+
+
+def fits(parameters: int, bits: int) -&gt; bool:
+    weights = parameters * bits / 8 / 2**30
+    print(f"веса {weights:.1f} ГиБ, карта {CARD_GIB} ГиБ, свободно {CARD_GIB - weights:.1f} ГиБ")
+    return weights &lt; CARD_GIB
+
+
+if __name__ == "__main__":
+    assert fits(PARAMETERS, bits=16)  # о числе одновременных запросов проверка не говорит ничего</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">kv_memory.py</span></figcaption>
+      <pre><code>"""Веса и KV-кэш модели Qwen3 8B при разном числе последовательностей."""
+from dataclasses import dataclass
+
+KIB, GIB = 2**10, 2**30
+
+
+@dataclass(frozen=True)
+class Shape:
+    """Поля config.json, от которых зависит размер кэша."""
+    layers: int                       # num_hidden_layers
+    kv_heads: int                     # num_key_value_heads
+    head_dim: int                     # head_dim
+
+
+def bytes_per_token(shape: Shape, bits: int = 16) -&gt; int:
+    """Ключ и значение каждой KV-головы в каждом слое."""
+    return 2 * shape.kv_heads * shape.head_dim * shape.layers * bits // 8
+
+
+def cache_gib(shape: Shape, tokens: int, sequences: int = 1, bits: int = 16) -&gt; float:
+    return bytes_per_token(shape, bits) * tokens * sequences / GIB
+
+
+if __name__ == "__main__":
+    qwen = Shape(layers=36, kv_heads=8, head_dim=128)
+    weights = 8_190_735_360 * 16 / 8 / GIB
+    print(f"на токен {bytes_per_token(qwen) / KIB:.0f} КиБ, веса {weights:.1f} ГиБ")
+    for tokens in (3_500, 8_000, 32_768):
+        row = [f"{cache_gib(qwen, tokens, n):.1f}" for n in (1, 12, 24)]
+        print(f"{tokens} токенов: " + ", ".join(row) + " ГиБ")
+    for tokens in (1_280, 4_352, 8_448, 16_640, 32_256):  # размеры кэша из замера в разделе 2.6
+        print(f"буфер на {tokens} токенов: {bytes_per_token(qwen) * tokens / 2**20:.0f} МиБ")
+    assert bytes_per_token(qwen) == 147_456
+    assert cache_gib(qwen, 32_768) == 4.5
+    assert cache_gib(qwen, 8_000, 12) + weights &gt; 24      # двенадцать запросов не помещаются в карту</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="kv_heads: int">строка 11</span><p>В формулу входит число KV-голов. У Qwen3 8B оно вчетверо меньше числа голов запроса, и это уменьшает кэш вчетверо.</p></div>
+        <div><span class="at" data-anchor="return 2 * shape.kv_heads">строка 17</span><p>Множитель 2 учитывает ключ и значение. Целочисленное деление на 8 переводит биты в байты.</p></div>
+        <div><span class="at" data-anchor="assert cache_gib(qwen, 8_000, 12)">строка 35</span><p>Проверка фиксирует вывод раздела: веса в 16 битах и двенадцать длинных запросов вместе превышают память карты.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивный расчёт сравнивает с памятью карты только веса. Он показывает <data data-kind="computed" data-ref="naive_memory">8,7 ГиБ</data> свободной памяти и создаёт впечатление, что запас велик. Продуманный расчёт добавляет к весам кэш и показывает, что этого остатка не хватает на двенадцать запросов по 8 000 токенов.</p>
+    <p>Сервер с такой конфигурацией запустится. vLLM займёт под кэш всю оставшуюся память, а лишние запросы поставит в очередь. Поэтому ошибка расчёта проявляется под нагрузкой, в виде растущего времени до первого токена.</p>
+  </div>
+</div>
+
+<div class="warn"><b>Типичная ошибка</b>Вычислять размер головы как частное hidden_size и num_attention_heads, когда в config.json есть поле head_dim. У Qwen3 8B оба способа дают 128. У Gemma 4 31B частное равно 168, а поле содержит 256, поэтому расчёт по частному занижает кэш слоя на треть.</div>
+
+<h3 id="s-2-4"><span class="num">2.4</span>Архитектуры внимания: что хранит каждый слой</h3>
+
+<p>Формула предыдущего раздела верна для моделей, у которых все слои хранят ключи и значения всех токенов. Разработчики новых моделей уменьшают кэш тремя способами: хранят меньше чисел на токен, хранят меньше токенов или оставляют кэш только части слоёв.</p>
+
+<dl class="def">
+<dt>Внимание с группировкой запросов <span class="en">(grouped-query attention, GQA)</span></dt>
+<dd>Несколько голов запроса используют одну пару ключа и значения.<a class="src" data-source="gqa" href="https://arxiv.org/abs/2305.13245" target="_blank" rel="noreferrer">Ainslie et al., GQA, 2023</a> Кэш уменьшается во столько раз, во сколько KV-голов меньше, чем голов запроса.</dd>
+<dt>Скользящее окно <span class="en">(sliding window)</span></dt>
+<dd>Слой обращается только к последним токенам, число которых задано размером окна. Когда окно заполнено, кэш такого слоя перестаёт расти.</dd>
+<dt>Внимание с латентным вектором <span class="en">(multi-head latent attention, MLA)</span></dt>
+<dd>Слой хранит один сжатый вектор на токен и небольшую часть ключа, в которой закодирована позиция. Ключи и значения всех голов он восстанавливает из этого вектора.<a class="src" data-source="deepseek-v2" href="https://arxiv.org/abs/2405.04434" target="_blank" rel="noreferrer">DeepSeek-V2, 2024</a></dd>
+<dt>Гибридная модель <span class="en">(hybrid model)</span></dt>
+<dd>Часть слоёв использует обычное внимание, а остальные обновляют состояние постоянного размера.<a class="src" data-source="gated-delta" href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noreferrer">Yang et al., Gated Delta Networks, 2024</a> С каждым токеном растёт только кэш слоёв первого вида.</dd>
+</dl>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="attention_variants">
+<svg viewBox="0 0 880 320" role="img" aria-label="Четыре сетки со слоями по вертикали и токенами по горизонтали: при GQA заполнены все ячейки, при скользящем окне слои с окном хранят только последние токены, при MLA все ячейки заполнены, но тоньше, в гибридной модели ячейки хранит каждый четвёртый слой" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar2b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <g data-step="1" data-caption="Каждый слой хранит ключ и значение каждого токена. Голов KV меньше, чем голов запроса, поэтому ячейка меньше, чем при полном наборе голов."><text x="44" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">GQA</text><text x="44" y="46" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">Qwen3 8B</text><rect x="44" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="44" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="56" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="68" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="80" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="92" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="104" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="116" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="128" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="140" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="152" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="164" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="176" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><text x="44" y="258" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">144 КиБ на токен</text><text x="44" y="276" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш растёт во всех слоях</text></g>
+  <g data-step="2" data-caption="Пять слоёв из шести хранят только токены внутри окна. Шестой слой хранит все токены, поэтому на длинном запросе растёт только его кэш."><text x="256" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Скользящее окно</text><text x="256" y="46" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">Gemma 4 31B</text><rect x="256.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="76" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="96" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="116" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="136.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="156" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="268" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="280" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="292" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="304" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="316" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="328" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="340" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="352" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="364" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="176" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="196" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="256.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="268.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="280.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="292.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="304.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="316.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="328.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="340.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="352.75" y="216.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="364" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="376" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="388" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><text x="256" y="258" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">880 КиБ на первый токен</text><text x="256" y="276" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">80 КиБ после заполнения окна</text></g>
+  <g data-step="3" data-caption="Ячейки заполнены во всех слоях, но в каждой лежит один сжатый вектор, из которого слой восстанавливает ключи и значения всех голов."><text x="468" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">MLA</text><text x="468" y="46" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">DeepSeek V3</text><rect x="468" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="80" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="100" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="120" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="140" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="160" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="180" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="200" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="468" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="480" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="492" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="504" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="516" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="528" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="540" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="552" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="564" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="576" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="588" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><rect x="600" y="220" width="10" height="6" rx="2" fill="var(--sD)" opacity=".85"/><text x="468" y="258" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">68,625 КиБ на токен</text><text x="468" y="276" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">один вектор вместо пары</text></g>
+  <g data-step="4" data-caption="Ячейки растут только в каждом четвёртом слое. Остальные слои обновляют состояние, размер которого не зависит от числа токенов."><text x="680" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Гибридная модель</text><text x="680" y="46" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">Qwen3-Next 80B</text><rect x="680.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="76.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="77" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="96.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="97" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="116.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="117" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="692" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="704" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="716" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="728" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="740" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="752" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="764" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="776" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="788" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="800" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="812" y="136" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="680.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="156.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="157" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="176.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="177" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="692.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="704.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="716.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="728.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="740.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="752.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="764.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="776.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="788.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="800.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="812.75" y="196.75" width="8.5" height="12.5" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1"/><rect x="828" y="197" width="12" height="12" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.5"/><rect x="680" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="692" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="704" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="716" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="728" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="740" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="752" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="764" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="776" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="788" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="800" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><rect x="812" y="216" width="10" height="14" rx="2" fill="var(--sD)" opacity=".85"/><text x="680" y="258" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">24 КиБ на токен</text><text x="680" y="276" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">остальные хранят состояние</text></g>
+  <line x1="24" y1="76" x2="24" y2="230" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar2b)"/>
+  <text x="14" y="66" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">слои</text>
+  <line x1="44" y1="302" x2="186" y2="302" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar2b)"/>
+  <text x="196" y="306" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">токены последовательности</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Архитектура определяет, какие ячейки сетки «слой × токен» занимают память. GQA и MLA уменьшают каждую ячейку, скользящее окно освобождает ячейки старых токенов, а гибридная модель хранит ячейки только в части слоёв.</figcaption>
+</figure>
+
+<p>Таблица сравнивает пять моделей при кэше в 16 битах. Столбец «На токен» относится к началу запроса, «После окна» относится к токенам, которые поступают после заполнения окна, а два последних столбца дают кэш целого запроса. DeepSeek V3.2 хранит ещё и индекс разреженного внимания, который разобран в <a href="#s-2-8" data-secref="2.8">разделе 2.8</a>. В Qwen3-Next 80B ключи и значения хранит каждый четвёртый слой.</p>
+
+<div class="tw" data-kind="computed" data-ref="attention_variants"><table>
+<thead><tr><th>Модель</th><th>Архитектура</th><th>На токен</th><th>После окна</th><th>3 500 токенов</th><th>32 768 токенов</th></tr></thead>
+<tbody>
+<tr><th scope="row">Qwen3 8B</th><td>GQA</td><td>144 КиБ</td><td>144 КиБ</td><td>0,48 ГиБ</td><td>4,50 ГиБ</td></tr>
+<tr><th scope="row">Gemma 4 31B</th><td>GQA и окно</td><td>880 КиБ</td><td>80 КиБ</td><td>1,05 ГиБ</td><td>3,28 ГиБ</td></tr>
+<tr><th scope="row">DeepSeek V3</th><td>MLA</td><td>68,625 КиБ</td><td>68,625 КиБ</td><td>0,23 ГиБ</td><td>2,14 ГиБ</td></tr>
+<tr><th scope="row">DeepSeek V3.2</th><td>MLA и индекс</td><td>83,875 КиБ</td><td>83,875 КиБ</td><td>0,28 ГиБ</td><td>2,62 ГиБ</td></tr>
+<tr><th scope="row">Qwen3-Next 80B</th><td>гибридная</td><td>24 КиБ</td><td>24 КиБ</td><td>0,08 ГиБ</td><td>0,75 ГиБ</td></tr>
+</tbody></table></div>
+
+<p>Число параметров не позволяет судить о размере кэша. Самый большой кэш на длинном запросе занимает самая маленькая модель таблицы. У DeepSeek V3 параметров более чем в 80 раз больше, а кэш вдвое меньше. Поэтому при выборе модели кэш рассчитывают по её config.json.</p>
+
+<p>Для моделей со скользящим окном важна и длина запроса. На 3 500 токенах кэш Gemma 4 31B вдвое больше, чем у Qwen3 8B, потому что каждый токен внутри окна занимает место во всех 60 слоях. На 32 768 токенах он уже меньше, потому что после заполнения окна растёт кэш только десяти слоёв. Такая модель выгодна при длинных запросах, а нагрузке Helix с её короткими запросами окно не помогает.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">attention_variants.py</span></figcaption>
+  <pre><code>"""Сколько значений хранит модель при разных архитектурах внимания."""
+from dataclasses import dataclass
+from typing import Any
+
+KIB, GIB = 2**10, 2**30
+
+
+@dataclass(frozen=True)
+class Group:
+    """Слои с одинаковым кэшем."""
+    layers: int
+    elements: int                     # значений на токен в одном слое
+    window: int | None = None         # сколько последних токенов хранится, None хранит все
+
+
+def groups(config: dict[str, Any]) -&gt; list[Group]:
+    """Разобрать поля config.json на группы слоёв."""
+    layers = config["num_hidden_layers"]
+    if "kv_lora_rank" in config:                         # MLA, при DSA добавляется ключ индекса
+        latent = config["kv_lora_rank"] + config["qk_rope_head_dim"] + config.get("index_head_dim", 0)
+        return [Group(layers, latent)]
+    head = config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"]
+    elements = 2 * config["num_key_value_heads"] * head
+    if "full_attention_interval" in config:              # остальные слои хранят состояние постоянного размера
+        return [Group(layers // config["full_attention_interval"], elements)]
+    sliding = config.get("layer_types", []).count("sliding_attention")
+    if not sliding:
+        return [Group(layers, elements)]
+    full = 2 * config.get("num_global_key_value_heads", config["num_key_value_heads"]) * config.get("global_head_dim", head)
+    return [Group(layers - sliding, full), Group(sliding, elements, config["sliding_window"])]
+
+
+def elements_stored(parts: list[Group], tokens: int) -&gt; int:
+    return sum(g.layers * g.elements * min(tokens, g.window or tokens) for g in parts)
+
+
+CONFIGS: dict[str, dict[str, Any]] = {
+    "Qwen3 8B": {"num_hidden_layers": 36, "num_key_value_heads": 8, "head_dim": 128},
+    "Gemma 4 31B": {"num_hidden_layers": 60, "num_key_value_heads": 16, "head_dim": 256,
+                    "num_global_key_value_heads": 4, "global_head_dim": 512, "sliding_window": 1024,
+                    "layer_types": (["sliding_attention"] * 5 + ["full_attention"]) * 10},
+    "DeepSeek V3": {"num_hidden_layers": 61, "kv_lora_rank": 512, "qk_rope_head_dim": 64},
+    "DeepSeek V3.2": {"num_hidden_layers": 61, "kv_lora_rank": 512, "qk_rope_head_dim": 64, "index_head_dim": 128},
+    "Qwen3-Next 80B": {"num_hidden_layers": 48, "num_key_value_heads": 2, "head_dim": 256, "full_attention_interval": 4},
+}
+
+if __name__ == "__main__":
+    size = {}
+    for name, config in CONFIGS.items():
+        parts = groups(config)
+        short, size[name] = (elements_stored(parts, n) * 2 / GIB for n in (3_500, 32_768))
+        last = (elements_stored(parts, 32_768) - elements_stored(parts, 32_767)) * 2 / KIB
+        print(f"{name}: первый токен {elements_stored(parts, 1) * 2 / KIB:g} КиБ, "
+              f"токен 32 768 добавляет {last:g} КиБ; "
+              f"всего {short:.2f} ГиБ на 3 500 токенов и {size[name]:.2f} ГиБ на 32 768")
+    assert size["Gemma 4 31B"] &lt; size["Qwen3 8B"]        # модель вчетверо больше, а кэш меньше</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="latent = config">строка 20</span><p>При MLA ключ и значение не разделены, поэтому множителя 2 нет. У DeepSeek V3 на токен приходится 512 + 64 числа в каждом слое.</p></div>
+    <div><span class="at" data-anchor="head = config.get">строка 22</span><p>Поле head_dim имеет приоритет перед частным. Частное используется, только если поля нет.</p></div>
+    <div><span class="at" data-anchor="config[&quot;full_attention_interval&quot;], elements">строка 25</span><p>Состояние остальных слоёв постоянно и в расчёт роста не входит. У Qwen3-Next оно прибавляет десятки мебибайт на последовательность.</p></div>
+    <div><span class="at" data-anchor="min(tokens, g.window or tokens)">строка 34</span><p>Слой с окном хранит не больше window токенов, слой без окна хранит все.</p></div>
+  </div>
+</figure>
+
+<p>Тот же расчёт для двенадцати моделей выполняет <a href="#app-b" data-secref="B">калькулятор в приложении B</a>. Он принимает и содержимое config.json другой модели.</p>
+
+<h3 id="s-2-5"><span class="num">2.5</span>Сколько последовательностей помещается</h3>
+
+<p>Число последовательностей равно памяти под кэш, делённой на кэш одной последовательности. Память под кэш остаётся после вычитания весов, рабочих буферов и резерва. До первого запуска размер буферов неизвестен, поэтому мы принимаем для них 1,5 ГиБ, а серверу отдаём долю памяти карты, равную 0,92. Такую долю берёт vLLM, когда не измеряет свободную память, а оценивает её.<a class="src" data-source="vllm-cache-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/cache.py</a></p>
+
+<p>Веса сравниваем в двух форматах. BF16 (bfloat16) хранит параметр в 16 битах, FP8 хранит его в 8 битах. В опубликованном файле Qwen3 8B FP8 часть параметров, 1,245 млрд из 8,191 млрд, оставлена в BF16.<a class="src" data-source="qwen3-8b-fp8" href="https://huggingface.co/Qwen/Qwen3-8B-FP8" target="_blank" rel="noreferrer">Qwen3-8B-FP8, метаданные файла весов</a> Поэтому в среднем на параметр приходится 9,2 бита, и веса занимают <data data-kind="computed" data-ref="capacity">8,79 ГиБ</data>. Расчёт по 8 битам дал бы 7,6 ГиБ и завысил бы память под кэш больше чем на гибибайт.</p>
+
+<div class="tw" data-kind="computed" data-ref="capacity"><table>
+<thead><tr><th>Веса и кэш</th><th>Память под кэш</th><th>По 3 500 токенов</th><th>По 8 000 токенов</th><th>По 32 768 токенов</th></tr></thead>
+<tbody>
+<tr><th scope="row">веса BF16, кэш 16 бит</th><td>5,32 ГиБ</td><td>11</td><td>4</td><td>1</td></tr>
+<tr><th scope="row">веса BF16, кэш 8 бит</th><td>5,32 ГиБ</td><td>22</td><td>9</td><td>2</td></tr>
+<tr><th scope="row">веса FP8, кэш 16 бит</th><td>11,79 ГиБ</td><td>24</td><td>10</td><td>2</td></tr>
+<tr><th scope="row">веса FP8, кэш 8 бит</th><td>11,79 ГиБ</td><td>48</td><td>21</td><td>5</td></tr>
+</tbody></table></div>
+
+<p>Для Helix мы выбираем веса FP8 и кэш в 16 битах. Переход на FP8 увеличивает число запросов средней длины с 11 до 24. Восьмибитный кэш удвоил бы его ещё раз, но каждое такое сжатие может ухудшить ответы, поэтому его включают после проверки качества из <a href="#ch-9" data-secref="9">главы 9</a>. При запросах по 8 000 токенов карта принимает 10 последовательностей. Предварительный расчёт давал 12, потому что исходил из округлённой модели, у которой все веса восьмибитные, а слоёв 32.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">capacity.py</span></figcaption>
+  <pre><code>"""Сколько последовательностей помещается в карту узла Helix."""
+from dataclasses import dataclass
+
+GIB = 2**30
+BLOCK = 64                            # токенов в блоке кэша vLLM 0.36.0, блок выделяется целиком
+
+
+@dataclass(frozen=True)
+class Card:
+    memory_gib: float
+    share: float                      # доля памяти, доступная серверу
+    buffers_gib: float                # графы, активации, контекст драйвера
+
+    def for_cache(self, weights: float) -&gt; float:
+        """Байты, которые остаются под кэш."""
+        return (self.memory_gib * self.share - self.buffers_gib) * GIB - weights
+
+
+def sequences(card: Card, weights: float, bytes_per_token: float, tokens: int) -&gt; int:
+    blocks = -(-tokens // BLOCK)
+    return max(0, int(card.for_cache(weights) // (blocks * BLOCK * bytes_per_token)))
+
+
+# Байты весов Qwen3 8B. В файле FP8 1,245 млрд параметров сохранены в BF16.
+WEIGHTS = {"BF16": 8_190_735_360 * 2.0, "FP8": 1_244_967_936 * 2.0 + 6_945_767_424}
+
+if __name__ == "__main__":
+    card = Card(memory_gib=24, share=0.92, buffers_gib=1.5)
+    result = {}
+    for precision, weights in WEIGHTS.items():
+        print(f"{precision}: веса {weights / GIB:.2f} ГиБ, под кэш {card.for_cache(weights) / GIB:.2f} ГиБ")
+        for cache_bits in (16, 8):
+            per_token = 147_456 * cache_bits / 16
+            row = [sequences(card, weights, per_token, tokens) for tokens in (3_500, 8_000, 32_768)]
+            result[precision, cache_bits] = row
+            print(f"  кэш {cache_bits} бит: " + ", ".join(map(str, row)))
+    assert result["FP8", 16][1] &gt; 2 * result["BF16", 16][1]
+    longest = sequences(card, WEIGHTS["FP8"], 147_456, 8_192)
+    print(f"FP8, кэш 16 бит, по 8 192 токена: {longest}")
+    assert sequences(card, 30e9, 147_456, 3_500) == 0     # веса не поместились</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="BLOCK = 64">строка 5</span><p>Сервер выделяет кэш блоками. Запрос на 3 500 токенов занимает 55 блоков, то есть место для 3 520 токенов.</p></div>
+    <div><span class="at" data-anchor="self.memory_gib * self.share">строка 16</span><p>Доля относится ко всей памяти карты, поэтому веса и буферы вычитаются после умножения на неё.</p></div>
+    <div><span class="at" data-anchor="WEIGHTS = {">строка 25</span><p>Для FP8 байты складываются из двух частей, поскольку файл содержит тензоры двух типов.</p></div>
+  </div>
+</figure>
+
+<p>Полученное число ограничивает память и ничего не говорит о скорости. Успеет ли карта отвечать двадцати четырём операторам за требуемое время, зависит от частоты запросов и от пропускной способности памяти. Эти вопросы рассмотрены в <a href="#s-1-4" data-secref="1.4">разделе 1.4</a> и в <a href="#ch-3" data-secref="3">главе 3</a>.</p>
+
+<h3 id="s-2-6"><span class="num">2.6</span>Проверка расчёта на работающем сервере</h3>
+
+<p>Мы сверили формулу с памятью, которую выделяет llama.cpp.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, сборка b13793</a> Модель Qwen3 8B исполнялась на ноутбуке с Apple M3 Max, кэш хранился в 16 битах. Замер выполнила программа llama-bench из того же набора, что и сервер llama-server. С параметром <code>--verbose</code> она при загрузке модели печатает размер каждого буфера.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Размер кэша в токенах</th><th>Буфер кэша, замер</th><th>Формула, расчёт</th><th>Рабочие буферы, замер</th></tr></thead>
+<tbody>
+<tr><th scope="row">1 280</th><td data-kind="measured" data-ref="m1:q4-1024-kv-mib">180 МиБ</td><td data-kind="computed" data-ref="kv_memory">180 МиБ</td><td data-kind="measured" data-ref="m1:q4-1024-compute-mib">346 МиБ</td></tr>
+<tr><th scope="row">8 448</th><td data-kind="measured" data-ref="m1:q4-8192-kv-mib">1 188 МиБ</td><td data-kind="computed" data-ref="kv_memory">1 188 МиБ</td><td data-kind="measured" data-ref="m1:q4-8192-compute-mib">353 МиБ</td></tr>
+<tr><th scope="row">32 256</th><td data-kind="measured" data-ref="m1:q4-32000-kv-mib">4 536 МиБ</td><td data-kind="computed" data-ref="kv_memory">4 536 МиБ</td><td data-kind="measured" data-ref="m1:q4-32000-compute-mib">376 МиБ</td></tr>
+</tbody></table></div>
+
+<p>Измеренный буфер кэша совпал с формулой при всех пяти размерах, три из которых приведены в таблице. Значит, формула учитывает всё, что хранит кэш этой модели. Замена весов Q4_K_M на Q8_0 размер кэша не изменила, потому что тип данных кэша задаётся отдельно.</p>
+
+<p>Название формата весов не равно числу бит на параметр. Веса Q8_0 заняли <data data-kind="measured" data-ref="m1:q8-weights-mib">8 300 МиБ</data>, то есть 8,5 бита на параметр, а веса Q4_K_M заняли <data data-kind="measured" data-ref="m1:q4-weights-mib">4 789 МиБ</data>, то есть 4,9 бита. Поэтому объём весов берут из размера файла или из его метаданных.</p>
+
+<p>Рабочие буферы, напротив, формулой не описаны. В этом замере они выросли с 346 до 376 МиБ и зависят от сервера, размера батча и скомпилированных графов. На карту Helix с vLLM эти значения перенести нельзя, поэтому 1,5 ГиБ из предыдущего раздела заменяют измеренным значением после первого запуска. Полная конфигурация и сырые результаты приведены в <a href="#app-f" data-secref="F">приложении F</a>.</p>
+
+<h3 id="s-2-7"><span class="num">2.7</span>Параметры памяти vLLM</h3>
+
+<p>Расчёт закрепляют в команде запуска двумя параметрами. <code>--max-model-len</code> ограничивает длину одной последовательности вместе с ответом, а <code>--max-num-seqs</code> ограничивает число последовательностей в одном шаге. Первый параметр защищает кэш от одного очень длинного запроса, а второй удерживает нагрузку в рассчитанных пределах.</p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">vllm_memory.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Узел Helix: одна карта на 24 ГиБ, модель Qwen3 8B в формате FP8.
+set -e
+
+# --revision                закрепляет файл весов, для которого выполнен расчёт
+# --max-model-len           запрос вместе с ответом ограничен 8192 токенами
+# --max-num-seqs            верхняя граница числа последовательностей в одном шаге
+# --gpu-memory-utilization  не задан: карту занимает один сервер, и vLLM 0.36.0
+#                           измеряет свободную память после прогрева
+vllm serve Qwen/Qwen3-8B-FP8 \
+  --revision 220b46e3b2180893580a4454f21f22d3ebb187d3 \
+  --served-model-name helix-assistant \
+  --max-model-len 8192 \
+  --max-num-seqs 24 \
+  --kv-cache-dtype auto \
+  --host 127.0.0.1 \
+  --port 8000</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="--revision 220b">строка 11</span><p>Хеш ревизии гарантирует, что сервер загрузит те веса, для которых выполнен расчёт. На изолированном заводе вместо имени репозитория указывают локальный каталог (<a href="#ch-16" data-secref="16">глава 16</a>).</p></div>
+    <div><span class="at" data-anchor="--max-num-seqs 24">строка 14</span><p>Значение по умолчанию для карт этого класса равно 256. При таком пределе сервер принял бы больше последовательностей, чем вмещает кэш, и начал бы их вытеснять.</p></div>
+    <div><span class="at" data-anchor="--kv-cache-dtype auto">строка 15</span><p>Значение <code>auto</code> выбирает тип данных модели, здесь 16 бит. Мы записываем его явно, чтобы изменение было заметно при проверке конфигурации.</p></div>
+  </div>
+</figure>
+
+<p>Долю памяти в vLLM 0.36.0 на картах NVIDIA и AMD задавать не нужно. Сервер измеряет память, свободную после прогрева, и отдаёт её под кэш за вычетом собственного запаса.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> Явное значение <code>--gpu-memory-utilization</code> нужно, если на той же карте работает другой процесс, память которого vLLM не видит.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Переносить в новую версию vLLM параметр <code>--gpu-memory-utilization 0.9</code> из старых инструкций. В версии 0.36.0 явное значение становится жёстким пределом. На карте 24 ГиБ оно отнимает у кэша до 2,4 ГиБ, то есть около пяти запросов Helix.</div>
+
+<p>После запуска расчёт проверяют по журналу. vLLM печатает размер кэша в токенах и число последовательностей предельной длины, которые в него помещаются. Предельная длина в нашей команде равна 8 192 токенам, и для неё расчёт даёт 10 последовательностей. Если в журнале число меньше, рабочие буферы оказались больше принятых, и <code>--max-num-seqs</code> уменьшают.</p>
+
+<p>Под нагрузкой следят за двумя метриками. <code>vllm:kv_cache_usage_perc</code> показывает занятую долю кэша, а <code>vllm:num_preemptions_total</code> считает вытеснения.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics</a> Вытеснение последовательности (preemption) означает, что кэша не хватило: сервер освободил её блоки и позже вычислит их заново. Если счётчик растёт, запросы оказались длиннее расчётных, и нужно уменьшить число последовательностей. Устройство вытеснения разобрано в <a href="#ch-6" data-secref="6">главе 6</a>.</p>
+
+<h3 id="s-2-8" data-level="3"><span class="num">2.8</span>Вглубь: блоки, окна и индекс разреженного внимания</h3>
+
+<h4 data-level="3">Почему кэш выделяется блоками</h4>
+<p data-level="3">Ранние серверы резервировали для каждого запроса непрерывный участок памяти предельной длины. Авторы vLLM измерили такие системы и обнаружили, что состояния токенов занимали от <data data-kind="cited" data-ref="paged-attention">20,4 %</data> до <data data-kind="cited" data-ref="paged-attention">38,2 %</data> памяти кэша, а остальное терялось на резервирование и фрагментацию.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a> Предложенный ими сервер выделяет память блоками по мере роста последовательности.</p>
+<p data-level="3">При блочном выделении теряется только незаполненная часть последнего блока. В vLLM 0.36.0 блок вмещает 64 токена, поэтому запрос на 3 500 токенов оставляет пустыми 20 мест, то есть 0,6 % своего кэша. Для коротких запросов доля выше: запрос на 70 токенов занимает два блока и использует чуть больше половины.</p>
+
+<h4 data-level="3">Как сервер размещает слои с окном</h4>
+<p data-level="3">Общий запас блоков в vLLM состоит из блоков одного размера, а слоям с окном и без окна нужно разное их число. Сервер объединяет слои одного вида в группы и выделяет блоки группам.<a class="src" data-source="vllm-hybrid-kv" href="https://docs.vllm.ai/en/v0.36.0/design/hybrid_kv_cache_manager/" target="_blank" rel="noreferrer">vLLM 0.36.0, Hybrid KV Cache Manager</a> Если слои не делятся на группы поровну, последняя группа дополняется пустыми слоями. Поэтому для моделей с окном наш расчёт даёт нижнюю границу, а точное значение печатает сервер.</p>
+
+<h4 data-level="3">Индекс разреженного внимания</h4>
+<p data-level="3">DeepSeek V3.2 использует разреженное внимание (DeepSeek Sparse Attention, DSA). Отдельный модуль оценивает все прежние токены по короткому ключу и выбирает из них не более 2 048, а полное внимание читает только выбранные.<a class="src" data-source="deepseek-v32-code" href="https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py" target="_blank" rel="noreferrer">DeepSeek-V3.2-Exp, inference/model.py</a> Короткий ключ содержит 128 чисел и хранится рядом с латентным вектором из 576 чисел.</p>
+<p data-level="3">Поэтому разреженное внимание сокращает вычисления, а кэш увеличивает на 22 %. Таблица раздела 2.4 рассчитана для 16 бит. По умолчанию vLLM хранит кэш этой модели в FP8, и на токен приходится в 1,8 раза меньше памяти. Для этого формата память на одной карте при разных схемах рассчитана в <a href="#s-10-4" data-secref="10.4">разделе 10.4</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Почему модель, веса которой помещаются в карту, может обслуживать лишь несколько запросов?</summary>
+<div class="ans"><p>Веса занимают постоянный объём, а каждый запрос добавляет KV-кэш, который растёт с его длиной. Число одновременных запросов определяется памятью, которая осталась после весов, буферов и резерва. У Qwen3 8B в BF16 на карте 24 ГиБ остаётся место для четырёх запросов по 8 000 токенов.</p></div>
+</details>
+<details>
+<summary>У какой модели меньше кэш на запросе в 3 500 токенов, у Qwen3 8B или у Gemma 4 31B, и почему на 32 768 токенах ответ меняется?</summary>
+<div class="ans"><p>На коротком запросе кэш меньше у Qwen3 8B. У Gemma 4 31B токены внутри окна хранятся во всех 60 слоях, поэтому начало запроса обходится дорого. Когда окно в 1 024 токена заполнено, растёт кэш только десяти слоёв, и на длинном запросе Gemma 4 31B занимает меньше памяти.</p></div>
+</details>
+<details>
+<summary>Счётчик vllm:num_preemptions_total растёт. Что это означает и что изменить?</summary>
+<div class="ans"><p>Кэша не хватает для принятых последовательностей, и сервер вытесняет их, чтобы позже вычислить заново. Сначала проверяют, не задана ли без необходимости доля памяти ниже единицы. Затем уменьшают <code>--max-num-seqs</code> или предельную длину запроса. Перейти на веса с меньшим числом бит можно после проверки качества.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Память карты делят веса, KV-кэш, рабочие буферы и резерв. Число одновременных запросов определяет память, оставшаяся под кэш.</li>
+<li>Кэш на токен равен произведению двойки, числа KV-голов, размера головы, числа слоёв и байт на значение. В нашем замере llama.cpp выделил столько же.</li>
+<li>Скользящее окно, MLA и гибридные слои меняют формулу, поэтому кэш рассчитывают по config.json, а не по числу параметров.</li>
+<li>Карта Helix на 24 ГиБ с весами FP8 вмещает 24 запроса средней длины или 10 запросов по 8 000 токенов.</li>
+<li>Расчёт закрепляют параметрами <code>--max-model-len</code> и <code>--max-num-seqs</code> и проверяют по журналу запуска и счётчику вытеснений.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-1" data-secref="1">Глава 1: почему скорость порождения зависит от объёма кэша</a>
+<a href="#ch-6" data-secref="6">Глава 6: блоки кэша, планировщик и вытеснение</a>
+<a href="#ch-9" data-secref="9">Глава 9: форматы весов и проверка качества</a>
+<a href="#app-b" data-secref="B">Приложение B: калькулятор памяти ускорителя</a>
+</p>
+</div>
+</section>

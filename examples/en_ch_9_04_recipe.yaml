@@ -1,0 +1,19 @@
+# Qwen3 30B-A3B for the Helix nodes: four-bit weights, 16-bit activations.
+# llm-compressor 0.16.0
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets: ["Linear"]
+      # the output matrix and the router of the experts stay in 16 bits
+      ignore: ["lm_head", "re:.*mlp.gate$"]
+      dampening_frac: 0.01
+      actorder: "weight"
+      config_groups:
+        group_0:
+          targets: ["Linear"]
+          weights:
+            num_bits: 4
+            type: "int"
+            symmetric: true
+            strategy: "group"
+            group_size: 128

@@ -1,0 +1,147 @@
+# Kubernetes 1.38, vLLM 0.36.0. Восемь реплик, по одной карте L4, свободных карт нет.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  replicas: 8
+  progressDeadlineSeconds: 1800
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: orion-assistant
+  template:
+    metadata:
+      labels:
+        app: orion-assistant
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-L4
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000                 # пользователь vllm из образа
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+          command: ["vllm", "serve"]
+          args:
+            - Qwen/Qwen3-8B-FP8
+            - --revision=220b46e3b2180893580a4454f21f22d3ebb187d3
+            - --served-model-name=orion-assistant
+            - --load-format=safetensors
+            - --max-model-len=8192
+            - --max-num-seqs=24         # настройки из раздела 6.6
+            - --max-num-batched-tokens=2048
+            - --long-prefill-token-threshold=1024
+            - --default-chat-template-kwargs={"enable_thinking":false}
+            - --disable-fastapi-docs
+            - --shutdown-timeout=60
+            - --host=0.0.0.0
+            - --port=8000
+          env:
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: orion-assistant
+                  key: api-key
+            - name: HF_HUB_CACHE
+              value: /weights/hub
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: DO_NOT_TRACK
+              value: "1"
+          ports:
+            - name: api
+              containerPort: 8000
+          startupProbe:                 # до 10 минут на запуск
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health_generate?timeout_s=20
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 25
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:                    # процессор и память приняты нами
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: weights
+              mountPath: /weights
+              readOnly: true
+            - name: cache
+              mountPath: /home/vllm/.cache
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: weights
+            readOnly: true
+        - name: cache
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: orion-assistant
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  selector:
+    app: orion-assistant
+  ports:
+    - port: 8000
+      targetPort: api

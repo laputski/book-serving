@@ -1,0 +1,1154 @@
+<!-- ────────────────────────── ГЛАВА 11 ────────────────────────── -->
+<section class="chapter" id="ch-11">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава одиннадцатая</p>
+    <span class="strata" role="img" aria-label="Слои A, C и D: нагрузка и целевые уровни, сервер модели и планировщик, KV-кэш и память">
+      <i data-s="A"></i><i></i><i data-s="C"></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-11"><span class="num">11</span>Маршрутизация между репликами и разделение prefill и decode</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>объяснить, почему доля попаданий в кэш падает с ростом числа реплик;</li>
+<li>выбрать правило маршрутизации и найти вес, при котором ни одна реплика не перегружена;</li>
+<li>описать пул реплик ресурсом InferencePool и указать, какой компонент выбирает реплику;</li>
+<li>оценить объём и время передачи кэша между картами;</li>
+<li>решить по длине запроса, длине ответа и пределу задержки, стоит ли разделять prefill и decode.</li>
+</ul>
+</div>
+
+<h3 id="s-11-1"><span class="num">11.1</span>Задача: восемь реплик Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">учёт по потреблению</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Orion запускает восемь реплик Qwen3 8B в формате FP8 (восьмибитные числа с плавающей точкой), по одной на карту NVIDIA L4. У каждой реплики свой KV-кэш (key-value cache, кэш ключей и значений) на 1 341 блок по 64 токена. Содержимого чужого кэша реплика не видит. Поэтому запрос, начало которого уже вычислено на одной карте, на другой карте вычисляется заново.</p>
+
+<p>Досье не задаёт ни нагрузки, ни требований к задержке, и все такие числа в этой главе мы предполагаем. Размеры диалогов взяты из <a href="#s-7-4" data-secref="7.4">раздела 7.4</a>: 1 100 токенов общих инструкций, десять вопросов по 400 токенов и ответы по 250. Каждый следующий запрос содержит всю историю, поэтому первый запрос диалога занимает 1 500 токенов, а последний 7 350. Без кэша prefill одного запроса длится в среднем <data data-kind="computed" data-ref="naive_round_robin">271 мс</data>, а в последнем вопросе <data data-kind="computed" data-ref="naive_round_robin">451 мс</data>. Время рассчитано по модели шага из <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>, где шаг занимает <data data-kind="computed" data-ref="ch-6/naive_static_batching">27,3 мс</data>, ещё <data data-kind="computed" data-ref="ch-6/naive_static_batching">1,65 мс</data> на каждую последовательность и <data data-kind="computed" data-ref="ch-6/naive_static_batching">61,3 мс</data> на 1 000 токенов prefill.</p>
+
+<p>Простейший балансировщик раздаёт запросы по кругу (round robin), то есть отправляет каждый следующий запрос следующей реплике. Мы рассчитали такую раздачу для парка из одной, двух, четырёх и восьми реплик. Нагрузка на одну реплику во всех случаях одинакова, на ней в среднем 14 живых диалогов и пять ответов одновременно. В таблице указаны доля попаданий в кэш, число токенов, которые приходится вычислить, и среднее время до первого токена (time to first token, TTFT) без учёта очереди.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_round_robin"><table>
+<thead><tr><th>Реплики</th><th>Попадания</th><th>Вне кэша</th><th>TTFT</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>89,7 %</td><td>458</td><td>66 мс</td></tr>
+<tr><th scope="row">2</th><td>68,3 %</td><td>1 401</td><td>160 мс</td></tr>
+<tr><th scope="row">4</th><td>48,4 %</td><td>2 282</td><td>245 мс</td></tr>
+<tr><th scope="row">8</th><td>36,1 %</td><td>2 827</td><td>297 мс</td></tr>
+</tbody></table></div>
+
+<p>С ростом парка попаданий становится меньше, хотя на каждую реплику приходится столько же запросов и столько же памяти. При восьми репликах следующий вопрос диалога попадает на ту же карту лишь в одном случае из восьми. На остальных картах лежат более старые части диалога или только общие инструкции. Кроме того, одна и та же история хранится в нескольких копиях, и блоки чаще удаляются из кэша. Число токенов, которые вычисляет парк, возрастает с 458 до 2 827 на запрос, то есть примерно в шесть раз.</p>
+
+<p>На одиночные вопросы такая раздача влияет гораздо слабее. В <a href="#s-7-4" data-secref="7.4">разделе 7.4</a> их доля попаданий на четырёх репликах снизилась с <data data-kind="computed" data-ref="ch-7/block_hash_cache">48,5 %</data> до <data data-kind="computed" data-ref="ch-7/block_hash_cache">47,1 %</data>, поскольку общие инструкции быстро оказываются на каждой карте. Прежде чем менять маршрутизацию, нужно измерить, какую часть запросов составляют диалоги и длинные повторяющиеся документы.</p>
+
+<h3 id="s-11-2"><span class="num">11.2</span>Маршрутизация с учётом кэша</h3>
+
+<dl class="def">
+<dt>Правило маршрутизации <span class="en">(routing policy)</span></dt>
+<dd>Способ, которым маршрутизатор выбирает реплику для запроса.</dd>
+<dt>Привязка сеанса <span class="en">(session affinity)</span></dt>
+<dd>Правило, при котором все запросы одного сеанса получает одна и та же реплика.</dd>
+<dt>Согласованное хеширование <span class="en">(consistent hashing)</span></dt>
+<dd>Отображение ключей на реплики, при котором уход одной реплики переносит только её ключи.</dd>
+<dt>Маршрутизация по префиксу <span class="en">(prefix-aware routing)</span></dt>
+<dd>Правило, которое учитывает, какая часть начала запроса уже лежит в кэше каждой реплики.</dd>
+</dl>
+
+<p>Наименьшая нагрузка (least load) выбирает реплику, у которой меньше всего начатых и ожидающих запросов. Это правило выравнивает очереди, но о кэше ничего не знает. Привязка сеанса, напротив, сохраняет весь диалог на одной карте и не смотрит на очередь. Для неё маршрутизатору нужен идентификатор диалога, который приложение передаёт, например, в заголовке HTTP.</p>
+
+<p>Маршрутизация по префиксу обходится без идентификатора. Маршрутизатор разбивает запрос на блоки, ищет их в индексе и для каждой реплики получает долю запроса, которая уже есть в её кэше. Из этой доли он вычитает нагрузку реплики, умноженную на вес. Выбирается реплика с наибольшей оценкой.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="cache_aware_router">
+<svg viewBox="0 0 880 312" role="img" aria-label="Маршрутизатор сравнивает три реплики для одного запроса: у A в кэше почти весь запрос, но она почти занята, C свободна, но хранит только инструкции, а B выигрывает, потому что хранит больше половины запроса и почти свободна" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar11a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="20" y="118" width="140" height="92" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="90" y="142" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Запрос</text>
+  <text x="90" y="162" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">пятый вопрос</text>
+  <text x="90" y="180" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">диалога</text>
+  <text x="90" y="198" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">4 100 токенов</text>
+  <path d="M160 164H206" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11a)"/>
+  <rect x="210" y="40" width="290" height="248" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.6"/>
+  <text x="355" y="64" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Маршрутизатор</text>
+  <text x="242" y="92" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">реплика</text>
+  <text x="300" y="92" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в кэше</text>
+  <text x="365" y="92" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">нагрузка</text>
+  <text x="440" y="92" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">оценка</text>
+  <path d="M222 102H488" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <text x="242" y="128" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">A</text>
+  <text x="300" y="128" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,89</text>
+  <text x="365" y="128" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,83</text>
+  <text x="440" y="128" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,06</text>
+  <rect x="222" y="141" width="266" height="31" rx="4" fill="var(--sA)" opacity=".15"/>
+  <text x="242" y="162" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">B</text>
+  <text x="300" y="162" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,58</text>
+  <text x="365" y="162" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,17</text>
+  <text x="440" y="162" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,41</text>
+  <text x="242" y="196" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">C</text>
+  <text x="300" y="196" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,27</text>
+  <text x="365" y="196" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,08</text>
+  <text x="440" y="196" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">0,18</text>
+  <text x="355" y="236" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">оценка = в кэше − нагрузка</text>
+  <text x="355" y="254" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">индекс префиксов и число активных</text>
+  <text x="355" y="270" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запросов сообщают реплики</text>
+  <rect x="590" y="18" width="270" height="82" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="604" y="38" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Реплика A</text>
+  <text x="604" y="61" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш</text>
+  <rect x="664" y="50" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="50" width="115.781" height="14" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="852" y="61" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">57 / 64</text>
+  <text x="604" y="83" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">места</text>
+  <rect x="664" y="72" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="72" width="108.333" height="14" rx="2" fill="var(--sC)" opacity=".85"/>
+  <text x="852" y="83" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20 / 24</text>
+  <rect x="590" y="116" width="270" height="82" rx="6" fill="none" stroke="currentColor" stroke-width="1.8"/>
+  <text x="604" y="136" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Реплика B</text>
+  <text x="604" y="159" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш</text>
+  <rect x="664" y="148" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="148" width="75.1562" height="14" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="852" y="159" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">37 / 64</text>
+  <text x="604" y="181" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">места</text>
+  <rect x="664" y="170" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="170" width="21.6667" height="14" rx="2" fill="var(--sC)" opacity=".85"/>
+  <text x="852" y="181" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4 / 24</text>
+  <rect x="590" y="214" width="270" height="82" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="604" y="234" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Реплика C</text>
+  <text x="604" y="257" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш</text>
+  <rect x="664" y="246" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="246" width="34.5312" height="14" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="852" y="257" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">17 / 64</text>
+  <text x="604" y="279" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">места</text>
+  <rect x="664" y="268" width="130" height="14" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="664" y="268" width="10.8333" height="14" rx="2" fill="var(--sC)" opacity=".85"/>
+  <text x="852" y="279" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2 / 24</text>
+  <path d="M500 157H586" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#ar11a)"/>
+  <text x="543" y="148" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">лучшая</text>
+  <path d="M590 59H504" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#ar11a)"/>
+  <path d="M590 255H504" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#ar11a)"/>
+  <text x="543" y="50" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">события</text>
+  <text x="543" y="246" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">события</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Маршрутизация пятого вопроса диалога при весе нагрузки 1. Полосы показывают долю блоков запроса в кэше и долю занятых мест. Больше всего блоков у реплики A, но она почти занята, поэтому запрос получает реплика B.</figcaption>
+</figure>
+
+<p>Мы сравнили правила на модели из восьми реплик. Каждую секунду в среднем начинается <data data-kind="computed" data-ref="cache_aware_router">0,4 диалога</data>, между ответом и следующим вопросом проходит в среднем <data data-kind="computed" data-ref="cache_aware_router">20 с</data>. Это даёт <data data-kind="computed" data-ref="cache_aware_router">4 запроса/с</data> на весь парк и <data data-kind="computed" data-ref="cache_aware_router">125 токенов/с</data> ответов на реплику. Реплика с 24 последовательностями выдаёт до <data data-kind="computed" data-ref="cache_aware_router">359 токенов/с</data>, то есть запас почти трёхкратный. Правило выбора влияет здесь на задержку, а мощности хватает в любом случае, если запросы распределены между картами. В таблице указаны доля попаданий, среднее TTFT, его 99-й процентиль и доля запросов у самой занятой реплики. При равномерной раздаче эта доля составляет 12,5 %.</p>
+
+<div class="tw" data-kind="computed" data-ref="cache_aware_router"><table>
+<thead><tr><th>Правило</th><th>Попадания</th><th>TTFT</th><th>TTFT p99</th><th>Максимум</th></tr></thead>
+<tbody>
+<tr><th scope="row">по кругу</th><td>37,9 %</td><td>295 мс</td><td>657 мс</td><td>12,5 %</td></tr>
+<tr><th scope="row">наименьшая нагрузка</th><td>38,4 %</td><td>300 мс</td><td>745 мс</td><td>14,3 %</td></tr>
+<tr><th scope="row">привязка сеанса</th><td>89,9 %</td><td>78 мс</td><td>121 мс</td><td>16,0 %</td></tr>
+<tr><th scope="row">по префиксу, вес 0</th><td>26,7 %</td><td>89 881 мс</td><td>130 607 мс</td><td>100,0 %</td></tr>
+<tr><th scope="row">по префиксу, вес 0,25</th><td>71,2 %</td><td>202 мс</td><td>864 мс</td><td>32,8 %</td></tr>
+<tr><th scope="row">по префиксу, вес 1</th><td>88,5 %</td><td>89 мс</td><td>419 мс</td><td>21,8 %</td></tr>
+<tr><th scope="row">по префиксу, вес 2</th><td>88,8 %</td><td>85 мс</td><td>263 мс</td><td>18,8 %</td></tr>
+<tr><th scope="row">по префиксу, вес 4</th><td>86,9 %</td><td>91 мс</td><td>327 мс</td><td>15,6 %</td></tr>
+</tbody></table></div>
+
+<p>Без учёта нагрузки маршрутизация по префиксу отправляет все запросы одной реплике. Инструкции у всех диалогов общие, поэтому карта, которая получила первый запрос, выглядит лучшей и для каждого нового диалога. Она принимает в восемь раз больше запросов, чем рассчитано на реплику, и очередь растёт до конца расчёта. Попаданий при этом тоже мало, потому что диалоги всего парка не помещаются в 1 341 блок. Такая перегрузка одной реплики называется горячей точкой (hot spot).</p>
+
+<p>При весе 2 среднее TTFT составляет <data data-kind="computed" data-ref="cache_aware_router">85 мс</data> против <data data-kind="computed" data-ref="cache_aware_router">295 мс</data> при раздаче по кругу. Меньший вес не устраняет перегрузку, а при большем весе диалоги чаще попадают на реплики без их кэша. Подходящий вес зависит от нагрузки, поэтому его подбирают на записанных запросах и проверяют по двум величинам сразу, доле попаданий и доле самой занятой реплики.</p>
+
+<p>Привязка сеанса в этом расчёте не уступает маршрутизации по префиксу, а её TTFT даже меньше. Все диалоги у нас одинаковой длины, и хеш распределяет их почти поровну. Недостатки правила проявляются в других условиях. Оно не реагирует на очередь, не находит общего начала у разных сеансов и требует, чтобы приложение передавало идентификатор. Уже здесь 99-й процентиль среднего времени на токен (time per output token, TPOT) равен <data data-kind="computed" data-ref="cache_aware_router">45,3 мс</data>, а при оценке с весом 2 он составляет <data data-kind="computed" data-ref="cache_aware_router">41,9 мс</data>.</p>
+
+<p>Способ, которым сеанс отображается на реплику, важен при изменении парка. Если номер реплики равен остатку от деления хеша на число реплик, потеря одной карты из восьми переносит <data data-kind="computed" data-ref="cache_aware_router">88 %</data> диалогов. Почти весь кэш парка после этого бесполезен. Согласованное хеширование переносит <data data-kind="computed" data-ref="cache_aware_router">12 %</data>, то есть примерно те диалоги, которые обслуживала потерянная карта.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Маршрутизацию по кэшу включают и проверяют только по средней доле попаданий. Горячая точка видна в распределении запросов по репликам и в 99-м процентиле TTFT. При весе 0,25 доля попаданий почти вдвое выше, чем при раздаче по кругу, а 99-й процентиль TTFT хуже: <data data-kind="computed" data-ref="cache_aware_router">864 мс</data> против <data data-kind="computed" data-ref="cache_aware_router">657 мс</data>.</div>
+
+<p>Маршрутизатор узнаёт о содержимом кэша двумя способами. Первый способ получает события от самих серверов. Сервер vLLM 0.36.0 публикует сообщения о сохранённых и удалённых блоках и о полной очистке кэша. По умолчанию публикация выключена, её включает параметр <code>--kv-events-config</code>.<a class="src" data-source="vllm-kv-events" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/kv_events.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/kv_events.py</a> Чтобы сопоставить запрос с блоками, маршрутизатор должен разбить его на токены точно так же, как сервер.<a class="src" data-source="llmd-prefix-routing" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/kv-management/prefix-cache-aware-routing.md" target="_blank" rel="noreferrer">llm-d 1.1.0, Prefix-Cache Aware Routing</a></p>
+
+<p>При втором способе маршрутизатор ведёт собственный индекс и запоминает, какие запросы куда отправил. Серверы для этого менять не нужно, но об удалении блоков маршрутизатор не узнаёт. Точность зависит от того, верно ли задана ёмкость индекса. С ёмкостью 1 341 блок, как у карты, доля попаданий составила <data data-kind="computed" data-ref="cache_aware_router">86,6 %</data> вместо <data data-kind="computed" data-ref="cache_aware_router">88,5 %</data>. С ёмкостью 31 250 блоков она упала до <data data-kind="computed" data-ref="cache_aware_router">70,9 %</data>, а среднее TTFT выросло с <data data-kind="computed" data-ref="cache_aware_router">89 мс</data> до <data data-kind="computed" data-ref="cache_aware_router">207 мс</data>. Индекс в этом случае помнит блоки, которых на карте давно нет. Именно 31 250 блоков стоит по умолчанию в llm-d, если маршрутизатор не читает ёмкость из метрик сервера; чтение метрик включено по умолчанию.<a class="src" data-source="llmd-approx-index" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/README.md" target="_blank" rel="noreferrer">llm-d Router 1.1.0, approximateprefix</a></p>
+
+<div class="tabs" data-tabs>
+<div role="tablist" aria-label="Раздача по кругу и маршрутизация с учётом кэша">
+<button role="tab" aria-selected="false" data-level="2">Наивно</button>
+<button role="tab" aria-selected="true">Продуманно</button>
+<button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+</div>
+<div role="tabpanel" data-title="Наивно" data-level="2">
+<p>Программа раздаёт вопросы диалогов по кругу и измеряет, как доля попаданий зависит от числа реплик.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">naive_round_robin.py</span></figcaption>
+<pre><code>"""Запросы по кругу: чем больше реплик, тем реже диалог находит свой кэш."""
+import random
+from collections import OrderedDict
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+BLOCK, CAPACITY = 64, 1_341                                   # блоков кэша на L4, глава 7
+LIMIT = 1_024                                                 # prefill одного запроса за шаг
+SHARED, QUESTION, ANSWER, TURNS = 1_100, 400, 250, 10         # диалоги корпоративных клиентов, глава 7
+LIVE, RUNNING = 14, 5                 # допущение: диалогов и ответов на реплику
+type Key = tuple[int, int]
+
+
+def blocks(dialogue: int, tokens: int) -&gt; list[Key]:
+    """Полные блоки запроса; блок внутри инструкций одинаков у всех диалогов."""
+    return [(-1 if (i + 1) * BLOCK &lt;= SHARED else dialogue, i) for i in range(tokens // BLOCK)]
+
+
+class Cache:
+    def __init__(self) -&gt; None:
+        self.lru: OrderedDict[Key, None] = OrderedDict()
+
+    def serve(self, dialogue: int, prompt: int) -&gt; int:
+        """Токены запроса из кэша; после ответа реплика хранит запрос и ответ."""
+        cached = 0
+        for key in blocks(dialogue, prompt - 1):
+            if key not in self.lru:
+                break
+            cached += BLOCK
+        for key in reversed(blocks(dialogue, prompt + ANSWER)):
+            self.lru[key] = None
+            self.lru.move_to_end(key)
+        while len(self.lru) &gt; CAPACITY:
+            self.lru.popitem(last=False)
+        return cached
+
+
+def ttft(uncached: int) -&gt; float:
+    """Prefill по частям рядом с RUNNING ответами, без очереди."""
+    steps = -(-uncached // LIMIT)
+    return steps * (STEP + PER_SEQUENCE * (RUNNING + 1)) + PER_TOKEN * uncached
+
+
+def round_robin(replicas: int, dialogues: int = 100) -&gt; tuple[float, float, float]:
+    """Доля попаданий, токены вне кэша и TTFT на запрос; нагрузка на реплику одинакова при любом парке."""
+    rng = random.Random(3)
+    fleet = [Cache() for _ in range(replicas)]
+    names = iter(range(dialogues * replicas))
+    turn = {next(names): 0 for _ in range(LIVE * replicas)}   # живые диалоги и номер вопроса
+    prompts = hits = requests = 0
+    waits = 0.0
+    while turn:
+        d = rng.choice(list(turn))
+        prompt = SHARED + (QUESTION + ANSWER) * turn[d] + QUESTION
+        cached = fleet[requests % replicas].serve(d, prompt)  # следующая по кругу реплика
+        requests, prompts, hits = requests + 1, prompts + prompt, hits + cached
+        waits += ttft(prompt - cached)
+        turn[d] += 1
+        if turn[d] == TURNS:
+            del turn[d]
+            if (new := next(names, None)) is not None:
+                turn[new] = 0
+    return hits / prompts, (prompts - hits) / requests, waits / requests
+
+
+if __name__ == "__main__":
+    last = SHARED + (QUESTION + ANSWER) * (TURNS - 1) + QUESTION
+    mean = SHARED + (QUESTION + ANSWER) * (TURNS - 1) / 2 + QUESTION
+    print(f"запрос диалога: первый {SHARED + QUESTION:,} токенов, последний {last:,}, средний {mean:,.0f}")
+    print(f"prefill без кэша: в среднем {mean * PER_TOKEN:.0f} мс, последний вопрос {last * PER_TOKEN:.0f} мс")
+    rates = []
+    for replicas in (1, 2, 4, 8):
+        rate, uncached, wait = round_robin(replicas)
+        rates.append(rate)
+        print(f"реплик {replicas}: попадания {rate:.1%}, вне кэша {uncached:,.0f} токенов, TTFT {wait:.0f} мс")
+    assert rates == sorted(rates, reverse=True) and rates[-1] &lt; rates[0] / 2</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="def blocks(dialogue">строка 13</span><p>Блок обозначен парой из диалога и номера. Блоки внутри общих инструкций получают номер диалога −1 и потому совпадают у всех.</p></div>
+<div><span class="at" data-anchor="for key in reversed(blocks">строка 29</span><p>Блоки записываются от последнего к первому, поэтому первым удаляется конец диалога, а не его начало.</p></div>
+<div><span class="at" data-anchor="fleet[requests % replicas]">строка 54</span><p>Реплика выбирается по номеру запроса. Ни номер диалога, ни содержимое кэша на выбор не влияют.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="Продуманно">
+<p>Программа моделирует восемь реплик с очередью, непрерывным батчингом, prefill по частям и кэшем и сравнивает правила маршрутизации на одних и тех же диалогах.</p>
+<figure class="code" data-fold="24"><figcaption><span class="file">cache_aware_router.py</span></figcaption>
+<pre><code>"""Восемь реплик и маршрутизатор: оценка сравнивает длину префикса в кэше с нагрузкой реплики."""
+import hashlib
+import heapq
+import random
+from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+PLACES, BUDGET, LIMIT = 24, 2_048, 1_024                      # настройки сервера Orion, глава 6
+BLOCK, CAPACITY = 64, 1_341                                   # блоков кэша на L4, глава 7
+SHARED, QUESTION, ANSWER, TURNS = 1_100, 400, 250, 10         # диалоги корпоративных клиентов, глава 7
+REPLICAS, DIALOGUES = 8, 200
+RATE, PAUSE = 0.4, 20.0               # допущения: новых диалогов в секунду, пауза между вопросами, с
+type Key = tuple[int, int]
+
+
+def blocks(dialogue: int, tokens: int) -&gt; list[Key]:
+    """Полные блоки запроса; блок внутри инструкций одинаков у всех диалогов."""
+    return [(-1 if (i + 1) * BLOCK &lt;= SHARED else dialogue, i) for i in range(tokens // BLOCK)]
+
+
+@dataclass(eq=False)
+class Request:
+    dialogue: int
+    turn: int
+    arrived: float
+    replica: int = 0
+    cached: int = 0
+    left: int = 0                     # сколько prefill осталось
+    made: int = 0                     # токенов ответа
+    first: float = 0.0
+    finished: float = 0.0
+    held: list[Key] = field(default_factory=list)
+
+    @property
+    def prompt(self) -&gt; int:
+        return SHARED + (QUESTION + ANSWER) * self.turn + QUESTION
+
+
+class Replica:
+    def __init__(self) -&gt; None:
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []
+        self.used: Counter[Key] = Counter()                   # блоки выполняемых запросов
+        self.idle: OrderedDict[Key, None] = OrderedDict()     # свободные блоки, первым самый старый
+        self.busy = False
+
+    def active(self) -&gt; int:
+        return len(self.waiting) + len(self.running)
+
+    def cached(self, r: Request) -&gt; int:
+        """Самый длинный непрерывный префикс в кэше; последний токен всегда вычисляется."""
+        count = 0
+        for key in blocks(r.dialogue, r.prompt - 1):
+            if key not in self.used and key not in self.idle:
+                break
+            count += BLOCK
+        return count
+
+    def admit(self, r: Request) -&gt; bool:
+        keys = blocks(r.dialogue, r.prompt + ANSWER)
+        if len(self.used) + sum(key not in self.used for key in keys) &gt; CAPACITY:
+            return False
+        r.cached, r.held = self.cached(r), keys
+        r.left = r.prompt - r.cached
+        for key in keys:
+            self.idle.pop(key, None)
+        self.used.update(keys)
+        while len(self.used) + len(self.idle) &gt; CAPACITY:
+            self.idle.popitem(last=False)                     # вытеснение
+        return True
+
+    def release(self, r: Request) -&gt; None:
+        for key in reversed(r.held):
+            self.used[key] -= 1
+            if not self.used[key]:
+                del self.used[key]
+                self.idle[key] = None
+
+    def step(self) -&gt; float:
+        """Принимает запросы, раздаёт бюджет prefill и возвращает длительность шага."""
+        while self.waiting and len(self.running) &lt; PLACES and self.admit(self.waiting[0]):
+            self.running.append(self.waiting.popleft())
+        left = BUDGET - sum(r.left == 0 for r in self.running)
+        prefill = 0
+        for r in self.running:
+            part = min(r.left, left, LIMIT)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+        return STEP + PER_SEQUENCE * len(self.running) + PER_TOKEN * prefill if self.running else 0.0
+
+
+type Route = Callable[[Request, list[Replica]], int]
+
+
+def simulate(route: Route) -&gt; list[Request]:
+    rng = random.Random(3)
+    pauses = random.Random(4)
+    pause = [[pauses.expovariate(1 / PAUSE) * 1_000 for _ in range(TURNS)] for _ in range(DIALOGUES)]
+    fleet = [Replica() for _ in range(REPLICAS)]
+    events: list[tuple[float, int, Request | Replica]] = []
+    number, start = 0, 0.0
+    for d in range(DIALOGUES):
+        start += rng.expovariate(RATE) * 1_000
+        events.append((start, number := number + 1, Request(d, 0, start)))
+    done: list[Request] = []
+    while events:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            item.replica = route(item, fleet)
+            replica = fleet[item.replica]
+            replica.waiting.append(item)
+            if replica.busy:
+                continue
+        else:
+            replica = item
+            for r in [r for r in replica.running if r.left == 0]:
+                r.made += 1
+                r.first = r.first or now
+                if r.made == ANSWER:
+                    r.finished = now
+                    replica.release(r)
+                    replica.running.remove(r)
+                    done.append(r)
+                    if r.turn + 1 &lt; TURNS:                    # следующий вопрос того же диалога
+                        later = now + pause[r.dialogue][r.turn]
+                        question = Request(r.dialogue, r.turn + 1, later)
+                        heapq.heappush(events, (later, number := number + 1, question))
+        duration = replica.step()
+        replica.busy = duration &gt; 0
+        if replica.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, replica))
+    return done
+
+
+def round_robin() -&gt; Route:
+    turn = iter(range(10**9))
+    return lambda r, fleet: next(turn) % len(fleet)
+
+
+def least_load(r: Request, fleet: list[Replica]) -&gt; int:
+    return min(range(len(fleet)), key=lambda i: fleet[i].active())
+
+
+def digest(text: str) -&gt; int:
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8])
+
+
+def session(r: Request, fleet: list[Replica]) -&gt; int:
+    return digest(str(r.dialogue)) % len(fleet)
+
+
+def score(weight: float) -&gt; Route:
+    """Доля запроса в кэше минус доля занятых мест с весом; побеждает наибольшая оценка."""
+    def route(r: Request, fleet: list[Replica]) -&gt; int:
+        return max(range(len(fleet)),
+                   key=lambda i: fleet[i].cached(r) / r.prompt - weight * fleet[i].active() / PLACES)
+    return route
+
+
+def own_index(weight: float, capacity: int) -&gt; Route:
+    """Та же оценка, но маршрутизатор помнит только свои решения и не знает о вытеснении."""
+    sent: list[OrderedDict[Key, None]] = [OrderedDict() for _ in range(REPLICAS)]
+
+    def route(r: Request, fleet: list[Replica]) -&gt; int:
+        keys = blocks(r.dialogue, r.prompt - 1)
+
+        def value(i: int) -&gt; float:
+            known = next((n for n, key in enumerate(keys) if key not in sent[i]), len(keys)) * BLOCK
+            return known / r.prompt - weight * fleet[i].active() / PLACES
+
+        best = max(range(len(fleet)), key=value)
+        for key in reversed(keys):
+            sent[best][key] = None
+            sent[best].move_to_end(key)
+        while len(sent[best]) &gt; capacity:
+            sent[best].popitem(last=False)
+        return best
+    return route
+
+
+def report(title: str, route: Route) -&gt; tuple[float, float]:
+    done = simulate(route)
+    waits = sorted(r.first - r.arrived for r in done)
+    paces = sorted((r.finished - r.first) / (ANSWER - 1) for r in done)
+    hits = sum(r.cached for r in done) / sum(r.prompt for r in done)
+    top = max(Counter(r.replica for r in done).values()) / len(done)
+    tail = int(0.99 * (len(done) - 1))
+    mean = sum(waits) / len(waits)
+    print(f"{title}: попадания {hits:.1%}, TTFT среднее {mean:,.0f} мс, p99 = {waits[tail]:,.0f} мс, "
+          f"TPOT p99 = {paces[tail]:.1f} мс, самая занятая реплика {top:.1%}")
+    return hits, mean
+
+
+if __name__ == "__main__":
+    prompt = Request(0, 4, 0.0).prompt                        # пятый вопрос диалога
+    for name, held, active in (("A", 57, 20), ("B", 37, 4), ("C", 17, 2)):
+        share, load = held * BLOCK / prompt, active / PLACES
+        print(f"{prompt:,} токенов, реплика {name}: {held} блоков {share:.2f}, активных {active} {load:.2f}, "
+              f"оценка {share - load:.2f}")
+    requests = RATE * TURNS
+    print(f"допущения: {RATE} нового диалога/с, средняя пауза {PAUSE:.0f} с, диалогов {DIALOGUES} по {TURNS} вопросов")
+    print(f"нагрузка: {requests:.0f} запроса/с, на реплику {requests / REPLICAS:.1f} запроса/с "
+          f"и {requests * ANSWER / REPLICAS:.0f} токенов/с ответов")
+    full = STEP + PER_SEQUENCE * PLACES
+    print(f"предел реплики при {PLACES} последовательностях: {PLACES / full * 1_000:.0f} токенов/с")
+    blind, slow = report("по кругу", round_robin())
+    report("наименьшая нагрузка", least_load)
+    report("привязка сеанса", session)
+    pure, stuck = report("оценка, вес нагрузки 0", score(0))
+    for weight in (0.25, 1, 2, 4):
+        good, fast = report(f"оценка, вес нагрузки {weight}", score(weight))
+    for capacity in (CAPACITY, 31_250):
+        report(f"свой индекс на {capacity:,} блоков, вес нагрузки 1", own_index(1, capacity))
+    assert pure &lt; blind &lt; good and fast &lt; slow &lt; stuck
+    # Одна реплика из восьми исчезла: сколько диалогов сменят реплику?
+    names = [str(d) for d in range(10_000)]
+    modulo = sum(digest(n) % 8 != digest(n) % 7 for n in names) / len(names)
+
+    def owner(name: str, replicas: int) -&gt; int:
+        return max(range(replicas), key=lambda i: digest(f"{name}/{i}"))
+
+    moved = sum(owner(n, 8) != owner(n, 7) for n in names) / len(names)
+    print(f"после потери одной реплики: остаток от деления переносит {modulo:.0%} диалогов, "
+          f"согласованное хеширование {moved:.0%}")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="def cached(self, r: Request)">строка 52</span><p>Засчитывается только непрерывное начало запроса. Блок после первого промаха бесполезен, даже если он лежит в кэше.</p></div>
+<div><span class="at" data-anchor="def score(weight: float)">строка 153</span><p>Оба слагаемых оценки измеряются долями от 0 до 1, поэтому вес показывает, сколько занятых мест равноценно полному попаданию.</p></div>
+<div><span class="at" data-anchor="def own_index(weight">строка 161</span><p>Индекс хранит отправленные запросы и сам удаляет самые старые блоки. С кэшем реплики он не сверяется.</p></div>
+<div><span class="at" data-anchor="def owner(name">строка 220</span><p>Для каждой реплики вычисляется хеш имени диалога вместе с её номером, и выбирается наибольший хеш. Уход реплики меняет выбор только там, где наибольшим был её хеш.</p></div>
+</div>
+</figure>
+</div>
+<div role="tabpanel" data-title="В чём разница" data-level="2">
+<p>Обе программы используют одни и те же диалоги, но измеряют разное. Первая показывает потерю попаданий при росте парка и не моделирует очередь. Вторая сохраняет размер парка и добавляет очередь, поэтому она показывает и последствия перегрузки одной реплики. Индекс по событиям в ней обновляется мгновенно, тогда как в действительности события приходят с задержкой.</p>
+</div>
+</div>
+
+<h3 id="s-11-3"><span class="num">11.3</span>InferencePool и выбор реплики в llm-d</h3>
+
+<p>Kubernetes распределяет соединения через Service, который ничего не знает о кэше модели. Для серверов языковых моделей поэтому предложены два отдельных решения. Первое решение описывает пул реплик и место, где подключается служба выбора. Второе решение выполняет сам выбор. Их разрабатывают разные проекты, и версии у них разные.</p>
+
+<dl class="def">
+<dt>InferencePool</dt>
+<dd>Ресурс Kubernetes, который объединяет поды (pods) с серверами одной модели и указывает, какая служба выбирает среди них реплику.</dd>
+<dt>Endpoint Picker <span class="en">(EPP)</span></dt>
+<dd>Служба, которая по содержимому запроса и состоянию реплик возвращает шлюзу адрес пода.</dd>
+</dl>
+
+<p>Ресурс InferencePool принадлежит проекту Gateway API Inference Extension. Он имеет стабильную версию v1, начиная с выпуска 1.0.0 этого проекта.<a class="src" data-source="gaie-inferencepool" href="https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/v1.6.2/site-src/api-types/inferencepool.md" target="_blank" rel="noreferrer">Gateway API Inference Extension 1.6.2, InferencePool</a> Полнофункциональный Endpoint Picker в проекте больше не развивается, он перенесён в llm-d. В Gateway API Inference Extension 1.6.2 остались описание InferencePool, облегчённый Endpoint Picker и испытания на соответствие, по которым проверяют шлюзы.<a class="src" data-source="gaie-readme" href="https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/v1.6.2/README.md" target="_blank" rel="noreferrer">Gateway API Inference Extension 1.6.2, README</a></p>
+
+<p>В llm-d 1.1.0 выбор реплики выполняет llm-d Router. Он состоит из прокси и Endpoint Picker. В режиме Gateway, который проект рекомендует для промышленной эксплуатации, Endpoint Picker подключается к InferencePool, а трафик принимает шлюз. В режиме Standalone маршрутизатор запускает собственный прокси Envoy и обходится без шлюза.<a class="src" data-source="llmd-router-readme" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/README.md" target="_blank" rel="noreferrer">llm-d Router 1.1.0, README</a></p>
+
+<p>Для каждого запроса шлюз обращается к Endpoint Picker, получает адрес и пересылает запрос выбранному поду.<a class="src" data-source="llmd-proxy" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/router/proxy.md" target="_blank" rel="noreferrer">llm-d 1.1.0, Proxy</a> Внутри Endpoint Picker выбор идёт в три этапа. Фильтры исключают неподходящие реплики, каждая из функций оценки даёт остальным число от 0 до 1, и побеждает наибольшая сумма с весами.<a class="src" data-source="llmd-scheduling" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/router/scheduling.md" target="_blank" rel="noreferrer">llm-d 1.1.0, Scheduling</a> По устройству это та же оценка, что в <a href="#s-11-2" data-secref="11.2">разделе 11.2</a>.</p>
+
+<p>Рекомендованная конфигурация llm-d использует собственный индекс префиксов маршрутизатора и оценку числа токенов, которые обрабатывает каждая реплика.<a class="src" data-source="llmd-baseline" href="https://github.com/llm-d/llm-d/blob/v1.1.0/guides/optimized-baseline/router/optimized-baseline.values.yaml" target="_blank" rel="noreferrer">llm-d 1.1.0, optimized-baseline.values.yaml</a> Реплики, у которых в кэше не меньше 80 % запроса, получают предпочтение. Оно снимается, если их ожидаемое TTFT превышает TTFT остальных реплик больше, чем на заданную величину. Ожидаемое TTFT вычисляется из скорости prefill, и по умолчанию она равна <data data-kind="cited" data-ref="llmd-affinity-filter">15 928 токенам/с</data>. Это значение получено для модели Qwen размером 32 миллиарда параметров на двух картах H100, для другой модели или карты его нужно измерить заново.<a class="src" data-source="llmd-affinity-filter" href="https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/README.md" target="_blank" rel="noreferrer">llm-d Router 1.1.0, prefixcacheaffinity</a> По модели шага карта L4 с Qwen3 8B обрабатывает <data data-kind="computed" data-ref="kv_transfer">16 313 токенов/с</data>. Близость этих двух чисел случайна, и полагаться на неё нельзя.</p>
+
+<p>Пул для реплик Orion описан в <a href="#s-11-6" data-secref="11.6">разделе 11.6</a>, после выбора между общим и разделённым парком. Размещение самих подов описано в <a href="#s-12-3" data-secref="12.3">разделе 12.3</a>, а сигналы для изменения их числа в <a href="#s-13-3" data-secref="13.3">разделе 13.3</a>.</p>
+
+<h3 id="s-11-4"><span class="num">11.4</span>Разделение prefill и decode</h3>
+
+<p>Prefill и decode мешают друг другу на одной карте, потому что выполняются в одних и тех же шагах. Каждый токен prefill удлиняет шаг, и все начатые ответы получают следующий токен позже. Самое дешёвое средство описано в <a href="#s-6-4" data-secref="6.4">разделе 6.4</a>. Prefill по частям ограничивает удлинение одного шага и не требует ни новых карт, ни сети. Общий объём работы он не уменьшает.</p>
+
+<dl class="def">
+<dt>Разделение prefill и decode <span class="en">(prefill/decode disaggregation)</span></dt>
+<dd>Размещение, при котором prefill выполняют одни карты, а decode другие, и KV-кэш передаётся между ними по сети.</dd>
+<dt>Пул prefill, пул decode <span class="en">(prefill pool, decode pool)</span></dt>
+<dd>Группы карт с одной и той же моделью, каждая из которых выполняет только одну фазу.</dd>
+</dl>
+
+<p>Цена prefill на общей карте зависит от предела TPOT. Пусть шаг не должен превышать <data data-kind="computed" data-ref="disaggregation">50 мс</data>. Из них <data data-kind="computed" data-ref="ch-6/naive_static_batching">27,3 мс</data> занимает постоянная часть шага, и на полезную работу остаётся меньше половины. Поэтому одна миллисекунда prefill отнимает у карты <data data-kind="computed" data-ref="disaggregation">2,2 мс</data>, а при пределе <data data-kind="computed" data-ref="disaggregation">40 мс</data> уже <data data-kind="computed" data-ref="disaggregation">3,1 мс</data>. На отдельной карте предела для шага нет, и prefill занимает столько времени, сколько он длится. Зато на каждый запрос добавляется собственный шаг, <data data-kind="computed" data-ref="disaggregation">28,95 мс</data> с одной последовательностью.</p>
+
+<p>Для средней нагрузки Orion из <a href="#s-7-1" data-secref="7.1">раздела 7.1</a> на запрос приходится 1 160 токенов prefill вне кэша и 230 токенов ответа. Decode одного запроса занимает <data data-kind="computed" data-ref="disaggregation">836 мс</data> времени карты. Prefill стоит <data data-kind="computed" data-ref="disaggregation">157 мс</data> на общей карте и <data data-kind="computed" data-ref="disaggregation">100 мс</data> на отдельной. Разделение экономит около 6 % всей работы, и эту экономию легко потерять на округлении до целых карт. У длинных документов соотношение другое. При 6 000 токенов prefill и ответе из 100 токенов prefill стоит <data data-kind="computed" data-ref="disaggregation">810 мс</data> вместе и <data data-kind="computed" data-ref="disaggregation">397 мс</data> раздельно, а decode занимает <data data-kind="computed" data-ref="disaggregation">363 мс</data>.</p>
+
+<p>Проверить эти оценки позволяет расчёт с очередями. Мы ищем наибольшую частоту запросов, при которой 99 % запросов укладываются в оба предела. Предел TTFT принят равным <data data-kind="computed" data-ref="disaggregation">1 000 мс</data>, предел TPOT равен <data data-kind="computed" data-ref="disaggregation">50 мс</data> или <data data-kind="computed" data-ref="disaggregation">40 мс</data>, канал между картами передаёт <data data-kind="computed" data-ref="disaggregation">100 Гбит/с</data>. Все эти значения предположены. Оба предела TPOT достижимы, поскольку в <data data-kind="computed" data-ref="disaggregation">50 мс</data> помещается шаг с 13 последовательностями, а в <data data-kind="computed" data-ref="disaggregation">40 мс</data> — шаг с семью последовательностями. В таблице указана найденная частота в запросах в секунду, прочерк означает, что вариант не рассчитан.</p>
+
+<div class="tw" data-kind="computed" data-ref="disaggregation"><table>
+<thead><tr><th>Карты</th><th>Orion, 50 мс</th><th>Orion, 40 мс</th><th>Документы, 50 мс</th></tr></thead>
+<tbody>
+<tr><th scope="row">8 вместе</th><td>6,6</td><td>4,0</td><td>4,4</td></tr>
+<tr><th scope="row">1 prefill + 7 decode</th><td>4,9</td><td>4,5</td><td>–</td></tr>
+<tr><th scope="row">2 prefill + 6 decode</th><td>6,0</td><td>3,9</td><td>–</td></tr>
+<tr><th scope="row">3 prefill + 5 decode</th><td>4,9</td><td>–</td><td>–</td></tr>
+<tr><th scope="row">4 prefill + 4 decode</th><td>–</td><td>–</td><td>5,9</td></tr>
+<tr><th scope="row">5 prefill + 3 decode</th><td>–</td><td>–</td><td>6,2</td></tr>
+</tbody></table></div>
+
+<p>При пределе <data data-kind="computed" data-ref="disaggregation">50 мс</data> Orion теряет от разделения. Лучший вариант с двумя картами prefill выдерживает <data data-kind="computed" data-ref="disaggregation">6,0 запроса/с</data>, а те же восемь карт без разделения выдерживают <data data-kind="computed" data-ref="disaggregation">6,6 запроса/с</data>. При пределе <data data-kind="computed" data-ref="disaggregation">40 мс</data> одна карта prefill даёт <data data-kind="computed" data-ref="disaggregation">4,5 запроса/с</data> вместо <data data-kind="computed" data-ref="disaggregation">4,0 запроса/с</data>. Для длинных документов выигрыш существен, <data data-kind="computed" data-ref="disaggregation">6,2 запроса/с</data> вместо <data data-kind="computed" data-ref="disaggregation">4,4 запроса/с</data>.</p>
+
+<p>Соотношение пулов в этом расчёте влияет на результат сильнее, чем само решение о разделении. С одной картой prefill Orion при пределе <data data-kind="computed" data-ref="disaggregation">50 мс</data> упирается в TTFT, 99-й процентиль которого равен <data data-kind="computed" data-ref="disaggregation">969 мс</data>. С тремя картами prefill упирается в TPOT, потому что на пять карт decode приходится слишком много ответов. Нужное соотношение меняется вместе с длиной запросов и ответов, а в течение суток меняются и они. Единый пул распределяет работу между фазами сам, а в разделённом парке для этого приходится менять роли карт.</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">disaggregation.py</span></figcaption>
+<pre><code>"""Те же восемь карт: все выполняют обе фазы или одни prefill, а другие decode."""
+import heapq
+import random
+from collections import defaultdict, deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+CARDS, PLACES = 8, 24                 # мест для последовательностей на карте, глава 6
+KV_BYTES = 147_456                    # KV-кэш одного токена, глава 2
+LINK = 100                            # Гбит/с от карты prefill, допущение
+TTFT, SHARE = 1_000.0, 0.99           # допущения: предел в мс и доля запросов в пределах
+type Load = list[tuple[int, int]]     # токены запроса вне кэша, токены ответа
+
+# Бизнес-единицы из главы 7: общее начало лежит в кэше, остальное вычисляется.
+ORION: Load = [(150, 80), (400, 250), (250, 120), (800, 400), (4_200, 300)]
+DOCUMENTS: Load = [(6_000, 100)]      # допущение: длинные документы без кэша, короткие ответы
+
+
+@dataclass(eq=False)
+class Request:
+    arrived: float
+    prompt: int
+    answer: int
+    left: int                         # сколько prefill осталось
+    first: float = 0.0
+    finished: float = 0.0
+
+
+class Card:
+    def __init__(self, prefill_only: bool = False) -&gt; None:
+        # Без decode на карте некого защищать, поэтому запросы не делятся на части.
+        self.prefill_only = prefill_only
+        self.budget, self.limit = (8_192, 8_192) if prefill_only else (2_048, 1_024)
+        self.waiting: deque[Request] = deque()
+        self.joining: list[Request] = []                      # приняты, но токенов ответа ещё нет
+        self.answering, self.steps = 0, 0
+        self.ends: defaultdict[int, list[Request]] = defaultdict(list)    # номер последнего шага
+        self.busy = False
+        self.link = 0.0                                       # когда освободится сеть
+
+    def active(self) -&gt; int:
+        return len(self.waiting) + len(self.joining) + self.answering
+
+    def step(self) -&gt; float:
+        """Принимает запросы, раздаёт бюджет prefill и возвращает длительность шага."""
+        while self.waiting and len(self.joining) + self.answering &lt; PLACES:
+            self.joining.append(self.waiting.popleft())
+        running = len(self.joining) + self.answering
+        left, prefill = self.budget - self.answering, 0
+        for r in self.joining:
+            part = min(r.left, left, self.limit)
+            r.left, left, prefill = r.left - part, left - part, prefill + part
+        return STEP + PER_SEQUENCE * running + PER_TOKEN * prefill if running else 0.0
+
+    def finish_step(self, now: float) -&gt; tuple[list[Request], list[Request]]:
+        """Запросы, у которых закончился prefill, и запросы, у которых закончился ответ."""
+        self.steps += 1
+        ready = [r for r in self.joining if r.left == 0]
+        self.joining = [r for r in self.joining if r.left &gt; 0]
+        ended = self.ends.pop(self.steps, [])
+        self.answering -= len(ended)
+        for r in ended:
+            r.finished = now
+        if not self.prefill_only:
+            self.answering += len(ready)
+            for r in ready:                                   # шаг дал первый токен
+                r.first = now
+                self.ends[self.steps + r.answer - 1].append(r)
+        return ready, ended
+
+
+def simulate(load: Load, rate: float, prefill: int, link: float, count: int = 2_000) -&gt; list[Request]:
+    """prefill: число карт пула prefill, 0 означает, что каждая карта выполняет обе фазы."""
+    rng = random.Random(5)
+    front = [Card(prefill_only=prefill &gt; 0) for _ in range(prefill or CARDS)]
+    back = [Card() for _ in range(CARDS - prefill)]
+    events: list[tuple[float, int, Request | Card]] = []
+    now, number = 0.0, 0
+    for number in range(count):
+        now += rng.expovariate(rate) * 1_000
+        prompt, answer = rng.choice(load)
+        events.append((now, number, Request(now, prompt, answer, prompt)))
+    done: list[Request] = []
+    while events:
+        now, _, item = heapq.heappop(events)
+        if isinstance(item, Request):
+            card = min(front if item.left else back, key=Card.active)
+            card.waiting.append(item)
+            if card.busy:
+                continue
+        else:
+            card = item
+            ready, ended = card.finish_step(now)
+            done += ended
+            for r in ready if card.prefill_only else []:      # кэш уходит в пул decode
+                card.link = max(card.link, now) + r.prompt * KV_BYTES * 8 / link / 1e6
+                heapq.heappush(events, (card.link, number := number + 1, r))
+        duration = card.step()
+        card.busy = duration &gt; 0
+        if card.busy:
+            heapq.heappush(events, (now + duration, number := number + 1, card))
+    return done
+
+
+def quality(done: list[Request], tpot: float, ttft: float = TTFT) -&gt; tuple[float, float, float]:
+    """Доля запросов в обоих пределах, p99 для TTFT и p99 для TPOT."""
+    waits = [r.first - r.arrived for r in done]
+    paces = [(r.finished - r.first) / (r.answer - 1) for r in done]
+    good = sum(w &lt;= ttft and p &lt;= tpot for w, p in zip(waits, paces, strict=True)) / len(done)
+    tail = int(0.99 * (len(done) - 1))
+    return good, sorted(waits)[tail], sorted(paces)[tail]
+
+
+def sustainable(load: Load, prefill: int, tpot: float, high: float, link: float = LINK,
+                ttft: float = TTFT) -&gt; float:
+    """Наибольшая частота, при которой нужная доля запросов укладывается в оба предела."""
+    low = 0.0
+    for _ in range(6):
+        middle = (low + high) / 2
+        good = quality(simulate(load, middle, prefill, link), tpot, ttft)[0] &gt;= SHARE
+        low, high = (middle, high) if good else (low, middle)
+    return low
+
+
+def estimate(prompt: float, answer: float, tpot: float) -&gt; tuple[float, float, int]:
+    """Оценка по средним без очередей: запросов/с вместе, запросов/с раздельно, карт prefill."""
+    n = min(PLACES, (tpot - STEP) / PER_SEQUENCE)             # последовательностей в пределах TPOT
+    pace = STEP + PER_SEQUENCE * n
+    work = PER_TOKEN * prompt
+    # Prefill удлиняет шаги: помещается меньше последовательностей или, если места заняты, шаги растут.
+    together = (tpot - STEP) / (tpot * (answer * PER_SEQUENCE + work)) if n &lt; PLACES \
+        else PLACES / (answer * pace + PLACES * work)
+    apart, best = max((min(k / (work + STEP + PER_SEQUENCE), (CARDS - k) * n / (answer * pace)), k)
+                      for k in range(1, CARDS))
+    return together * CARDS * 1_000, apart * 1_000, best
+
+
+PROMPTS, ANSWERS = (125, 250, 500, 1_000, 2_000, 4_000, 8_000), (50, 100, 200, 400, 800)
+
+
+if __name__ == "__main__":
+    alone = STEP + PER_SEQUENCE
+    print(f"шаг с одной последовательностью: {alone:.2f} мс; "
+          f"последовательностей при 50 мс: {(50 - STEP) / PER_SEQUENCE:.1f}, "
+          f"при 40 мс: {(40 - STEP) / PER_SEQUENCE:.1f}")
+    prompt, answer = sum(p for p, _ in ORION) / len(ORION), sum(a for _, a in ORION) / len(ORION)
+    print(f"Orion: {prompt:,.0f} токенов prefill, {prompt * PER_TOKEN:.0f} мс, {answer:.0f} токенов ответа")
+    print(f"допущения: TTFT не больше {TTFT:,.0f} мс, {SHARE:.0%} запросов в пределах, канал {LINK} Гбит/с")
+    result = {}
+    for title, load, tpot, high, pools in (("Orion", ORION, 50, 12, (0, 1, 2, 3)), ("Orion", ORION, 40, 8, (0, 1, 2)),
+                                           ("документы", DOCUMENTS, 50, 10, (0, 4, 5))):
+        for k in pools:
+            rate = result[title, tpot, k] = sustainable(load, k, tpot, high)
+            _, wait, pace = quality(simulate(load, rate, k, LINK), tpot)
+            name = f"{k} prefill + {CARDS - k} decode" if k else "8 вместе"
+            print(f"{title}, TPOT {tpot} мс, {name}: {rate:.1f} запроса/с, "
+                  f"TTFT p99 = {wait:.0f} мс, TPOT p99 = {pace:.1f} мс")
+    slow = sustainable(ORION, 2, 50, 12, link=10)
+    print(f"Orion, TPOT 50 мс, 2 prefill + 6 decode, сеть 10 Гбит/с: {slow:.1f} запроса/с")
+    relaxed = [sustainable(ORION, k, 50, 12, ttft=2_000) for k in (0, 1, 2)]
+    print(f"Orion, TPOT 50 мс, TTFT 2,000 мс: 8 вместе {relaxed[0]:.1f} запроса/с, "
+          f"1 prefill + 7 decode {relaxed[1]:.1f} запроса/с, 2 prefill + 6 decode {relaxed[2]:.1f} запроса/с")
+    assert result["Orion", 50, 0] &gt; max(result["Orion", 50, k] for k in (1, 2, 3))
+    assert result["документы", 50, 5] &gt; 1.3 * result["документы", 50, 0]
+    for limit in (50.0, 40.0, 1e9):
+        together, apart, k = estimate(prompt, answer, limit)
+        title = f"TPOT {limit:.0f} мс" if limit &lt; 1e6 else "без предела TPOT"
+        print(f"оценка для Orion, {title}: вместе {together:.1f} запроса/с, раздельно {apart:.1f} запроса/с, "
+              f"карт prefill {k}, разница {apart / together - 1:+.0%}")
+    for title, load in (("Orion", ORION), ("документы", DOCUMENTS)):
+        p, answers = (sum(column) / len(load) for column in ([p for p, _ in load], [a for _, a in load]))
+        shared = 50 / (50 - STEP)                             # время карты на 1 мс полезной работы
+        work = PER_TOKEN * p
+        print(f"{title}, время карты на запрос: decode {answers * PER_SEQUENCE * shared:.0f} мс, "
+              f"prefill вместе {work * shared:.0f} мс, prefill раздельно {work + STEP + PER_SEQUENCE:.0f} мс")
+    print(f"время карты на 1 мс prefill: {50 / (50 - STEP):.1f} мс при 50 мс, {40 / (40 - STEP):.1f} мс при 40 мс")
+    print("выигрыш от разделения, TPOT 50 мс, длина ответа " + ", ".join(map(str, ANSWERS)))
+    for p in PROMPTS:
+        cells = [estimate(p, a, 50) for a in ANSWERS]
+        print(f"запрос {p:,}: " + ", ".join(f"{split / both - 1:+.0%}" for both, split, _ in cells))
+    free = max(split / both - 1 for p in PROMPTS for a in ANSWERS for both, split, _ in [estimate(p, a, 1e9)])
+    print(f"наибольший выигрыш без предела TPOT: {free:+.0%}")
+    assert free &lt; 0</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="self.budget, self.limit">строка 33</span><p>Карта prefill не делит запросы на части, потому что задерживать ей некого. Общая карта использует настройки сервера Orion из главы 6.</p></div>
+<div><span class="at" data-anchor="card.link = max(card.link, now)">строка 96</span><p>Кэш передаётся целиком после prefill, и передачи одной карты идут по очереди.</p></div>
+<div><span class="at" data-anchor="def sustainable(load">строка 114</span><p>Частота ищется делением отрезка пополам за шесть шагов, поэтому её точность составляет 1/64 верхней границы.</p></div>
+<div><span class="at" data-anchor="def estimate(prompt">строка 125</span><p>Оценка по средним значениям не учитывает очередей и предела TTFT. Она нужна, чтобы быстро сравнить много вариантов нагрузки.</p></div>
+</div>
+</figure>
+
+<h3 id="s-11-5"><span class="num">11.5</span>Передача KV-кэша</h3>
+
+<p>После prefill карта decode должна получить кэш всех токенов запроса, которых нет в её собственном кэше. Для Qwen3 8B один токен занимает 147 456 байт. В таблице указаны число токенов вне кэша, объём и время передачи по каналам двух скоростей, если кэш отправляется целиком.</p>
+
+<div class="tw" data-kind="computed" data-ref="kv_transfer"><table>
+<thead><tr><th>Бизнес-единица</th><th>Токены</th><th>Объём</th><th>10 Гбит/с</th><th>100 Гбит/с</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>150</td><td>22 МБ</td><td>17,7 мс</td><td>1,8 мс</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>400</td><td>59 МБ</td><td>47,2 мс</td><td>4,7 мс</td></tr>
+<tr><th scope="row">домашний интернет</th><td>250</td><td>37 МБ</td><td>29,5 мс</td><td>2,9 мс</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>800</td><td>118 МБ</td><td>94,4 мс</td><td>9,4 мс</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>4 200</td><td>619 МБ</td><td>495,5 мс</td><td>49,5 мс</td></tr>
+</tbody></table></div>
+
+<p>На канале <data data-kind="computed" data-ref="kv_transfer">100 Гбит/с</data> передача занимает малую часть TTFT. На канале <data data-kind="computed" data-ref="kv_transfer">10 Гбит/с</data> кэш самого длинного запроса передаётся <data data-kind="computed" data-ref="kv_transfer">495,5 мс</data>, почти вдвое дольше, чем его prefill (<data data-kind="computed" data-ref="kv_transfer">257 мс</data>). В расчёте из <a href="#s-11-4" data-secref="11.4">раздела 11.4</a> такой канал снижает частоту для Orion с <data data-kind="computed" data-ref="disaggregation">6,0 запроса/с</data> до <data data-kind="computed" data-ref="disaggregation">3,2 запроса/с</data>. Устройство сетей между узлами рассматривает <a href="#s-10-5" data-secref="10.5">раздел 10.5</a>.</p>
+
+<p>Минимальную скорость канала задаёт скорость prefill. Карта L4 обрабатывает <data data-kind="computed" data-ref="kv_transfer">16 313 токенов/с</data> и создаёт при этом <data data-kind="computed" data-ref="kv_transfer">19,2 Гбит/с</data> кэша. Это та же граница, при которой в <a href="#s-7-5" data-secref="7.5">разделе 7.5</a> загрузка кэша сравнялась с повторным вычислением. На более медленном канале очередь передач растёт, когда карта prefill занята полностью. Более быстрая карта создаёт кэш быстрее, и граница для неё выше.</p>
+
+<p>Кэш можно отправлять по слоям (layer-wise transfer), не дожидаясь конца prefill. Слой отправляется, как только он вычислен, и передача совпадает по времени с вычислением остальных слоёв. Для 4 200 токенов на канале <data data-kind="computed" data-ref="kv_transfer">25 Гбит/с</data> задержка после prefill сокращается с <data data-kind="computed" data-ref="kv_transfer">198,2 мс</data> до <data data-kind="computed" data-ref="kv_transfer">5,5 мс</data>. На канале <data data-kind="computed" data-ref="kv_transfer">10 Гбит/с</data> остаётся <data data-kind="computed" data-ref="kv_transfer">217,0 мс</data>, поскольку он медленнее, чем создаётся кэш. Авторы Splitwise измерили похожий остаток, около <data data-kind="cited" data-ref="splitwise-transfer">8 мс</data> на A100 и <data data-kind="cited" data-ref="splitwise-transfer">5 мс</data> на H100.<a class="src" data-source="splitwise-transfer" href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noreferrer">Splitwise, раздел VI-A</a></p>
+
+<p>Последовательность обмена зависит от сервера и маршрутизатора. На диаграмме показан порядок, принятый в llm-d 1.1.0 с vLLM. Запрос приходит в под decode, где работает вспомогательный контейнер (sidecar), на диаграмме он назван посредником.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 416" role="img" aria-label="Последовательность разделённого запроса в llm-d: прокси, посредник, сервер prefill, параметры передачи, чтение недостающих блоков кэша сервером decode, ответ" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar11b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="180" y="14" width="365" height="390" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <text x="360" y="34" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">под decode</text>
+  <rect x="5" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="80" y="62" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Прокси</text>
+  <text x="80" y="78" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">шлюз и EPP</text>
+  <path d="M80 86V396" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="190" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="265" y="62" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Посредник</text>
+  <text x="265" y="78" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">llm-d</text>
+  <path d="M265 86V396" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="380" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="455" y="62" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">vLLM, decode</text>
+  <text x="455" y="78" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">kv_consumer</text>
+  <path d="M455 86V396" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="680" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="755" y="62" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">vLLM, prefill</text>
+  <text x="755" y="78" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">kv_producer</text>
+  <path d="M755 86V396" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <g data-step="1" data-caption="Прокси направляет запрос в под decode. Посредник этого пода передаёт его выбранному поду prefill и просит один токен."><path d="M86 118H259" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11b)"/><text x="132" y="111" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос</text><path d="M271 140H749" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11b)"/><text x="648" y="133" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">тот же запрос, max_tokens=1</text></g>
+  <g data-step="2" data-caption="Карта prefill вычисляет ту часть запроса, которой нет в её кэше, и сохраняет готовые блоки."><rect x="747" y="150" width="16" height="54" rx="2" fill="var(--sE)" opacity=".85"/><rect x="773" y="158" width="12" height="14" rx="2" fill="currentColor" opacity=".45"/><rect x="788" y="158" width="12" height="14" rx="2" fill="currentColor" opacity=".45"/><rect x="803" y="158" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="818" y="158" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="833" y="158" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="848" y="158" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><text x="773" y="190" font-family="Inter,sans-serif" font-size="11" fill="currentColor">prefill</text></g>
+  <g data-step="3" data-caption="Ответ содержит адреса блоков. Посредник добавляет их к запросу и передаёт его своему серверу."><path d="M749 222H271" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11b)"/><text x="648" y="215" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">параметры передачи</text><path d="M271 246H449" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11b)"/><text x="360" y="239" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">запрос, параметры</text></g>
+  <g data-step="4" data-caption="Сервер decode читает только недостающие блоки прямо из памяти другой карты. После этого сторона prefill их освобождает."><path d="M749 284H461" fill="none" stroke="var(--sD)" stroke-width="2" marker-end="url(#ar11b)"/><text x="648" y="277" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">недостающие блоки, NIXL</text><rect x="351" y="277" width="12" height="14" rx="2" fill="currentColor" opacity=".45"/><rect x="366" y="277" width="12" height="14" rx="2" fill="currentColor" opacity=".45"/><rect x="381" y="277" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="396" y="277" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="411" y="277" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><rect x="426" y="277" width="12" height="14" rx="2" fill="var(--sD)" stroke="var(--sD)" stroke-width="1.4" opacity=".85"/><text x="769" y="288" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">блоки свободны</text></g>
+  <g data-step="5" data-caption="Сервер decode отвечает. Клиент только теперь видит первый токен, поэтому задержка включает передачу кэша."><rect x="447" y="304" width="16" height="84" rx="2" fill="var(--sC)" opacity=".85"/><text x="473" y="340" font-family="Inter,sans-serif" font-size="11" fill="currentColor">decode</text><path d="M443 366H86" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar11b)"/><text x="132" y="359" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="currentColor">токены ответа</text></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Передача KV-кэша в llm-d. Серые блоки уже были в кэше, цветные вычислены для этого запроса.<a class="src" data-source="llmd-pd" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/disaggregation/pd-disaggregation.md" target="_blank" rel="noreferrer">llm-d 1.1.0, P/D Disaggregation</a></figcaption>
+</figure>
+
+<p>Карта decode запрашивает только недостающие блоки. Соединитель NIXL в vLLM вычитает из длины запроса токены, найденные в собственном кэше префиксов.<a class="src" data-source="vllm-nixl-pull" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, nixl/pull_scheduler.py</a> В диалоге поэтому передаётся в основном новый вопрос, если запрос снова пришёл на ту же карту decode. Маршрутизация по префиксу нужна и в разделённом парке, причём для обоих пулов.</p>
+
+<p>Кэш самих ответов создаётся на карте decode, и в следующем вопросе диалога карта prefill вычисляет эти токены заново. Соединитель NIXL умеет передавать кэш и в обратную сторону. По умолчанию эта возможность выключена. Для неё нужны параметр <code>bidirectional_kv_xfer</code> на обоих серверах и прокси, который запоминает параметры передачи из предыдущего ответа.<a class="src" data-source="vllm-nixl-connector" href="https://docs.vllm.ai/en/v0.36.0/features/nixl_connector_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, NixlConnector</a></p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">kv_transfer.py</span></figcaption>
+<pre><code>"""Перенос KV-кэша с карты prefill на карту decode: объём, время, передача по слоям."""
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, модель шага из главы 6
+LAYERS = 36                           # Qwen3 8B, глава 2
+LAYER_BYTES = 4_096                   # KV-кэш одного токена в одном слое: 147 456 / 36
+TOKEN_BYTES = LAYERS * LAYER_BYTES
+LINKS = (10, 25, 100, 400)            # Гбит/с
+
+# Сколько токенов передать: запрос без начала, которое уже есть на карте decode.
+LOAD = {"массовый рынок": 150, "корпоративные клиенты": 400, "домашний интернет": 250, "оптовые услуги": 800,
+        "эксплуатация сети": 4_200}
+
+
+def milliseconds(size: float, link: float) -&gt; float:
+    return size * 8 / (link * 1e9) * 1_000
+
+
+def whole(tokens: int, link: float) -&gt; float:
+    """Задержка после prefill, если кэш уходит только целиком."""
+    return milliseconds(tokens * TOKEN_BYTES, link)
+
+
+def by_layers(tokens: int, link: float) -&gt; float:
+    """Задержка после prefill, если каждый слой уходит сразу после вычисления."""
+    step = STEP + PER_SEQUENCE + PER_TOKEN * tokens
+    sent = 0.0
+    for layer in range(1, LAYERS + 1):
+        ready = step * layer / LAYERS
+        sent = max(sent, ready) + milliseconds(tokens * LAYER_BYTES, link)
+    return sent - step
+
+
+if __name__ == "__main__":
+    assert TOKEN_BYTES == 147_456
+    speed = 1_000 / PER_TOKEN
+    print(f"prefill карты: {speed:,.0f} токенов/с, создаётся кэша: {speed * TOKEN_BYTES / 1e9:.1f} ГБ/с "
+          f"или {speed * TOKEN_BYTES * 8 / 1e9:.1f} Гбит/с")
+    for unit, tokens in LOAD.items():
+        print(f"{unit}: {tokens:,} токенов, {tokens * TOKEN_BYTES / 1e6:.0f} МБ, "
+              f"prefill {tokens * PER_TOKEN:.0f} мс, "
+              + ", ".join(f"{link} Гбит/с {whole(tokens, link):.1f} мс" for link in LINKS))
+    tokens = LOAD["эксплуатация сети"]
+    for link in LINKS:
+        late, early = whole(tokens, link), by_layers(tokens, link)
+        print(f"{tokens:,} токенов, {link} Гбит/с: целиком {late:.1f} мс, по слоям {early:.1f} мс")
+    mean = sum(LOAD.values()) / len(LOAD)
+    volume = mean * TOKEN_BYTES
+    print(f"средний запрос: {mean:,.0f} токенов, {volume / 1e6:.0f} МБ")
+    for rate in (6.0, 1_000 / (STEP + PER_SEQUENCE + PER_TOKEN * mean)):
+        print(f"{rate:.1f} запроса/с: {rate * volume * 8 / 1e9:.1f} Гбит/с")
+    assert by_layers(tokens, 100) &lt; whole(tokens, 100) / 10 and by_layers(tokens, 10) &gt; whole(tokens, 10) / 3</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="def whole(tokens">строка 17</span><p>Вся передача происходит после prefill и целиком добавляется к TTFT.</p></div>
+<div><span class="at" data-anchor="sent = max(sent, ready)">строка 28</span><p>Слой начинает передаваться, когда он вычислен и канал свободен. На медленном канале второе условие наступает позже, и слои ждут друг друга.</p></div>
+<div><span class="at" data-anchor="for rate in (6.0">строка 48</span><p>Поток данных рассчитан для частоты из предыдущей программы и для полностью занятой карты prefill.</p></div>
+</div>
+</figure>
+
+<p>В vLLM передачу выполняет соединитель (connector), который задаётся параметром <code>--kv-transfer-config</code>. Поле <code>kv_role</code> назначает серверу роль <code>kv_producer</code> или <code>kv_consumer</code>. Документация vLLM 0.36.0 называет раздельный prefill экспериментальным и советует для промышленной эксплуатации два соединителя.<a class="src" data-source="vllm-disagg-prefill" href="https://docs.vllm.ai/en/v0.36.0/features/disagg_prefill/" target="_blank" rel="noreferrer">vLLM 0.36.0, Disaggregated Prefilling</a> Они различаются направлением и моментом передачи.</p>
+
+<ul>
+<li><code>NixlConnector</code> использует библиотеку NIXL. Сервер decode читает кэш из памяти сервера prefill, по умолчанию через библиотеку обмена UCX (Unified Communication X).<a class="src" data-source="vllm-nixl-connector" href="https://docs.vllm.ai/en/v0.36.0/features/nixl_connector_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, NixlConnector</a></li>
+<li><code>MooncakeConnector</code> использует Mooncake Transfer Engine. Сервер prefill сам записывает кэш в память сервера decode. Режим <code>layerwise</code> передаёт готовые слои до конца prefill, но decode в обоих режимах начинается после всех передач.<a class="src" data-source="vllm-mooncake-connector" href="https://docs.vllm.ai/en/v0.36.0/features/mooncake_connector_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, MooncakeConnector</a></li>
+</ul>
+
+<p>Если передача не удалась, vLLM по умолчанию завершает запрос с ошибкой. Значение <code>recompute</code> в поле <code>kv_load_failure_policy</code> заставляет сервер вычислить недостающие блоки заново.<a class="src" data-source="vllm-kv-transfer-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/kv_transfer.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/kv_transfer.py</a> При таком выборе карта decode во время сбоя сети выполняет и prefill, поэтому паузы в ответах растут.</p>
+
+<p>В SGLang роль сервера задаёт параметр <code>--disaggregation-mode</code>, а способ передачи <code>--disaggregation-transfer-backend</code>. По умолчанию используется Mooncake, вместо него можно указать NIXL.<a class="src" data-source="sglang-pd" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/pd_disaggregation.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, PD Disaggregation</a> Быструю передачу NIXL обеспечивает прямой доступ к памяти другого узла по сети (remote direct memory access, RDMA). Без него NIXL переходит на протокол TCP (Transmission Control Protocol), и llm-d считает такой вариант пригодным только для разработки и испытаний.<a class="src" data-source="llmd-pd" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/disaggregation/pd-disaggregation.md" target="_blank" rel="noreferrer">llm-d 1.1.0, P/D Disaggregation</a></p>
+
+<h3 id="s-11-6"><span class="num">11.6</span>Когда разделение выгодно</h3>
+
+<p>Выигрыш определяют три величины: число токенов prefill вне кэша, длина ответа и предел TPOT. Мы оценили все сочетания из семи длин запроса и пяти длин ответа для восьми карт и предела <data data-kind="computed" data-ref="disaggregation">50 мс</data>. Для каждой клетки выбрано лучшее соотношение пулов. Очереди, предел TTFT и передача кэша в оценку не входят, поэтому она показывает разделение с лучшей стороны.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="disaggregation">
+<svg viewBox="0 0 880 354" role="img" aria-label="Карта выигрыша от разделения prefill и decode на восьми картах по длине запроса и ответа: выигрыш растёт к длинным запросам с короткими ответами, а средний запрос Orion лежит там, где выигрыш меньше десяти процентов" xmlns="http://www.w3.org/2000/svg">
+  <text x="360" y="18" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">ответ, токены</text>
+  <text x="20" y="18" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">prefill,</text>
+  <text x="20" y="34" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">токены</text>
+  <text x="176" y="38" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">50</text>
+  <text x="268" y="38" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <text x="360" y="38" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <text x="452" y="38" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">400</text>
+  <text x="544" y="38" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">800</text>
+  <text x="118" y="323" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">125</text>
+  <rect x="130" y="298" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="323" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−18 %</text>
+  <rect x="222" y="298" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="282.7" y="323" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−8 %</text>
+  <rect x="314" y="298" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="323" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−10 %</text>
+  <rect x="406" y="298" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="437.3" y="323" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−11 %</text>
+  <rect x="498" y="298" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="323" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−12 %</text>
+  <text x="118" y="281" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">250</text>
+  <rect x="130" y="256" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="281" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−11 %</text>
+  <rect x="222" y="256" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="281" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−4 %</text>
+  <rect x="314" y="256" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="281" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−8 %</text>
+  <rect x="406" y="256" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="437.3" y="281" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−10 %</text>
+  <rect x="498" y="256" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="281" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−11 %</text>
+  <text x="118" y="239" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">500</text>
+  <rect x="130" y="214" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="130" y="214" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="239" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+3 %</text>
+  <rect x="222" y="214" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="239" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−10 %</text>
+  <rect x="314" y="214" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="239" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−4 %</text>
+  <rect x="406" y="214" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="437.3" y="239" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−8 %</text>
+  <rect x="498" y="214" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="239" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−10 %</text>
+  <text x="118" y="197" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1 000</text>
+  <rect x="130" y="172" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="130" y="172" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="197" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+9 %</text>
+  <rect x="222" y="172" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="222" y="172" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="197" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+3 %</text>
+  <rect x="314" y="172" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="314" y="172" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="197" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+4 %</text>
+  <rect x="406" y="172" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="452" y="188" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−4 %</text>
+  <rect x="498" y="172" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="197" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−8 %</text>
+  <text x="118" y="155" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2 000</text>
+  <rect x="130" y="130" width="92" height="42" fill="var(--sE)" opacity=".45"/>
+  <rect x="130" y="130" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+24 %</text>
+  <rect x="222" y="130" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="222" y="130" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+9 %</text>
+  <rect x="314" y="130" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="314" y="130" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+3 %</text>
+  <rect x="406" y="130" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="406" y="130" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="437.3" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+4 %</text>
+  <rect x="498" y="130" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">−4 %</text>
+  <text x="118" y="113" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4 000</text>
+  <rect x="130" y="88" width="92" height="42" fill="var(--sE)" opacity=".7"/>
+  <rect x="130" y="88" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="113" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+49 %</text>
+  <rect x="222" y="88" width="92" height="42" fill="var(--sE)" opacity=".45"/>
+  <rect x="222" y="88" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="113" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+24 %</text>
+  <rect x="314" y="88" width="92" height="42" fill="var(--sE)" opacity=".45"/>
+  <rect x="314" y="88" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="113" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+16 %</text>
+  <rect x="406" y="88" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="406" y="88" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="466.7" y="113" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+3 %</text>
+  <rect x="498" y="88" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="498" y="88" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="113" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+4 %</text>
+  <text x="118" y="71" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">8 000</text>
+  <rect x="130" y="46" width="92" height="42" fill="var(--sE)" opacity=".7"/>
+  <rect x="130" y="46" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="161.3" y="71" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+74 %</text>
+  <rect x="222" y="46" width="92" height="42" fill="var(--sE)" opacity=".7"/>
+  <rect x="222" y="46" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="253.3" y="71" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+49 %</text>
+  <rect x="314" y="46" width="92" height="42" fill="var(--sE)" opacity=".7"/>
+  <rect x="314" y="46" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="345.3" y="71" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+30 %</text>
+  <rect x="406" y="46" width="92" height="42" fill="var(--sE)" opacity=".45"/>
+  <rect x="406" y="46" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="437.3" y="71" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+22 %</text>
+  <rect x="498" y="46" width="92" height="42" fill="var(--sE)" opacity=".18"/>
+  <rect x="498" y="46" width="92" height="42" fill="none" stroke="var(--line)" stroke-width="1"/>
+  <text x="529.3" y="71" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">+3 %</text>
+  <circle cx="238.4" cy="308.0" r="6.5" fill="var(--paper)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="238.4" y="311.4" text-anchor="middle" font-family="Inter,sans-serif" font-size="10" font-weight="600" fill="currentColor">1</text>
+  <circle cx="389.6" cy="248.5" r="6.5" fill="var(--paper)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="389.6" y="251.9" text-anchor="middle" font-family="Inter,sans-serif" font-size="10" font-weight="600" fill="currentColor">2</text>
+  <circle cx="292.2" cy="277.0" r="6.5" fill="var(--paper)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="292.2" y="280.4" text-anchor="middle" font-family="Inter,sans-serif" font-size="10" font-weight="600" fill="currentColor">3</text>
+  <circle cx="452.0" cy="206.5" r="6.5" fill="var(--paper)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="452" y="209.9" text-anchor="middle" font-family="Inter,sans-serif" font-size="10" font-weight="600" fill="currentColor">4</text>
+  <circle cx="413.8" cy="106.0" r="6.5" fill="var(--paper)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="413.8" y="109.4" text-anchor="middle" font-family="Inter,sans-serif" font-size="10" font-weight="600" fill="currentColor">5</text>
+  <path d="M378.6 176.0l8 8l-8 8l-8 -8z" fill="var(--sA)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="622" y="62" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Изменение частоты запросов</text>
+  <rect x="622" y="76" width="22" height="15" fill="none" stroke="var(--line-strong)" stroke-width="1"/>
+  <text x="654" y="88" font-family="Inter,sans-serif" font-size="11" fill="currentColor">нет выигрыша</text>
+  <rect x="622" y="100" width="22" height="15" fill="var(--sE)" opacity=".18"/>
+  <rect x="622" y="100" width="22" height="15" fill="none" stroke="var(--line-strong)" stroke-width="1"/>
+  <text x="654" y="112" font-family="Inter,sans-serif" font-size="11" fill="currentColor">выигрыш меньше 10 %</text>
+  <rect x="622" y="124" width="22" height="15" fill="var(--sE)" opacity=".45"/>
+  <rect x="622" y="124" width="22" height="15" fill="none" stroke="var(--line-strong)" stroke-width="1"/>
+  <text x="654" y="136" font-family="Inter,sans-serif" font-size="11" fill="currentColor">выигрыш от 10 %</text>
+  <rect x="622" y="148" width="22" height="15" fill="var(--sE)" opacity=".7"/>
+  <rect x="622" y="148" width="22" height="15" fill="none" stroke="var(--line-strong)" stroke-width="1"/>
+  <text x="654" y="160" font-family="Inter,sans-serif" font-size="11" fill="currentColor">выигрыш от 30 %</text>
+  <text x="622" y="200" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Нагрузка Orion</text>
+  <circle cx="633" cy="220" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <text x="633" y="223.6" text-anchor="middle" font-family="Inter,sans-serif" font-size="10.5" font-weight="600" fill="currentColor">1</text>
+  <text x="654" y="224" font-family="Inter,sans-serif" font-size="11" fill="currentColor">массовый рынок</text>
+  <circle cx="633" cy="241" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <text x="633" y="244.6" text-anchor="middle" font-family="Inter,sans-serif" font-size="10.5" font-weight="600" fill="currentColor">2</text>
+  <text x="654" y="245" font-family="Inter,sans-serif" font-size="11" fill="currentColor">корпоративные клиенты</text>
+  <circle cx="633" cy="262" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <text x="633" y="265.6" text-anchor="middle" font-family="Inter,sans-serif" font-size="10.5" font-weight="600" fill="currentColor">3</text>
+  <text x="654" y="266" font-family="Inter,sans-serif" font-size="11" fill="currentColor">домашний интернет</text>
+  <circle cx="633" cy="283" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <text x="633" y="286.6" text-anchor="middle" font-family="Inter,sans-serif" font-size="10.5" font-weight="600" fill="currentColor">4</text>
+  <text x="654" y="287" font-family="Inter,sans-serif" font-size="11" fill="currentColor">оптовые услуги</text>
+  <circle cx="633" cy="304" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <text x="633" y="307.6" text-anchor="middle" font-family="Inter,sans-serif" font-size="10.5" font-weight="600" fill="currentColor">5</text>
+  <text x="654" y="308" font-family="Inter,sans-serif" font-size="11" fill="currentColor">эксплуатация сети</text>
+  <path d="M633.0 317.0l8 8l-8 8l-8 -8z" fill="var(--sA)" stroke="currentColor" stroke-width="1.4"/>
+  <text x="654" y="329" font-family="Inter,sans-serif" font-size="11" fill="currentColor">средний запрос</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Изменение частоты запросов при разделении восьми карт, предел TPOT <data data-kind="computed" data-ref="disaggregation">50 мс</data>. Обе оси логарифмические, prefill учитывает только токены вне кэша. Номерами отмечены бизнес-единицы Orion.</figcaption>
+</figure>
+
+<p>Выигрыш растёт к длинным запросам с короткими ответами. При 8 000 токенов prefill и ответе из 50 токенов он достигает <data data-kind="computed" data-ref="disaggregation">74 %</data>. При 125 токенах prefill разделение проигрывает при любой длине ответа. Значения меняются неравномерно, потому что пул состоит из целых карт, и при неудачном соотношении часть карты простаивает.</p>
+
+<p>Выигрыш меньше 10 % на этой карте мы не считаем основанием для разделения. Средний запрос Orion находится именно в такой области. Оценка обещает для него <data data-kind="computed" data-ref="disaggregation">4 %</data>, а расчёт с очередями из <a href="#s-11-4" data-secref="11.4">раздела 11.4</a> показал потерю. Маленький пул хуже переносит случайные всплески, а оценка по средним значениям этого не учитывает.</p>
+
+<p>Поэтому Orion не стоит разделять prefill и decode при принятых пределах. Маршрутизация по кэшу приносит больше пользы и не требует быстрой сети. В нашем расчёте она сократила среднее TTFT диалогов с <data data-kind="computed" data-ref="cache_aware_router">295 мс</data> до <data data-kind="computed" data-ref="cache_aware_router">85 мс</data>.</p>
+
+<p>Вывод зависит от принятых пределов. Если допустить TTFT до <data data-kind="computed" data-ref="disaggregation">2 000 мс</data>, одна карта prefill и семь карт decode выдерживают <data data-kind="computed" data-ref="disaggregation">7,1 запроса/с</data> против <data data-kind="computed" data-ref="disaggregation">6,6 запроса/с</data> без разделения. Прирост около 8 %, на наш взгляд, не оправдывает второй вид серверов и быструю сеть, но показывает, что без согласованных пределов решение принять нельзя. Вернуться к вопросу следует и в том случае, если предел TPOT станет жёстче или эксплуатация сети начнёт присылать намного больше длинных журналов.</p>
+
+<p>Из этого следует конфигурация Orion. Все восемь реплик входят в один InferencePool и выполняют обе фазы, а маршрут направляет к пулу все запросы.</p>
+
+<figure class="code" data-fold="0" data-run="no"><figcaption><span class="file">inference_pool.yaml</span></figcaption>
+<pre><code># Реплики остаются обычными подами Deployment; пул находит их по метке.
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: orion-qwen3-8b
+  namespace: orion-serving
+spec:
+  selector:
+    matchLabels:
+      app: orion-qwen3-8b            # поды только того же пространства имён
+  targetPorts:
+    - number: 8000                   # порт vLLM в каждом поде
+  endpointPickerRef:                 # Service, если в kind не указано другое
+    name: orion-qwen3-8b-epp
+    port:
+      number: 9002
+    failureMode: FailOpen            # без Endpoint Picker реплику выбирает сам шлюз
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orion-qwen3-8b
+  namespace: orion-serving
+spec:
+  parentRefs:
+    - name: orion-gateway            # Gateway класса, который поддерживает InferencePool
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool        # на месте привычного Service
+          name: orion-qwen3-8b
+      timeouts:
+        request: 300s                # длинный ответ не должен оборваться</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="app: orion-qwen3-8b">строка 10</span><p>Пул выбирает поды только в своём пространстве имён (namespace).</p></div>
+<div><span class="at" data-anchor="name: orion-qwen3-8b-epp">строка 14</span><p>Служба Endpoint Picker устанавливается отдельно, например из llm-d. Без неё этот пример не полон.</p></div>
+<div><span class="at" data-anchor="failureMode: FailOpen">строка 17</span><p>По умолчанию действует FailClose, и при недоступном Endpoint Picker запросы отклоняются.</p></div>
+<div><span class="at" data-anchor="kind: InferencePool        #">строка 34</span><p>Маршрут ссылается на пул там, где обычно указан Service. Шлюз должен поддерживать такой вид ресурса.</p></div>
+</div>
+</figure>
+
+<p>Поле <code>failureMode</code> определяет поведение при отказе Endpoint Picker. При <code>FailOpen</code> шлюз сам выбирает реплику, и парк продолжает отвечать с худшей долей попаданий.<a class="src" data-source="gaie-inferencepool" href="https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/v1.6.2/site-src/api-types/inferencepool.md" target="_blank" rel="noreferrer">Gateway API Inference Extension 1.6.2, InferencePool</a> При значении по умолчанию, <code>FailClose</code>, запросы отклоняются.<a class="src" data-source="llmd-inferencepool" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/api-reference/inferencepool.md" target="_blank" rel="noreferrer">llm-d 1.1.0, InferencePool</a> Для Orion мы выбрали первый вариант, потому что при раздаче по кругу парк из <a href="#s-11-2" data-secref="11.2">раздела 11.2</a> справляется с нагрузкой, хотя и медленнее.</p>
+
+<p>Решение удобно принимать в следующем порядке:</p>
+
+<ol>
+<li>Настроить порядок частей запроса и маршрутизацию, затем измерить число токенов prefill вне кэша. Попадания уменьшают именно ту работу, которую разделение переносит на другие карты.</li>
+<li>Подобрать бюджет шага для prefill по частям и проверить, соблюдается ли TPOT.</li>
+<li>Найти свою нагрузку на карте выигрыша, построенной с измеренными коэффициентами шага.</li>
+<li>Сравнить скорость сети со скоростью создания кэша.</li>
+<li>Испытать оба варианта на одинаковом числе карт, на записанных запросах и с одинаковыми пределами TTFT и TPOT.</li>
+</ol>
+
+<p>Разделять можно и часть нагрузки. В llm-d перед отправкой в пул prefill проверяется, сколько токенов запроса не нашлось в кэше, и короткий остаток вычисляется прямо на карте decode. Сам проект рекомендует разделение для средних и больших моделей, длинных запросов и разреженных моделей со смесью экспертов.<a class="src" data-source="llmd-pd" href="https://github.com/llm-d/llm-d/blob/v1.1.0/docs/architecture/disaggregation/pd-disaggregation.md" target="_blank" rel="noreferrer">llm-d 1.1.0, P/D Disaggregation</a> Исследование на моделях систем приходит к близкому выводу. Разделение полезнее всего при преобладании prefill и для моделей больше 10 миллиардов параметров.<a class="src" data-source="disagg-study" href="https://arxiv.org/abs/2506.05508" target="_blank" rel="noreferrer">Beyond the Buzz, arXiv 2506.05508</a> Qwen3 8B меньше этой границы.</p>
+
+<h3 id="s-11-7" data-level="3"><span class="num">11.7</span>Вглубь: что источники называют пропускной способностью</h3>
+
+<p data-level="3">Документация vLLM 0.36.0 предупреждает, что раздельный prefill не повышает пропускную способность.<a class="src" data-source="vllm-disagg-prefill" href="https://docs.vllm.ai/en/v0.36.0/features/disagg_prefill/" target="_blank" rel="noreferrer">vLLM 0.36.0, Disaggregated Prefilling</a> Описание выпуска SGLang 1.0.0 сообщает для разделённого обслуживания о приросте до <data data-kind="cited" data-ref="sglang-100">59 %</data> на ускоритель.<a class="src" data-source="sglang-100" href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noreferrer">SGLang 1.0.0, описание выпуска</a> Противоречия здесь нет, потому что источники сравнивают разные вещи. В таблице указано, что с чем сравнивалось и при каком условии.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Источник</th><th>Сравнение</th><th>Условие</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM</th><td>раздельно и вместе</td><td>пределы не названы</td></tr>
+<tr><th scope="row">DistServe</th><td>раздельно и вместе</td><td>пределы TTFT и TPOT</td></tr>
+<tr><th scope="row">Splitwise</th><td>раздельно и вместе</td><td>равная цена или мощность</td></tr>
+<tr><th scope="row">SGLang</th><td>раздельно до и после правки</td><td>пределов нет</td></tr>
+</tbody></table></div>
+
+<h4 data-level="3">Без предела TPOT</h4>
+
+<p data-level="3">Наша модель шага подтверждает предупреждение vLLM для случая, когда важна только общая производительность. Если TPOT не ограничен, общая карта заполняет все 24 места, и prefill добавляется к шагам, которые выполнялись бы и без него. Отдельная карта prefill тратит на каждый запрос лишний шаг. Для Orion разделение снижает частоту с <data data-kind="computed" data-ref="disaggregation">11,2 запроса/с</data> до <data data-kind="computed" data-ref="disaggregation">10,0 запроса/с</data>. Среди всех 35 сочетаний лучший результат равен <data data-kind="computed" data-ref="disaggregation">−3 %</data>, то есть выигрыша нет нигде.</p>
+
+<h4 data-level="3">С пределами TTFT и TPOT</h4>
+
+<p data-level="3">DistServe измеряет goodput, то есть частоту запросов, при которой заданная доля запросов укладывается в пределы (<a href="#s-3-5" data-secref="3.5">раздел 3.5</a>). В примере авторов модель с 13 миллиардами параметров получает 512 токенов и отвечает 64 токенами. Одна карта A100 с обеими фазами выдерживает <data data-kind="cited" data-ref="distserve-eval">1,6 запроса/с</data> при <data data-kind="cited" data-ref="distserve-eval">90 %</data> запросов в пределах. Карта только для prefill выдерживает <data data-kind="cited" data-ref="distserve-eval">5,6 запроса/с</data>, а карта только для decode — <data data-kind="cited" data-ref="distserve-eval">10 запросов/с</data>. Две карты prefill и одна карта decode дают вместе <data data-kind="cited" data-ref="distserve-eval">10 запросов/с</data>, или <data data-kind="cited" data-ref="distserve-eval">3,3 запроса/с</data> на карту, в <data data-kind="cited" data-ref="distserve-eval">2,1 раза</data> больше.<a class="src" data-source="distserve-eval" href="https://arxiv.org/html/2401.09670v3" target="_blank" rel="noreferrer">DistServe, версия 3, раздел 1</a></p>
+
+<p data-level="3">Причина прироста та же, что в <a href="#s-11-4" data-secref="11.4">разделе 11.4</a>. Предел TPOT не позволяет общей карте заполнить шаг, а отдельной карте prefill он не мешает. Чем жёстче предел, тем дороже prefill на общей карте. Если пределы ослабить, преимущество исчезает, и результат совпадает с предупреждением vLLM.</p>
+
+<p data-level="3">Splitwise сравнивает целые кластеры и допускает в них машины разных видов. Авторы сообщают о пропускной способности в <data data-kind="cited" data-ref="splitwise-transfer">1,4 раза</data> выше при цене на <data data-kind="cited" data-ref="splitwise-transfer">20 %</data> ниже или в <data data-kind="cited" data-ref="splitwise-transfer">2,35 раза</data> выше при равных цене и мощности.<a class="src" data-source="splitwise-transfer" href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noreferrer">Splitwise, аннотация</a> Часть этого выигрыша создаёт подбор ускорителей под каждую фазу. На восьми одинаковых картах L4 такой возможности нет.</p>
+
+<h4 data-level="3">Что измерено в SGLang</h4>
+
+<p data-level="3">Прирост на <data data-kind="cited" data-ref="sglang-pr-46812">59 %</data> получен между двумя версиями планировщика, и в обеих prefill и decode уже разделены. Девять серверов prefill и один сервер decode на ускорителях GB300 обслуживали 7 480 одновременных сеансов DeepSeek-V4.1-Flash. Общая пропускная способность выросла с <data data-kind="cited" data-ref="sglang-pr-46812">347 197 токенов/с</data> до <data data-kind="cited" data-ref="sglang-pr-46812">551 223 токенов/с</data> на ускоритель. В это число входят токены запросов, и большая их часть взята из кэша.<a class="src" data-source="sglang-pr-46812" href="https://github.com/sgl-project/sglang/pull/46812" target="_blank" rel="noreferrer">SGLang, запрос на слияние 46812</a></p>
+
+<p data-level="3">Правка сохраняет в памяти ускорителя начала тех запросов, которые ждут в очереди prefill. До неё эти начала вытеснялись, и их приходилось загружать из внешнего хранилища. Доля токенов запросов, взятых из внешнего хранилища, снизилась с <data data-kind="cited" data-ref="sglang-pr-46812">74 %</data> до <data data-kind="cited" data-ref="sglang-pr-46812">22 %</data>. Авторы указывают, что правка предотвращает резкое падение пропускной способности при перегрузке и не ускоряет исправно работающую систему. С десятью серверами prefill и 6 400 сеансами изменение составило <data data-kind="cited" data-ref="sglang-pr-46812">−2,5 %</data>, то есть осталось в пределах разброса. Медиана TTFT и после правки равна <data data-kind="cited" data-ref="sglang-pr-46812">31,5 с</data>.<a class="src" data-source="sglang-pr-46812" href="https://github.com/sgl-project/sglang/pull/46812" target="_blank" rel="noreferrer">SGLang, запрос на слияние 46812</a></p>
+
+<p data-level="3">О выборе между общим и разделённым парком эти 59 % ничего не говорят. Они показывают, что и в разделённом парке результат зависит от того, удерживается ли кэш. Поэтому любое сообщение о приросте следует проверять по трём вопросам: с чем сравнивали, какие пределы задержки соблюдались и какие токены засчитаны в пропускную способность.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details><summary>Парк вырос с четырёх реплик до восьми, нагрузка на реплику осталась прежней, запросы раздаются по кругу. Почему среднее TTFT диалогов увеличилось?</summary><div class="ans"><p>Следующий вопрос попадает на реплику с историей диалога в одном случае из восьми, раньше это был один из четырёх. Доля попаданий снижается с 48,4 % до 36,1 %, и карта вычисляет больше токенов на каждый запрос. Помогает привязка сеанса или маршрутизация по префиксу с учётом нагрузки.</p></div></details>
+<details><summary>Маршрутизатор ведёт собственный индекс префиксов. Реплики перевели на карты с меньшей памятью, и доля попаданий упала, хотя запросы не изменились. Что проверить?</summary><div class="ans"><p>Проверить нужно ёмкость индекса. Если она рассчитана на прежние карты, индекс помнит блоки, которые новые карты уже удалили, и отправляет запросы туда, где кэша нет. Ёмкость должна браться из метрик сервера, либо маршрутизатор должен получать события об удалении блоков. Кроме того, меньшая карта сама хранит меньше блоков, и часть падения останется.</p></div></details>
+<details><summary>Запросы из 4 000 токенов вне кэша получают ответы из 100 токенов, предел TPOT равен <data data-kind="computed" data-ref="disaggregation">50 мс</data>. После изменения порядка частей 3 500 токенов каждого запроса берутся из кэша. Стоит ли теперь разделять prefill и decode на восьми картах L4?</summary><div class="ans"><p>До изменения оценка обещала выигрыш 24 %. Теперь вне кэша остаётся 500 токенов, и для той же длины ответа разделение снижает частоту запросов на 10 %. Единый парк с маршрутизацией по кэшу лучше.</p></div></details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>При раздаче по кругу доля попаданий диалогов падает с каждой добавленной репликой, в нашем расчёте с <data data-kind="computed" data-ref="naive_round_robin">89,7 %</data> на одной реплике до <data data-kind="computed" data-ref="naive_round_robin">36,1 %</data> на восьми.</li>
+<li>Оценка реплики должна учитывать и долю запроса в кэше, и нагрузку. Без второго слагаемого все диалоги с общими инструкциями собираются на одной карте.</li>
+<li>InferencePool описывает пул и подключает службу выбора, а сам выбор реплики выполняет Endpoint Picker, который теперь развивается в llm-d.</li>
+<li>Для передачи кэша нужен канал быстрее, чем карта его создаёт, для L4 и Qwen3 8B это <data data-kind="computed" data-ref="kv_transfer">19,2 Гбит/с</data>.</li>
+<li>Разделение prefill и decode повышает частоту запросов при жёстком пределе TPOT, длинных запросах вне кэша и коротких ответах. Без предела TPOT в нашей модели оно её не повышает.</li>
+</ul>
+<p class="seealso"><b>См. также</b> <a href="#ch-6" data-secref="6">Глава 6: батчинг и планирование внутри сервера</a> <a href="#ch-7" data-secref="7">Глава 7: повторное использование KV-кэша</a> <a href="#s-10-5" data-secref="10.5">Раздел 10.5: сеть внутри узла и между узлами</a> <a href="#s-12-5" data-secref="12.5">Раздел 12.5: группа узлов как одно целое</a> <a href="#s-15-2" data-secref="15.2">Раздел 15.2: общая очередь и шумный арендатор</a></p>
+</div>
+</section>

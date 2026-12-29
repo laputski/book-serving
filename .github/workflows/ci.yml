@@ -1,0 +1,53 @@
+# Verify the book: the build is reproducible, both locales are isomorphic,
+# the diagrams obey the rules, every number has a basis, the configurations
+# satisfy their schemas, and the Python listings pass parsing, ruff, mypy and
+# execution on a matrix of Python versions.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:                  # the weekly sync checks its commit before publishing
+    inputs:
+      ref:
+        type: string
+
+permissions:
+  contents: read
+
+# A newer push replaces the run of an older one, so an older page is never published last.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Check dependencies
+        run: pip install -r requirements-check.txt
+
+      - name: The build is reproducible
+        run: |
+          ./build.sh
+          git diff --exit-code serving-advanced.html
+
+      - name: Every check
+        run: ./check_all.sh

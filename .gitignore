@@ -1,0 +1,11 @@
+# Кэши инструментов
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+.pytest_cache/
+*.lock/
+*.html.tmp
+.DS_Store
+.idea
+# Архивы рабочего каталога после приёмки каждой главы
+.snapshots/

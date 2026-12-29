@@ -1,0 +1,135 @@
+{
+ "apps/v1/DaemonSet": {
+  "file": "daemonset-apps-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__apps__v1_openapi.json"
+ },
+ "apps/v1/Deployment": {
+  "file": "deployment-apps-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__apps__v1_openapi.json"
+ },
+ "apps/v1/StatefulSet": {
+  "file": "statefulset-apps-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__apps__v1_openapi.json"
+ },
+ "batch/v1/Job": {
+  "file": "job-batch-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__batch__v1_openapi.json"
+ },
+ "gateway.networking.k8s.io/v1/HTTPRoute": {
+  "file": "httproute-gateway.networking.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.1/config/crd/standard/gateway.networking.k8s.io_httproutes.yaml"
+ },
+ "gateway.networking.k8s.io/v1beta1/HTTPRoute": {
+  "file": "httproute-gateway.networking.k8s.io-v1beta1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.1/config/crd/standard/gateway.networking.k8s.io_httproutes.yaml"
+ },
+ "inference.networking.k8s.io/v1/InferencePool": {
+  "file": "inferencepool-inference.networking.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-inference-extension/v1.6.2/config/crd/bases/inference.networking.k8s.io_inferencepools.yaml"
+ },
+ "keda.sh/v1alpha1/ScaledObject": {
+  "file": "scaledobject-keda.sh-v1alpha1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kedacore/keda/v2.21.2/config/crd/bases/keda.sh_scaledobjects.yaml"
+ },
+ "leaderworkerset.x-k8s.io/v1/LeaderWorkerSet": {
+  "file": "leaderworkerset-leaderworkerset.x-k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes-sigs/lws/v1.1.0/config/crd/bases/leaderworkerset.x-k8s.io_leaderworkersets.yaml"
+ },
+ "monitoring.coreos.com/v1/PrometheusRule": {
+  "file": "prometheusrule-monitoring.coreos.com-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.96.0/example/prometheus-operator-crd/monitoring.coreos.com_prometheusrules.yaml"
+ },
+ "networking.k8s.io/v1/NetworkPolicy": {
+  "file": "networkpolicy-networking.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__networking.k8s.io__v1_openapi.json"
+ },
+ "policy/v1/PodDisruptionBudget": {
+  "file": "poddisruptionbudget-policy-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__policy__v1_openapi.json"
+ },
+ "recipe.yaml": {
+  "by_hand": true,
+  "file": "recipe-llm-compressor.json",
+  "licence": "MIT",
+  "read_at": "2026-12-29",
+  "source": "https://github.com/vllm-project/llm-compressor/blob/0.16.0/src/llmcompressor/modifiers/gptq/base.py"
+ },
+ "resource.k8s.io/v1/DeviceClass": {
+  "file": "deviceclass-resource.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__resource.k8s.io__v1_openapi.json"
+ },
+ "resource.k8s.io/v1/ResourceClaim": {
+  "file": "resourceclaim-resource.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__resource.k8s.io__v1_openapi.json"
+ },
+ "resource.k8s.io/v1/ResourceClaimTemplate": {
+  "file": "resourceclaimtemplate-resource.k8s.io-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/apis__resource.k8s.io__v1_openapi.json"
+ },
+ "v1/ConfigMap": {
+  "file": "configmap-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ },
+ "v1/Namespace": {
+  "file": "namespace-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ },
+ "v1/PersistentVolumeClaim": {
+  "file": "persistentvolumeclaim-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ },
+ "v1/Pod": {
+  "file": "pod-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ },
+ "v1/Secret": {
+  "file": "secret-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ },
+ "v1/Service": {
+  "file": "service-v1.json",
+  "licence": "Apache-2.0",
+  "read_at": "2026-12-29",
+  "source": "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.38.0/api/openapi-spec/v3/api__v1_openapi.json"
+ }
+}

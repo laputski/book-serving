@@ -1,0 +1,43 @@
+<section class="chapter" id="app-b">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Приложение B</p></div>
+  <h2 id="s-b"><span class="num">B</span>Калькулятор памяти ускорителя</h2>
+</div>
+
+<p>Калькулятор складывает веса модели и KV-кэш по формулам <a href="#ch-2" data-secref="2">главы 2</a> и сравнивает сумму с памятью ускорителя. Полосы показывают, как сумма растёт с длиной контекста. Все величины в этом приложении рассчитаны.</p>
+
+<div class="calc" id="calculator">
+  <div class="fields">
+    <label>Модель<select name="model"></select></label>
+    <label>Вторая модель для сравнения<select name="other"></select></label>
+    <label>Токенов в последовательности<input name="context" type="number" value="8192" min="0" step="any"></label>
+    <label>Последовательностей одновременно<input name="sequences" type="number" value="12" min="0" step="any"></label>
+    <label>Бит на параметр весов<input name="wbits" type="number" value="16" min="1" step="any" list="bits"></label>
+    <label>Бит на значение кэша<input name="kbits" type="number" value="16" min="1" step="any" list="bits"></label>
+    <label>Память одного ускорителя<input name="memory" type="number" value="24" min="0" step="any"></label>
+    <label>Единицы памяти<select name="unit"><option value="GiB">ГиБ, 2³⁰ байт</option><option value="GB">ГБ, 10⁹ байт</option></select></label>
+    <label>Резерв памяти, %<input name="reserve" type="number" value="8" min="0" step="any" max="90"></label>
+    <label>Пропускная способность памяти, ГБ/с<input name="bandwidth" type="number" value="0" min="0" step="any"></label>
+    <label class="custom wide" hidden>config.json<textarea name="config" spellcheck="false"></textarea></label>
+    <label class="custom" hidden>Параметров, млрд<input name="parameters" type="number" value="8" min="0" step="any"></label>
+    <datalist id="bits"><option value="4"></option><option value="8"></option><option value="16"></option></datalist>
+  </div>
+  <div class="err" role="status"></div>
+  <div class="results" aria-live="polite"></div>
+  <div class="bars">
+    <p class="legend"><span><i style="background:var(--gB)"></i>веса</span><span><i style="background:var(--gD)"></i>KV-кэш</span><span>вертикальная линия отмечает доступную память одного ускорителя</span></p>
+    <div class="rows"></div>
+  </div>
+  <div class="foot"><button class="ctl" type="button"></button><span>Ссылка сохраняет введённые значения.</span></div>
+</div>
+
+<h3 id="s-b-1"><span class="num">B.1</span>Как читать результат</h3>
+<p>Веса рассчитываются как число параметров, умноженное на разрядность. Если часть тензоров хранится в другом формате, введите среднее число бит. Например, файл Qwen3 8B в формате FP8 занимает 9,2 бита на параметр (<a href="#s-2-5" data-secref="2.5">раздел 2.5</a>).</p>
+<p>Кэш рассчитывается для последовательностей полной длины. Сервер выделяет память блоками по мере порождения, поэтому короткие последовательности занимают меньше, но предел для длинных последовательностей остаётся тем же.</p>
+<p>Число последовательностей и число ускорителей не учитывают графы, активации и обмен между картами. Резерв должен покрывать эти расходы, и его значение берут из замера на своём сервере.</p>
+<p>Предел фазы decode равен пропускной способности памяти, делённой на объём, который читается ради одного токена: активные веса и кэш последовательности. У моделей со смесью экспертов активные веса — это оценка сверху. Реальная скорость ниже предела (<a href="#s-1-4" data-secref="1.4">раздел 1.4</a>).</p>
+
+<h3 id="s-b-2"><span class="num">B.2</span>Данные и образец</h3>
+<p>Поля моделей прочитаны из их репозиториев на Hugging Face, а файл <code>data/models.json</code> хранит ревизию каждого из них. Число параметров включает все тензоры репозитория, в том числе слой предсказания нескольких токенов. В списке есть только модели, файл config.json которых открывается без входа.</p>
+<p>Образцом послужил калькулятор Себастьяна Рашки, в котором представлено больше моделей. Код и текст здесь собственные. Для Gemma 4 31B образец показывает на токен 850 КиБ, потому что предполагает компактную раскладку, при которой ключи и значения глобальных слоёв частично совпадают. Мы считаем их раздельно и получаем 880 КиБ.<a class="src" href="https://sebastianraschka.com/llm-architecture-gallery/memory-calculator/" target="_blank" rel="noreferrer">Sebastian Raschka, LLM Architecture Gallery, Memory Calculator</a></p>
+</section>

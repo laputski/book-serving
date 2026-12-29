@@ -1,0 +1,73 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: meridian-voice
+spec:
+  groups:
+    - name: meridian-voice-objective
+      interval: 30s
+      rules:
+        - record: meridian:finished:rate5m
+          expr: sum(rate(vllm:request_success_total{model_name="meridian-voice"}[5m]))
+        # The bounds 0.2 and 0.02 are set by --custom-histogram-buckets.
+        - record: meridian:late:rate5m
+          expr: |
+            sum(rate(vllm:time_to_first_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:time_to_first_token_seconds_bucket{model_name="meridian-voice",le="0.2"}[5m]))
+            + sum(rate(vllm:request_time_per_output_token_seconds_count{model_name="meridian-voice"}[5m]))
+            - sum(rate(vllm:request_time_per_output_token_seconds_bucket{model_name="meridian-voice",le="0.02"}[5m]))
+            + sum(rate(vllm:request_success_total{model_name="meridian-voice",finished_reason="error"}[5m]))
+        # At least 2% of the 30-day error budget was spent in an hour
+        - alert: MeridianVoiceBudgetFast
+          expr: |
+            avg_over_time(meridian:late:rate5m[1h]) > 14.4 * 0.01 * avg_over_time(meridian:finished:rate5m[1h])
+            and meridian:late:rate5m > 14.4 * 0.01 * meridian:finished:rate5m
+            and avg_over_time(meridian:late:rate5m[1h]) * 3600 >= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 2% of the 30-day error budget was spent in an hour"
+        # At least 5% of the error budget was spent in six hours
+        - alert: MeridianVoiceBudgetSlow
+          expr: |
+            avg_over_time(meridian:late:rate5m[6h]) > 6 * 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+            and avg_over_time(meridian:late:rate5m[30m]) > 6 * 0.01 * avg_over_time(meridian:finished:rate5m[30m])
+            and avg_over_time(meridian:late:rate5m[6h]) * 6 * 3600 >= 10
+          labels: {severity: page}
+          annotations:
+            summary: "At least 5% of the error budget was spent in six hours"
+        # At least 10% of the error budget was spent in three days
+        - alert: MeridianVoiceBudgetTicket
+          expr: |
+            avg_over_time(meridian:late:rate5m[3d]) > 0.01 * avg_over_time(meridian:finished:rate5m[3d])
+            and avg_over_time(meridian:late:rate5m[6h]) > 0.01 * avg_over_time(meridian:finished:rate5m[6h])
+          labels: {severity: ticket}
+          annotations:
+            summary: "At least 10% of the error budget was spent in three days"
+        # Fewer than two replicas report metrics
+        - alert: MeridianVoiceReplicasLost
+          expr: (count(vllm:num_requests_running{model_name="meridian-voice"}) or vector(0)) < 2
+          for: 2m
+          labels: {severity: page}
+          annotations:
+            summary: "Fewer than two replicas report metrics"
+    - name: meridian-voice-cards
+      rules:
+        # The card lowers its clocks because of heat more than 10% of the time
+        - alert: CardThermalThrottle
+          expr: rate(DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL[10m]) > 0.1
+          for: 10m
+          labels: {severity: ticket}
+          annotations:
+            summary: "The card lowers its clocks because of heat more than 10% of the time"
+        # Last Xid code
+        - alert: CardXid
+          expr: DCGM_FI_DEV_XID_ERROR > 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "Last Xid code: {{ $value }}"
+        # A damaged memory row could not be replaced
+        - alert: CardRowRemapFailed
+          expr: DCGM_FI_DEV_ROW_REMAP_FAILED > 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "A damaged memory row could not be replaced"

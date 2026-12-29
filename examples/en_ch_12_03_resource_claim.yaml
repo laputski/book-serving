@@ -1,0 +1,41 @@
+# Kubernetes 1.38, NVIDIA DRA driver 0.5.1. The administrator creates the classes.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: l4
+spec:
+  extendedResourceName: orion.example/l4
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == 'gpu.nvidia.com' &&
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &&
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA L4'
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: h200-nvl
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == 'gpu.nvidia.com' &&
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &&
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA H200 NVL'
+---
+# The team that runs the model creates the template next to its pods.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: four-h200-nvl
+  namespace: model
+spec:
+  spec:
+    devices:
+      requests:
+        - name: cards
+          exactly:
+            deviceClassName: h200-nvl
+            allocationMode: ExactCount
+            count: 4

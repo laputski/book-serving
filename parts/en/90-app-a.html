@@ -1,0 +1,166 @@
+<section class="chapter" id="app-a">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Appendix A</p></div>
+  <h2 id="s-a"><span class="num">A</span>Reference of server options and metrics</h2>
+</div>
+
+<p>The tables hold the options and metrics that are most often changed or watched in operation. The link in the last column leads to the section that explains the effect of the option or the quantity the metric shows. The names and defaults belong to vLLM 0.36.0, SGLang 1.0.1 and llama.cpp b13793. Check them again for another version, because the servers often change both.</p>
+
+<h3 id="s-a-1"><span class="num">A.1</span>vLLM options</h3>
+
+<p>The options are passed to <code>vllm serve</code>. The default sequence limit and token budget depend on the memory of the card. The smaller values apply to cards with less than 70 GiB and to the A100.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, arg_utils.py</a></p>
+
+<div class="tw"><table data-server="vllm">
+<thead><tr><th>Option</th><th>What it sets</th><th>Default</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--gpu-memory-utilization</code></th><td>share of the card memory the server may use</td><td>measured at start-up</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-memory-bytes</code></th><td>size of the KV cache per card; skips the memory measurement</td><td>unset</td><td><a href="#s-5-8" data-secref="5.8">5.8</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-dtype</code></th><td>format of keys and values in the cache</td><td>auto</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--max-model-len</code></th><td>longest request, answer included</td><td>from the model</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>--max-num-seqs</code></th><td>sequences in one step</td><td>256 or 1,024, depending on the card</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--max-num-batched-tokens</code></th><td>token budget of one step</td><td>2,048, 8,192 or 16,384, depending on the card</td><td><a href="#s-6-4" data-secref="6.4">6.4</a></td></tr>
+<tr><th scope="row"><code>--long-prefill-token-threshold</code></th><td>token limit of one request in a step</td><td>0, no limit</td><td><a href="#s-6-4" data-secref="6.4">6.4</a></td></tr>
+<tr><th scope="row"><code>--max-num-queued-reqs</code></th><td>accepted requests, running and waiting; the rest receive code 503</td><td>no limit</td><td><a href="#s-15-4" data-secref="15.4">15.4</a></td></tr>
+<tr><th scope="row"><code>--scheduling-policy</code></th><td>order in which requests enter the batch</td><td>fcfs</td><td><a href="#s-6-8" data-secref="6.8">6.8</a></td></tr>
+<tr><th scope="row"><code>--watermark</code></th><td>share of cache blocks kept free on admission</td><td>0</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-prefix-caching</code></th><td>reuse of the cache of shared prefixes</td><td>on</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--prefix-caching-hash-algo</code></th><td>hash function for the blocks</td><td>sha256</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--kv-offloading-size</code></th><td>node memory for the offloaded cache, in gibibytes</td><td>off</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--speculative-config</code></th><td>method and depth of speculative decoding</td><td>off</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--tensor-parallel-size</code></th><td>cards for tensor parallelism</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--pipeline-parallel-size</code></th><td>pipeline stages</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--enable-expert-parallel</code></th><td>whole MoE experts on different cards</td><td>off</td><td><a href="#s-10-4" data-secref="10.4">10.4</a></td></tr>
+<tr><th scope="row"><code>--kv-transfer-config</code></th><td>transfer of the cache between replicas</td><td>unset</td><td><a href="#s-11-5" data-secref="11.5">11.5</a></td></tr>
+<tr><th scope="row"><code>--load-format</code></th><td>how the weights are read</td><td>auto</td><td><a href="#s-13-4" data-secref="13.4">13.4</a></td></tr>
+<tr><th scope="row"><code>--revision</code></th><td>revision of the weights</td><td>default branch</td><td><a href="#s-5-3" data-secref="5.3">5.3</a></td></tr>
+<tr><th scope="row"><code>--shutdown-timeout</code></th><td>time to finish requests in flight, in seconds</td><td>0, requests are aborted</td><td><a href="#s-13-6" data-secref="13.6">13.6</a></td></tr>
+<tr><th scope="row"><code>--enforce-eager</code></th><td>start without CUDA graphs</td><td>off</td><td><a href="#s-5-8" data-secref="5.8">5.8</a></td></tr>
+<tr><th scope="row"><code>--max-loras</code></th><td>LoRA adapters in one batch</td><td>1</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--max-cpu-loras</code></th><td>adapters kept in node memory</td><td>equal to <code>--max-loras</code></td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--max-lora-rank</code></th><td>highest adapter rank</td><td>16</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--enable-prompt-tokens-details</code></th><td>cached token count in the response</td><td>off</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>--api-key</code></th><td>access key for the API paths</td><td>unset</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+<tr><th scope="row"><code>--trust-remote-code</code></th><td>execution of code from the model repository</td><td>off</td><td><a href="#s-16-7" data-secref="16.7">16.7</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-2"><span class="num">A.2</span>SGLang options</h3>
+
+<p>The options are passed to <code>python -m sglang.launch_server</code>. When the number of running requests, the prefill chunk and the memory share are unset, the server chooses them at start-up.<a class="src" data-source="sglang-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, server arguments</a></p>
+
+<div class="tw"><table data-server="sglang">
+<thead><tr><th>Option</th><th>What it sets</th><th>Default</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--mem-fraction-static</code></th><td>share of the card memory for weights and KV cache</td><td>automatic</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--context-length</code></th><td>longest request, answer included</td><td>from the model</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--max-running-requests</code></th><td>requests running at the same time</td><td>unset</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--kv-cache-dtype</code></th><td>format of keys and values in the cache</td><td>auto</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--chunked-prefill-size</code></th><td>largest prefill chunk, in tokens</td><td>unset</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-mixed-chunk</code></th><td>prefill and decode in one step</td><td>off</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--schedule-policy</code></th><td>order in which requests are admitted</td><td>fcfs</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--schedule-conservativeness</code></th><td>caution when admitting new requests</td><td>1.0</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>--enable-hierarchical-cache</code></th><td>offloading of the cache to node memory</td><td>off</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--hicache-ratio</code></th><td>size of the cache in node memory relative to the cache on the card</td><td>2.0 when offloading is on</td><td><a href="#s-7-5" data-secref="7.5">7.5</a></td></tr>
+<tr><th scope="row"><code>--speculative-algorithm</code></th><td>method of speculative decoding</td><td>off</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--speculative-adaptive</code></th><td>depth adjusted to the share of accepted tokens</td><td>off</td><td><a href="#s-8-5" data-secref="8.5">8.5</a></td></tr>
+<tr><th scope="row"><code>--tensor-parallel-size</code></th><td>cards for tensor parallelism</td><td>1</td><td><a href="#s-10-7" data-secref="10.7">10.7</a></td></tr>
+<tr><th scope="row"><code>--disaggregation-mode</code></th><td>role of the server, prefill or decode</td><td>unset</td><td><a href="#s-11-5" data-secref="11.5">11.5</a></td></tr>
+<tr><th scope="row"><code>--max-device-loras</code></th><td>adapters in card memory, with one slot for the base model</td><td>8</td><td><a href="#s-15-5" data-secref="15.5">15.5</a></td></tr>
+<tr><th scope="row"><code>--enable-metrics</code></th><td>publication of metrics</td><td>off</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--allow-auto-truncate</code></th><td>truncation of a request that is too long</td><td>off</td><td><a href="#s-5-7" data-secref="5.7">5.7</a></td></tr>
+<tr><th scope="row"><code>--api-key</code></th><td>access key for the API</td><td>unset</td><td><a href="#s-5-4" data-secref="5.4">5.4</a></td></tr>
+<tr><th scope="row"><code>--admin-api-key</code></th><td>separate key for the control paths</td><td>unset</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+<tr><th scope="row"><code>--no-allow-local-media-files</code></th><td>stops clients from naming files on the node</td><td>reading is allowed</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-3"><span class="num">A.3</span>llama-server options</h3>
+
+<p>The program <code>llama-server</code> is part of llama.cpp. Almost every option can also be set through an environment variable whose name begins with <code>LLAMA_ARG_</code>.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<div class="tw"><table data-server="llama-server">
+<thead><tr><th>Option</th><th>What it sets</th><th>Default</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--ctx-size</code></th><td>total context of all slots, in tokens</td><td>from the model</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--parallel</code></th><td>slots, that is, simultaneous requests</td><td>automatic</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--n-gpu-layers</code></th><td>layers held in accelerator memory</td><td>auto</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--cache-type-k</code></th><td>format of keys in the cache</td><td>f16</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--cache-type-v</code></th><td>format of values in the cache</td><td>f16</td><td><a href="#s-9-3" data-secref="9.3">9.3</a></td></tr>
+<tr><th scope="row"><code>--cache-ram</code></th><td>node memory for earlier prompts, in mebibytes</td><td>8,192</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--no-cache-prompt</code></th><td>switches the prompt cache off</td><td>the cache is on</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>--slot-prompt-similarity</code></th><td>share of matching tokens that gives a request a slot with a ready cache</td><td>0.10</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+<tr><th scope="row"><code>--spec-type</code></th><td>method of speculative decoding</td><td>none</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--spec-draft-n-max</code></th><td>draft tokens per verification</td><td>3</td><td><a href="#s-8-4" data-secref="8.4">8.4</a></td></tr>
+<tr><th scope="row"><code>--metrics</code></th><td>publication of metrics</td><td>off</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>--api-key-file</code></th><td>file with the access keys</td><td>unset</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--no-slots</code></th><td>switches off the path with the state of the slots</td><td>the path is open</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--offline</code></th><td>no access to the network</td><td>off</td><td><a href="#s-5-5" data-secref="5.5">5.5</a></td></tr>
+<tr><th scope="row"><code>--tools</code></th><td>built-in tools, command execution included</td><td>off</td><td><a href="#s-16-2" data-secref="16.2">16.2</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-4"><span class="num">A.4</span>Server metrics</h3>
+
+<p>The metrics are served at <code>/metrics</code> in the Prometheus format. vLLM always publishes them, SGLang needs <code>--enable-metrics</code>, and llama-server needs <code>--metrics</code>. The first table lists the metrics of vLLM.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>What it shows</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>vllm:time_<wbr>to_<wbr>first_<wbr>token_<wbr>seconds</code></th><td>time to first token, histogram</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:inter_<wbr>token_<wbr>latency_<wbr>seconds</code></th><td>inter-token latency, histogram</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>time_<wbr>per_<wbr>output_<wbr>token_<wbr>seconds</code></th><td>mean time per output token of a request, histogram</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>queue_<wbr>time_<wbr>seconds</code></th><td>time spent in the queue, histogram</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>prefill_<wbr>time_<wbr>seconds</code></th><td>duration of prefill, histogram</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>requests_<wbr>running</code></th><td>requests running</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>requests_<wbr>waiting</code></th><td>requests waiting</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:kv_<wbr>cache_<wbr>usage_<wbr>perc</code></th><td>occupied share of the KV cache, from 0 to 1</td><td><a href="#s-2-7" data-secref="2.7">2.7</a></td></tr>
+<tr><th scope="row"><code>vllm:num_<wbr>preemptions_<wbr>total</code></th><td>preemptions since the start</td><td><a href="#s-6-6" data-secref="6.6">6.6</a></td></tr>
+<tr><th scope="row"><code>vllm:prefix_<wbr>cache_<wbr>hits_<wbr>total</code></th><td>tokens found in the prefix cache</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>vllm:prefix_<wbr>cache_<wbr>queries_<wbr>total</code></th><td>tokens looked up in the prefix cache</td><td><a href="#s-7-2" data-secref="7.2">7.2</a></td></tr>
+<tr><th scope="row"><code>vllm:request_<wbr>success_<wbr>total</code></th><td>finished requests with the reason</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>vllm:admission_<wbr>rejections_<wbr>total</code></th><td>requests refused on admission</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+</tbody>
+</table></div>
+
+<p>SGLang has similar metrics under different names.<a class="src" data-source="sglang-metrics-doc" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/references/production_metrics.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Production Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>What it shows</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>sglang:time_<wbr>to_<wbr>first_<wbr>token_<wbr>seconds</code></th><td>time to first token, histogram</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>sglang:inter_<wbr>token_<wbr>latency_<wbr>seconds</code></th><td>inter-token latency, histogram</td><td><a href="#s-1-3" data-secref="1.3">1.3</a></td></tr>
+<tr><th scope="row"><code>sglang:num_<wbr>running_<wbr>reqs</code></th><td>requests running</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:num_<wbr>queue_<wbr>reqs</code></th><td>requests waiting</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:token_<wbr>usage</code></th><td>occupied share of the token slots in the KV cache</td><td><a href="#s-13-3" data-secref="13.3">13.3</a></td></tr>
+<tr><th scope="row"><code>sglang:cache_<wbr>hit_<wbr>rate</code></th><td>hit rate of the prefix cache</td><td><a href="#s-7-3" data-secref="7.3">7.3</a></td></tr>
+</tbody>
+</table></div>
+
+<p>The metrics of llama-server describe slots and mean speeds. They include no histograms of response time, so percentiles are measured on the client side.<a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>What it shows</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>llamacpp:requests_<wbr>processing</code></th><td>requests running</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:requests_<wbr>deferred</code></th><td>requests deferred</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:n_<wbr>busy_<wbr>slots_<wbr>per_<wbr>decode</code></th><td>mean number of busy slots per step</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:prompt_<wbr>tokens_<wbr>seconds</code></th><td>mean prefill speed</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+<tr><th scope="row"><code>llamacpp:predicted_<wbr>tokens_<wbr>seconds</code></th><td>mean generation speed</td><td><a href="#s-6-7" data-secref="6.7">6.7</a></td></tr>
+</tbody>
+</table></div>
+
+<h3 id="s-a-5"><span class="num">A.5</span>Metrics of NVIDIA cards</h3>
+
+<p>These metrics come from dcgm-exporter 4.9.0. The counter of time under thermal throttling is commented out in the default set and has to be enabled in the counter file.<a class="src" data-source="dcgm-counters" href="https://github.com/NVIDIA/dcgm-exporter/blob/4.9.0/etc/default-counters.csv" target="_blank" rel="noreferrer">dcgm-exporter 4.9.0, default-counters.csv</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Metric</th><th>What it shows</th><th>Section</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>SM_<wbr>CLOCK_<wbr>HERTZ</code></th><td>clock of the compute units</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>GPU_<wbr>UTIL_<wbr>RATIO</code></th><td>share of time in which the card ran at least one kernel</td><td><a href="#s-13-2" data-secref="13.2">13.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>GPU_<wbr>THERMAL_<wbr>THROTTLE_<wbr>SECONDS_<wbr>TOTAL</code></th><td>time at a clock lowered by heat</td><td><a href="#s-14-2" data-secref="14.2">14.2</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>ROW_<wbr>REMAP_<wbr>FAILED</code></th><td>a failed remapping of a memory row</td><td><a href="#s-14-5" data-secref="14.5">14.5</a></td></tr>
+<tr><th scope="row"><code>DCGM_<wbr>FI_<wbr>DEV_<wbr>XID_<wbr>ERROR</code></th><td>code of the last driver error</td><td><a href="#s-14-5" data-secref="14.5">14.5</a></td></tr>
+</tbody>
+</table></div>
+</section>

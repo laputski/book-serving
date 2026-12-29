@@ -1,0 +1,788 @@
+<!-- ────────────────────────── ГЛАВА 13 ────────────────────────── -->
+<section class="chapter" id="ch-13">
+<div class="chead">
+  <div class="row"><p class="eyebrow">Глава тринадцатая</p><span class="strata" role="img" aria-label="Слои главы: ускорители и сеть, платформа и эксплуатация"><i></i><i></i><i></i><i></i><i data-s="E"></i><i data-s="F"></i><i></i></span></div>
+  <h2 id="s-13"><span class="num">13</span>Масштабирование, холодный старт и доставка весов</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>объяснить, почему по загрузке GPU нельзя узнать, сколько реплик не хватает;</li>
+<li>выбрать сигнал очереди и рассчитать его порог по требованию к задержке;</li>
+<li>разложить запуск реплики на этапы и найти тот, который сокращают первым;</li>
+<li>сравнить способы доставки весов в зависимости от числа узлов;</li>
+<li>настроить Kubernetes Event-driven Autoscaling (KEDA) с сигналом очереди, расписанием и резервным значением.</li>
+</ul>
+</div>
+
+<h3 id="s-13-1"><span class="num">13.1</span>Задача: ночной пик Transkontinent</h3>
+<div class="rec">
+  <span class="name"><a href="#s-g-2" data-secref="G.2">Досье CF3 · Transkontinent Logistics</a></span>
+  <span class="tag">1 500 токенов на входе, 120 в ответе</span>
+  <span class="tag">Qwen3 8B</span>
+  <span class="tag">ночной пик</span>
+  <span>грузовой перевозчик, работающий в шести странах</span>
+</div>
+
+<p>Transkontinent обрабатывает <data data-kind="required" data-ref="CF3">40 000 отправлений в сутки</data>. Модель читает документы отправления и возвращает отправителя, получателя, вес и таможенные коды в заданной форме. 95-й процентиль времени обработки документа не должен превышать <data data-kind="required" data-ref="CF3">8 секунд</data>. Модель получает уже извлечённый текст. Распознавание сканов в этой книге не рассматривается.</p>
+
+<p>В досье заданы число отправлений и предел времени. Остальные параметры нагрузки мы принимаем для расчёта. На отправление в среднем приходится четыре документа. В документе 1 500 токенов, а в ответе от 90 до 150 токенов, в среднем 120. Большинство складов отправляет бумаги за день при закрытии, поэтому нагрузка растёт с 21:00 и остаётся высокой до середины ночи.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Время</th><th>Документов в секунду</th></tr></thead>
+<tbody>
+<tr><th scope="row">с 2:45 до 21:00</th><td>0,6</td></tr>
+<tr><th scope="row">с 21:00 до 21:15</th><td>растёт с 0,6 до 6,6</td></tr>
+<tr><th scope="row">с 21:15 до 1:30</th><td>6,6</td></tr>
+<tr><th scope="row">с 1:30 до 2:45</th><td>снижается с 6,6 до 0,6</td></tr>
+</tbody></table></div>
+
+<p>В сумме такой профиль даёт <data data-kind="computed" data-ref="naive_autoscaler">159 840</data> документов в сутки, то есть около четырёх на отправление. На пике нагрузка в одиннадцать раз выше спокойной, и она достигает этого уровня за пятнадцать минут.</p>
+
+<p>Qwen3 8B в восьмибитном формате с плавающей точкой (FP8) работает на картах L4 с 24 ГБ памяти, по одной карте на реплику. <b>Реплика</b> (replica) представляет собой одну копию сервера со своей картой. Длительность шага берём из модели <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>, которая опирается на границы из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>. В ней на последовательность приходится 3 350 токенов кэша. Документы короче, и с этой стороны расчёт взят с небольшим запасом. Сама модель даёт верхнюю границу скорости, поэтому реальному серверу может понадобиться больше реплик. Как меняется парк при половинной скорости, показано в <a href="#s-17-6" data-secref="17.6">разделе 17.6</a>.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_autoscaler"><table>
+<thead><tr><th>Документов сразу</th><th>Время на документ</th><th>Документов в секунду</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>3,6 с</td><td>0,28</td></tr>
+<tr><th scope="row">7</th><td>5,3 с</td><td>1,32</td></tr>
+<tr><th scope="row">10</th><td>6,2 с</td><td>1,62</td></tr>
+</tbody></table></div>
+
+<p>При десяти документах сразу реплика тратит на документ <data data-kind="computed" data-ref="naive_autoscaler">6,2 с</data>. На ожидание остаётся меньше двух секунд. Поэтому мы запускаем сервер с параметром <code>--max-num-seqs 10</code>. Память допускает больше: десять документов занимают в кэше 16 500 токенов, а на карте, по расчёту <a href="#s-2-5" data-secref="2.5">раздела 2.5</a>, есть место для 24 последовательностей по 3 500 токенов. Реплику здесь ограничивает предел времени, а памяти хватает с запасом.</p>
+
+<p>На пике при наибольшей частоте нужно <data data-kind="computed" data-ref="naive_autoscaler">4,1</data> реплики, то есть не менее пяти. В спокойные часы достаточно одной, но мы держим две на случай отказа карты. Постоянный парк из восьми реплик расходовал бы 192 реплико-часа в сутки, причём большую часть времени карты почти простаивали бы. Задача состоит в том, чтобы добавлять реплики раньше, чем документы начнут долго ждать, и убирать их после пика.</p>
+
+<h3 id="s-13-2"><span class="num">13.2</span>Почему загрузка GPU не годится как сигнал</h3>
+
+<p>Загрузка, которую показывает <code>nvidia-smi</code>, — это доля времени, когда на карте выполнялась хотя бы одна программа. Период измерения составляет от <data data-kind="cited" data-ref="nvidia-smi-utilization">1/6 секунды до 1 секунды</data> в зависимости от карты.<a class="src" data-source="nvidia-smi-utilization" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, документация nvidia-smi</a> Какую часть карты занимала программа, это значение не сообщает. Сервер с одной последовательностью выполняет шаг за шагом без пауз, и его загрузка близка к 100 %, как и при десяти.</p>
+
+<p>В Kubernetes эта метрика обычно поступает от dcgm-exporter, который опрашивает карты через NVIDIA Data Center GPU Manager (DCGM). Много лет она называлась <code>DCGM_FI_DEV_GPU_UTIL</code> и выражалась в процентах. Начиная с версии 4.9.0 стандартный набор содержит <code>DCGM_FI_DEV_GPU_UTIL_RATIO</code> со значениями от 0 до 1.<a class="src" data-source="dcgm-exporter" href="https://github.com/NVIDIA/dcgm-exporter/releases" target="_blank" rel="noreferrer">dcgm-exporter, выпуски</a> После такого обновления запрос со старым именем ничего не возвращает, а порог 80 никогда не достигается. Более подробные метрики DCGM тоже не решают задачу. Активность вычислительных блоков учитывает и то время, когда они ждут память.<a class="src" data-source="dcgm-profiling" href="https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html" target="_blank" rel="noreferrer">NVIDIA DCGM, Feature Overview</a></p>
+
+<p>Листинг моделирует сутки Transkontinent с масштабированием по загрузке. Каждые 15 модельных секунд суммарная загрузка делится на целевую и округляется вверх, как это делает горизонтальное автомасштабирование подов (Horizontal Pod Autoscaler, HPA) в Kubernetes. Новая реплика начинает принимать документы через десять минут.</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">naive_autoscaler.py</span></figcaption><pre><code>import heapq
+import math
+import random
+from collections import deque
+from collections.abc import Callable
+from itertools import pairwise
+
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * 1.5    # секунды на шаг, глава 6
+OUTPUT, PLACES, LIMIT = (90, 105, 120, 135, 150), 10, 8.0      # токены ответа, мест на реплику, секунды
+LEAST, MOST, TICK, WINDOW = 2, 10, 15, 300                     # реплики, реплики, секунды, секунды
+LOW, HIGH = 0.6, 6.6                                           # документы в секунду
+KNOTS = ((0, LOW), (9, LOW), (9.25, HIGH), (13.5, HIGH), (14.75, LOW), (24, LOW))   # часы после полудня
+
+Signal = Callable[[float, int, int, float], float]
+
+
+def rate(second: float) -&gt; float:
+    hour = second / 3600
+    for (a, low), (b, high) in pairwise(KNOTS):
+        if hour &lt;= b:
+            return low + (high - low) * (hour - a) / (b - a)
+    return LOW
+
+
+class Replica:
+    def __init__(self, born: float, ready: float) -&gt; None:
+        self.born, self.ready, self.clock = born, ready, ready
+        self.tokens = self.busy = 0.0
+        self.running: list[tuple[float, float]] = []
+        self.waiting: deque[tuple[float, int]] = deque()
+        self.leaving = False
+
+    def requests(self) -&gt; int:
+        return len(self.running) + len(self.waiting)
+
+    def advance(self, now: float, finished: list[tuple[float, float]]) -&gt; None:
+        while self.clock &lt;= now:
+            while self.waiting and len(self.running) &lt; PLACES and self.clock &lt;= now:
+                arrival, output = self.waiting.popleft()
+                self.clock = max(self.clock, arrival) + PREFILL
+                self.busy += PREFILL
+                heapq.heappush(self.running, (self.tokens + output, arrival))
+            if not self.running:
+                self.clock = now
+                return
+            step = STEP + PER_SEQUENCE * len(self.running)
+            left = (self.running[0][0] - self.tokens) * step
+            span = max(0.0, min(left, now - self.clock))
+            self.tokens, self.busy, self.clock = self.tokens + span / step, self.busy + span, self.clock + span
+            if span &lt; left:
+                return
+            self.tokens, arrival = heapq.heappop(self.running)
+            finished.append((arrival, self.clock - arrival))
+
+
+def simulate(signal: Signal, start: float) -&gt; tuple[list[tuple[float, float]], float, dict[int, list[float]]]:
+    rng, hours = random.Random(1), 0.0
+    finished: list[tuple[float, float]] = []
+    fleet, wishes = [Replica(0, 0) for _ in range(LEAST)], deque[int](maxlen=WINDOW // TICK)
+    trace: dict[int, list[float]] = {}
+    arrival = rng.expovariate(LOW)
+    for now in range(TICK, 86400 + TICK, TICK):
+        while arrival &lt; now:
+            serving = [r for r in fleet if r.ready &lt;= arrival and not r.leaving]
+            for replica in serving:
+                replica.advance(arrival, finished)
+            min(serving, key=Replica.requests).waiting.append((arrival, rng.choice(OUTPUT)))
+            arrival += rng.expovariate(rate(arrival))
+        for replica in fleet:
+            if replica.ready &lt;= now:
+                replica.advance(now, finished)
+        hours += sum(now - r.born for r in fleet if r.leaving and not r.requests()) / 3600
+        fleet = [r for r in fleet if not r.leaving or r.requests()]
+        active = [r for r in fleet if not r.leaving]
+        active.sort(key=lambda r: (r.ready &lt;= now, r.requests()))
+        running, waiting = sum(len(r.running) for r in active), sum(len(r.waiting) for r in active)
+        busy, ready, current = sum(r.busy for r in active) / TICK, sum(r.ready &lt;= now for r in active), len(active)
+        trace[now] = [rate(now), running, waiting, busy / ready, ready, current]
+        need = signal(now, running, waiting, busy)
+        wishes.append(current if abs(need / current - 1) &lt;= 0.1 else math.ceil(need))
+        wanted = wishes[-1] if wishes[-1] &gt;= current else min(current, max(wishes))
+        wanted = min(MOST, max(LEAST, min(wanted, max(2 * current, current + 4))))
+        fleet += [Replica(now, now + start) for _ in range(current, wanted)]
+        for replica in active[:max(0, current - wanted)]:
+            replica.leaving, replica.clock = True, min(replica.clock, now)
+        for replica in fleet:
+            replica.busy = 0.0
+    return finished, hours + sum(86400 - r.born for r in fleet) / 3600, trace
+
+
+def late(finished: list[tuple[float, float]], since: float = 0, until: float = 24) -&gt; float:
+    times = [taken for arrival, taken in finished if since &lt;= arrival / 3600 &lt; until]
+    return sum(taken &gt; LIMIT for taken in times) / len(times)
+
+
+def by_utilisation(target: float) -&gt; Signal:
+    return lambda now, running, waiting, busy: busy / target
+
+
+if __name__ == "__main__":
+    for places in (1, 7, PLACES):
+        seconds = sum(OUTPUT) / len(OUTPUT) * (STEP + PER_SEQUENCE * places) + places * PREFILL
+        print(f"{places} одновременно: {seconds:.1f} с на документ, {places / seconds:.2f} документа/с")
+    assert seconds &lt; LIMIT
+    day = sum(rate(second) for second in range(86400))
+    print(f"документов в сутки: {day:,.0f}, реплик на пике: {HIGH * seconds / places:.1f}")
+    print("цель: дольше 8 с за сутки, дольше 8 с с 21 до 22, реплико-часы, изменения")
+    for target in (0.8, 0.9, 0.95):
+        finished, hours, trace = simulate(by_utilisation(target), 600)
+        counts = [int(point[5]) for point in trace.values()]
+        changes = sum(a != b for a, b in pairwise(counts))
+        whole, rise = late(finished), late(finished, 9, 10)
+        print(f"{target:.0%}: {whole:.1%}, {rise:.1%}, {hours:.0f}, {changes}")
+        if target == 0.9:
+            shown = trace
+    assert changes == 0
+    print("цель 90%, пять минут до: документов/с, исполняются, ждут не более, загрузка, реплики")
+    for minute in range(-15, 91, 5):
+        end, clock = 9 * 3600 + 60 * minute, 21 * 60 + minute
+        span = [shown[t] for t in range(end - 300 + TICK, end + TICK, TICK)]
+        running, share = (sum(point[i] for point in span) / len(span) for i in (1, 3))
+        waiting = max(point[2] for point in span)
+        print(f"{clock // 60}:{clock % 60:02d} {rate(end):3.1f} {running:2.0f} {waiting:2.0f} "
+              f"{share:4.0%} {shown[end][4]:2.0f}")
+        assert share &gt; 0.98 or minute &lt; 10</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="STEP, PER_SEQUENCE, PREFILL =">строка 8</span><p>Модель шага из главы 6. Последнее значение — время prefill для документа в 1 500 токенов.</p></div>
+<div><span class="at" data-anchor="def advance(self">строка 36</span><p>Доводит реплику до заданного момента. Принимает ожидающие документы, пока есть свободные места, и переходит от одного готового документа к следующему.</p></div>
+<div><span class="at" data-anchor="min(serving, key=Replica.requests)">строка 67</span><p>Маршрутизатор отдаёт документ реплике с наименьшим числом запросов.</p></div>
+<div><span class="at" data-anchor="need = signal(now">строка 79</span><p>Сигнал возвращает нужное число реплик в виде дроби. Следующие строки применяют допустимое отклонение, окно стабилизации и предел роста из HPA.</p></div>
+<div><span class="at" data-anchor="replica.leaving, replica.clock =">строка 85</span><p>Удаляемая реплика не получает новых документов и завершает уже принятые.</p></div>
+<div><span class="at" data-anchor="return lambda now, running, waiting, busy: busy / target">строка 97</span><p>Сигнал по загрузке. Он не может превысить число готовых реплик, делённое на целевое значение.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="naive_autoscaler"><table>
+<thead><tr><th>Цель</th><th>Опоздали, сутки</th><th>Опоздали, 21–22 ч</th><th>Реплико-часы</th></tr></thead>
+<tbody>
+<tr><th scope="row">80 %</th><td>0,0 %</td><td>0,1 %</td><td>129</td></tr>
+<tr><th scope="row">90 %</th><td>2,0 %</td><td>15,2 %</td><td>108</td></tr>
+<tr><th scope="row">95 %</th><td>82,4 %</td><td>95,4 %</td><td>48</td></tr>
+</tbody></table></div>
+
+<p>Опоздавшим мы считаем документ, обработка которого заняла больше восьми секунд. При цели 95 % реплики не добавляются никогда. Загрузка не поднимается выше 100 %, отношение к цели равно тогда 1,05, а отклонения до 10 % HPA не учитывает. Две реплики принимают весь ночной пик, и очередь растёт часами. При цели 80 % документы готовы вовремя, но на пике всё время работают десять реплик, вдвое больше необходимого. Число реплик меняется <data data-kind="computed" data-ref="naive_autoscaler">32</data> раза за сутки, потому что случайные паузы между документами сдвигают загрузку слабо занятой карты.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="naive_autoscaler">
+<svg viewBox="0 0 880 400" role="img" aria-label="Четыре кривые на одной оси времени с 20:45 до 22:30: нагрузка растёт в одиннадцать раз, запросы скапливаются в очереди, загрузка GPU остаётся у верхнего предела, а готовые реплики прибавляются по одной до десяти">
+  <text x="20" y="50" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">нагрузка</text>
+  <text x="20" y="67" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">документов/с</text>
+  <line x1="210" y1="94" x2="830" y2="94" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M210.0,88.9 L239.5,88.9 L269.0,88.9 L298.6,88.9 L328.1,71.9 L357.6,54.9 L387.1,37.9 L416.7,37.9 L446.2,37.9 L475.7,37.9 L505.2,37.9 L534.8,37.9 L564.3,37.9 L593.8,37.9 L623.3,37.9 L652.9,37.9 L682.4,37.9 L711.9,37.9 L741.4,37.9 L771.0,37.9 L800.5,37.9 L830.0,37.9" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="202" y="92.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0,6</text>
+  <text x="202" y="41.9" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6,6</text>
+  <text x="20" y="142" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">запросы</text>
+  <text x="20" y="159" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">исполняются и ждут</text>
+  <line x1="210" y1="186" x2="830" y2="186" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="351.6" y="184.3" width="12" height="1.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="381.1" y="174.1" width="12" height="11.9" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="410.7" y="127.3" width="12" height="58.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="440.2" y="128.2" width="12" height="57.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="499.2" y="184.3" width="12" height="1.7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="587.8" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="617.3" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="646.9" y="185.2" width="12" height="0.8" rx="2" fill="var(--sC)" opacity=".85"/>
+  <path d="M210.0,184.3 L239.5,184.3 L269.0,184.3 L298.6,183.4 L328.1,180.1 L357.6,170.7 L387.1,157.1 L416.7,152.0 L446.2,154.6 L475.7,158.8 L505.2,158.8 L534.8,159.7 L564.3,160.5 L593.8,159.7 L623.3,163.1 L652.9,160.5 L682.4,162.2 L711.9,159.7 L741.4,162.2 L771.0,163.1 L800.5,161.3 L830.0,163.9" fill="none" stroke="currentColor" stroke-width="1.8"/>
+  <text x="460.19" y="137.35" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">в очереди до 69</text>
+  <text x="20" y="234" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">загрузка GPU</text>
+  <text x="20" y="251" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">цель 90 %</text>
+  <line x1="210" y1="278" x2="830" y2="278" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M210.0,239.7 L239.5,243.4 L269.0,240.9 L298.6,238.4 L328.1,221.7 L357.6,216.2 L387.1,216.8 L416.7,216.2 L446.2,216.8 L475.7,216.2 L505.2,216.8 L534.8,216.2 L564.3,216.8 L593.8,216.2 L623.3,216.8 L652.9,216.2 L682.4,216.8 L711.9,216.2 L741.4,216.8 L771.0,216.2 L800.5,216.2 L830.0,216.2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="202" y="220.182" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100 %</text>
+  <text x="20" y="326" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">готовые реплики</text>
+  <text x="20" y="343" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">достаточно 5</text>
+  <line x1="210" y1="370" x2="830" y2="370" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="210" y1="339.091" x2="830" y2="339.091" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <path d="M210.0,351.5 H239.5 V351.5 H269.0 V351.5 H298.6 V351.5 H328.1 V351.5 H357.6 V351.5 H387.1 V345.3 H416.7 V345.3 H446.2 V339.1 H475.7 V339.1 H505.2 V332.9 H534.8 V332.9 H564.3 V326.7 H593.8 V326.7 H623.3 V320.5 H652.9 V320.5 H682.4 V314.4 H711.9 V314.4 H741.4 V308.2 H771.0 V308.2 H800.5 V308.2 H830.0 V308.2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="202" y="343.091" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <text x="202" y="312.182" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="210" y1="370" x2="210" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="210" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20:45</text>
+  <line x1="298.571" y1="370" x2="298.571" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="298.571" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:00</text>
+  <line x1="387.143" y1="370" x2="387.143" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="387.143" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:15</text>
+  <line x1="475.714" y1="370" x2="475.714" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="475.714" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:30</text>
+  <line x1="564.286" y1="370" x2="564.286" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="564.286" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">21:45</text>
+  <line x1="652.857" y1="370" x2="652.857" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="652.857" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:00</text>
+  <line x1="741.429" y1="370" x2="741.429" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="741.429" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:15</text>
+  <line x1="830" y1="370" x2="830" y2="375" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="830" y="390" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">22:30</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Загрузка достигает верхнего предела раньше, чем появляется очередь, и остаётся на нём, когда очереди уже нет. При цели 90 % за время каждого запуска добавляется одна реплика, и рост не прекращается на пяти, которых достаточно.</figcaption>
+</figure>
+
+<p>На диаграмме видны два следствия этого предела. Во-первых, по загрузке можно узнать, что реплик не хватает, но нельзя узнать, скольких реплик не хватает. При загрузке 100 % и цели 90 % запрашивается не более чем на 11 % больше, то есть по одной реплике. Она запускается десять минут, и только после этого делается следующий шаг. Во-вторых, сигнал не снижается, когда реплик достаточно. Десять реплик на пике заняты почти всё время, потому что у каждой есть два или три документа.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Переносить цель в 70 или 80 процентов со служб, которые работают на процессорах. Там загрузка растёт пропорционально нагрузке. У карты она достигает предела уже при нескольких запросах.</div>
+
+<h3 id="s-13-3"><span class="num">13.3</span>Сигналы очереди и кэша</h3>
+
+<p>Сервер модели знает, сколько у него запросов, и у этого числа нет верхнего предела. vLLM публикует три подходящие метрики.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Metrics</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Метрика</th><th>Чего она не показывает</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>vllm:num_requests_running</code></th><td>Не растёт выше значения <code>--max-num-seqs</code></td></tr>
+<tr><th scope="row"><code>vllm:num_requests_waiting</code></th><td>Равна нулю, пока этот предел не достигнут</td></tr>
+<tr><th scope="row"><code>vllm:kv_cache_usage_perc</code></th><td>Показывает занятую память, и длинные запросы повышают её без всякой очереди</td></tr>
+</tbody></table></div>
+
+<p>Первые две метрики дополняют друг друга, а их сумма равна числу запросов в системе. В SGLang 1.0.1 они называются <code>sglang:num_running_reqs</code> и <code>sglang:num_queue_reqs</code>. Занятость кэша лучше подходит для оповещений, чем для масштабирования. При длинных запросах высокое значение — нормальное состояние хорошо нагруженного сервера, а у наших коротких документов кэш никогда не занят больше чем на четверть. Если реплику ограничивает память, это всё равно видно по росту очереди, потому что vLLM задерживает запросы, которые не помещаются в кэш.</p>
+
+<p>HPA превращает сумму в число реплик. Если целевое значение задано на реплику, сумма делится на него и округляется вверх.<a class="src" data-source="k8s-replica-calculator" href="https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/controller/podautoscaler/replica_calculator.go" target="_blank" rel="noreferrer">Kubernetes 1.38.0, replica_calculator.go</a> На результат влияют ещё три правила.<a class="src" data-source="k8s-hpa" href="https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/" target="_blank" rel="noreferrer">Kubernetes 1.38, Horizontal Pod Autoscaling</a></p>
+<ul>
+<li>Расчёт повторяется каждые <data data-kind="cited" data-ref="k8s-hpa">15 секунд</data>. Если отношение к цели отличается от единицы не более чем на 10 %, ничего не меняется.</li>
+<li>Реплики добавляются сразу. За <data data-kind="cited" data-ref="k8s-hpa">15 секунд</data> их число может удвоиться или вырасти на четыре, смотря что больше.</li>
+<li>При уменьшении берётся наибольшее предложение за последние <data data-kind="cited" data-ref="k8s-hpa">300 секунд</data>. Такое окно стабилизации сохраняет реплики во время коротких пауз.</li>
+</ul>
+
+<p>Порог следует из таблицы раздела 13.1. Реплика принимает десять документов, и при десяти ей требуется <data data-kind="computed" data-ref="naive_autoscaler">6,2 с</data>. Мы задаём порог в семь документов, при котором обработка занимает <data data-kind="computed" data-ref="naive_autoscaler">5,3 с</data>. Три свободных места принимают случайные всплески и часть нагрузки, которая поступает во время запуска новой реплики.</p>
+
+<p>Второй листинг выполняет ту же модель с другими сигналами и другим временем запуска.</p>
+
+<figure class="code" data-fold="24"><figcaption><span class="file">scaling_signal.py</span></figcaption><pre><code>import heapq
+import math
+import random
+from collections import deque
+from collections.abc import Callable
+from itertools import pairwise
+
+STEP, PER_SEQUENCE, PREFILL = 0.0273, 0.00165, 0.0613 * 1.5    # секунды на шаг, глава 6
+OUTPUT, PLACES, LIMIT = (90, 105, 120, 135, 150), 10, 8.0      # токены ответа, мест на реплику, секунды
+LEAST, MOST, TICK, WINDOW = 2, 10, 15, 300                     # реплики, реплики, секунды, секунды
+LOW, HIGH = 0.6, 6.6                                           # документы в секунду
+KNOTS = ((0, LOW), (9, LOW), (9.25, HIGH), (13.5, HIGH), (14.75, LOW), (24, LOW))   # часы после полудня
+
+Signal = Callable[[float, int, int, float], float]
+
+
+def rate(second: float) -&gt; float:
+    hour = second / 3600
+    for (a, low), (b, high) in pairwise(KNOTS):
+        if hour &lt;= b:
+            return low + (high - low) * (hour - a) / (b - a)
+    return LOW
+
+
+class Replica:
+    def __init__(self, born: float, ready: float) -&gt; None:
+        self.born, self.ready, self.clock = born, ready, ready
+        self.tokens = self.busy = 0.0
+        self.running: list[tuple[float, float]] = []
+        self.waiting: deque[tuple[float, int]] = deque()
+        self.leaving = False
+
+    def requests(self) -&gt; int:
+        return len(self.running) + len(self.waiting)
+
+    def advance(self, now: float, finished: list[tuple[float, float]]) -&gt; None:
+        while self.clock &lt;= now:
+            while self.waiting and len(self.running) &lt; PLACES and self.clock &lt;= now:
+                arrival, output = self.waiting.popleft()
+                self.clock = max(self.clock, arrival) + PREFILL
+                self.busy += PREFILL
+                heapq.heappush(self.running, (self.tokens + output, arrival))
+            if not self.running:
+                self.clock = now
+                return
+            step = STEP + PER_SEQUENCE * len(self.running)
+            left = (self.running[0][0] - self.tokens) * step
+            span = max(0.0, min(left, now - self.clock))
+            self.tokens, self.busy, self.clock = self.tokens + span / step, self.busy + span, self.clock + span
+            if span &lt; left:
+                return
+            self.tokens, arrival = heapq.heappop(self.running)
+            finished.append((arrival, self.clock - arrival))
+
+
+def simulate(signal: Signal, start: float) -&gt; tuple[list[tuple[float, float]], float, dict[int, list[float]]]:
+    rng, hours = random.Random(1), 0.0
+    finished: list[tuple[float, float]] = []
+    fleet, wishes = [Replica(0, 0) for _ in range(LEAST)], deque[int](maxlen=WINDOW // TICK)
+    trace: dict[int, list[float]] = {}
+    arrival = rng.expovariate(LOW)
+    for now in range(TICK, 86400 + TICK, TICK):
+        while arrival &lt; now:
+            serving = [r for r in fleet if r.ready &lt;= arrival and not r.leaving]
+            for replica in serving:
+                replica.advance(arrival, finished)
+            min(serving, key=Replica.requests).waiting.append((arrival, rng.choice(OUTPUT)))
+            arrival += rng.expovariate(rate(arrival))
+        for replica in fleet:
+            if replica.ready &lt;= now:
+                replica.advance(now, finished)
+        hours += sum(now - r.born for r in fleet if r.leaving and not r.requests()) / 3600
+        fleet = [r for r in fleet if not r.leaving or r.requests()]
+        active = [r for r in fleet if not r.leaving]
+        active.sort(key=lambda r: (r.ready &lt;= now, r.requests()))
+        running, waiting = sum(len(r.running) for r in active), sum(len(r.waiting) for r in active)
+        busy, ready, current = sum(r.busy for r in active) / TICK, sum(r.ready &lt;= now for r in active), len(active)
+        trace[now] = [rate(now), running, waiting, busy / ready, ready, current]
+        need = signal(now, running, waiting, busy)
+        wishes.append(current if abs(need / current - 1) &lt;= 0.1 else math.ceil(need))
+        wanted = wishes[-1] if wishes[-1] &gt;= current else min(current, max(wishes))
+        wanted = min(MOST, max(LEAST, min(wanted, max(2 * current, current + 4))))
+        fleet += [Replica(now, now + start) for _ in range(current, wanted)]
+        for replica in active[:max(0, current - wanted)]:
+            replica.leaving, replica.clock = True, min(replica.clock, now)
+        for replica in fleet:
+            replica.busy = 0.0
+    return finished, hours + sum(86400 - r.born for r in fleet) / 3600, trace
+
+
+def late(finished: list[tuple[float, float]], since: float = 0, until: float = 24) -&gt; float:
+    times = [taken for arrival, taken in finished if since &lt;= arrival / 3600 &lt; until]
+    return sum(taken &gt; LIMIT for taken in times) / len(times)
+
+
+def by_requests(target: float) -&gt; Signal:
+    return lambda now, running, waiting, busy: (running + waiting) / target
+
+
+def with_schedule(signal: Signal, floor: int) -&gt; Signal:
+    def combined(now: float, running: int, waiting: int, busy: float) -&gt; float:
+        inside = 8.75 &lt;= now / 3600 &lt; 13.5     # с 20:45 до 1:30
+        return max(signal(now, running, waiting, busy), floor if inside else 0)
+    return combined
+
+
+if __name__ == "__main__":
+    runs: list[tuple[str, Signal, float]] = [
+        ("загрузка 90%", lambda now, running, waiting, busy: busy / 0.9, 600),
+        ("только ожидающие", lambda now, running, waiting, busy: waiting, 600),
+        ("запросы", by_requests(7), 600),
+        ("запросы", by_requests(7), 240),
+        ("запросы", by_requests(7), 60),
+        ("запросы и расписание", with_schedule(by_requests(7), 6), 600)]
+    print("сигнал, запуск: дольше 8 с за сутки, дольше 8 с с 21 до 22, реплико-часы")
+    shares = []
+    for name, signal, start in runs:
+        finished, hours, trace = simulate(signal, start)
+        shares.append(late(finished))
+        rise = late(finished, 9, 10)
+        print(f"{name}, {start:.0f} с: {shares[-1]:.2%}, {rise:.1%}, {hours:.1f}")
+    assert shares[5] &lt; 0.0001 &lt; shares[4] * 2 &lt; shares[3] &lt; shares[2] &lt; shares[1]
+    peak = [point[5] for now, point in trace.items() if 9.5 &lt;= now / 3600 &lt; 13.5]
+    calm = [point[5] for now, point in trace.items() if now / 3600 &lt; 8.5 or now / 3600 &gt; 15.5]
+    mean, quiet = sum(peak) / len(peak), sum(calm) / len(calm)
+    print(f"с расписанием, реплик: пик {mean:.1f}, наибольшее {max(peak):.0f}, спокойное время {quiet:.1f}")
+    times = sorted(taken for _, taken in finished)
+    slow, per_hour = times[int(0.95 * len(times))], len(times) / hours
+    print(f"95-й процентиль {slow:.1f} с, {len(times):,} документов, {per_hour:,.0f} на реплико-час")
+    most = PLACES / (120 * (STEP + PER_SEQUENCE * PLACES) + PLACES * PREFILL)
+    print(f"использованная доля наибольшей частоты: {per_hour / 3600 / most:.0%}")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="def by_requests(target">строка 96</span><p>Сумма исполняемых и ожидающих документов, делённая на порог. Модель выше этой строки повторяет предыдущий листинг.</p></div>
+<div><span class="at" data-anchor="return max(signal(now">строка 103</span><p>Из нескольких сигналов HPA берёт наибольшее предложение. Поэтому расписание служит нижней границей, а очередь может запросить больше.</p></div>
+<div><span class="at" data-anchor="most = PLACES /">строка 130</span><p>Наибольшая частота одной реплики. По ней видно, какая доля оплаченной мощности выполняла полезную работу.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="scaling_signal"><table>
+<thead><tr><th>Сигнал</th><th>Запуск</th><th>Опоздали, сутки</th><th>Опоздали, 21–22 ч</th><th>Реплико-часы</th></tr></thead>
+<tbody>
+<tr><th scope="row">Загрузка, 90 %</th><td>600 с</td><td>1,98 %</td><td>15,2 %</td><td>107,9</td></tr>
+<tr><th scope="row">Только ожидающие</th><td>600 с</td><td>31,29 %</td><td>45,4 %</td><td>89,7</td></tr>
+<tr><th scope="row">Исполняемые и ожидающие</th><td>600 с</td><td>2,44 %</td><td>18,7 %</td><td>72,3</td></tr>
+<tr><th scope="row">Исполняемые и ожидающие</th><td>240 с</td><td>0,59 %</td><td>4,5 %</td><td>71,2</td></tr>
+<tr><th scope="row">Исполняемые и ожидающие</th><td>60 с</td><td>0,01 %</td><td>0,1 %</td><td>70,7</td></tr>
+<tr><th scope="row">То же и расписание</th><td>600 с</td><td>0,00 %</td><td>0,0 %</td><td>72,5</td></tr>
+</tbody></table></div>
+
+<p>При сигнале по сумме запросов расходуется на треть меньше реплико-часов, чем при сигнале по загрузке: <data data-kind="computed" data-ref="scaling_signal">72,3</data> против <data data-kind="computed" data-ref="scaling_signal">107,9</data>. Однако во время роста нагрузки документы по-прежнему опаздывают. Если запуск длится десять минут, с 21:00 до 22:00 опаздывает <data data-kind="computed" data-ref="scaling_signal">18,7 %</data> документов. Нагрузка поднимается от наименьшего значения до наибольшего за пятнадцать минут, и реплики, запрошенные в начале подъёма, готовы только к его концу. За сутки опаздывает меньше 5 %, поэтому суточный 95-й процентиль отвечает требованию и скрывает час, в котором требование нарушено. Мы советуем проверять требование для каждого часа.</p>
+
+<p>Число одних только ожидающих документов оказалось худшим из сигналов очереди. Пока есть свободные места, оно равно нулю, и работающие реплики удаляются. Затем возникает очередь, и реплики запрашиваются снова. Число реплик колеблется всю ночь, и опаздывает почти треть документов.</p>
+
+<p>Во время подъёма помогают две меры. Запуск за <data data-kind="computed" data-ref="scaling_signal">60 с</data> снижает суточную долю опоздавших документов до <data data-kind="computed" data-ref="scaling_signal">0,01 %</data>. Расписание, которое запрашивает шесть реплик в 20:45, в нашем расчёте сводит её к нулю и почти не добавляет реплико-часов. Пик у Transkontinent наступает каждую ночь в одно и то же время, поэтому расписание обходится дешевле. Сигнал очереди по-прежнему нужен для тех дней, когда нагрузка отличается от прогноза.</p>
+
+<h3 id="s-13-4"><span class="num">13.4</span>Состав холодного старта</h3>
+
+<dl class="def"><dt>Холодный старт <span class="en">(cold start)</span></dt><dd>Запуск реплики на узле, где ничего не подготовлено. Он длится от решения добавить реплику до первого запроса, который она принимает.</dd></dl>
+
+<p>Опубликованные измерения запуска vLLM различаются более чем в десять раз, потому что отсчёт в них начинается с разных моментов.</p>
+<ul>
+<li>В исследовании vLLM 0.10.1.1 на картах H100 запуск Llama 3.2 3B занял <data data-kind="cited" data-ref="vllm-cold-start-study">20,3 с</data>. Веса уже находились в памяти узла, а кэш компиляции был заполнен.<a class="src" data-source="vllm-cold-start-study" href="https://arxiv.org/abs/2606.07362" target="_blank" rel="noreferrer">Kabakibo et al., Breaking the Ice, 2026</a></li>
+<li>Microsoft запускала Llama 3.1 8B на узле с A100, очистив все кэши. Загрузка образа размером <data data-kind="cited" data-ref="ms-container-cold-start">14 ГБ</data> заняла <data data-kind="cited" data-ref="ms-container-cold-start">141 с</data>, а запуск vLLM <data data-kind="cited" data-ref="ms-container-cold-start">176 с</data>.<a class="src" data-source="ms-container-cold-start" href="https://techcommunity.microsoft.com/blog/linuxandopensourceblog/dissecting-llm-container-cold-start-where-the-time-actually-goes/4508831" target="_blank" rel="noreferrer">Microsoft, Dissecting LLM container cold start</a></li>
+<li>В третьем испытании в кластере не было узла с картой, и его пришлось заказывать. Модель размером <data data-kind="cited" data-ref="aks-weight-delivery">36 ГБ</data> была готова через время от <data data-kind="cited" data-ref="aks-weight-delivery">815 с</data> до <data data-kind="cited" data-ref="aks-weight-delivery">1 212 с</data>, из которых узел занял <data data-kind="cited" data-ref="aks-weight-delivery">от 343 до 405 с</data>.<a class="src" data-source="aks-weight-delivery" href="https://techcommunity.microsoft.com/blog/azuredevcommunityblog/ct-p/4574887" target="_blank" rel="noreferrer">Microsoft, сравнение доставки весов в Azure Kubernetes Service</a></li>
+</ul>
+
+<p>Для Transkontinent мы складываем этапы сами. Объёмы известны: образ vLLM 0.36.0 занимает в сжатом виде 10,2 ГБ, а файлы Qwen3 8B FP8 занимают 9,45 ГБ.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, метки vllm/vllm-openai</a><a class="src" data-source="qwen3-8b-fp8-files" href="https://huggingface.co/Qwen/Qwen3-8B-FP8/tree/220b46e3b2180893580a4454f21f22d3ebb187d3" target="_blank" rel="noreferrer">Qwen, список файлов Qwen3-8B-FP8</a> Скорости взяты из тех же публикаций. Образ загружается со скоростью <data data-kind="cited" data-ref="aks-weight-delivery">от 63 до 82 МБ/с</data>, веса из объектного хранилища со скоростью <data data-kind="cited" data-ref="aks-weight-delivery">450 МБ/с</data>. В испытании NVIDIA загрузчик библиотеки Safetensors прочитал с сетевого диска <data data-kind="cited" data-ref="runai-streamer-benchmark">15 ГБ</data> за <data data-kind="cited" data-ref="runai-streamer-benchmark">48 с</data>.<a class="src" data-source="runai-streamer-benchmark" href="https://developer.nvidia.com/blog/reducing-cold-start-latency-for-llm-inference-with-nvidia-runai-model-streamer" target="_blank" rel="noreferrer">NVIDIA, измерения Run:ai Model Streamer</a> Время запуска процесса, компиляции и двух последних этапов мы приняли сами в пределах опубликованных значений.</p>
+
+<figure class="code" data-fold="0"><figcaption><span class="file">cold_start.py</span></figcaption><pre><code>import math
+
+IMAGE_GB, WEIGHTS_GB = 10.15, 9.45      # сжатый образ, файлы Qwen3 8B FP8
+STAGES = {                              # секунды: чистый узел, подготовленный узел
+    "узел": (360.0, 0.0),
+    "образ": (IMAGE_GB / 0.08, 0.0),
+    "запуск процесса": (25.0, 25.0),
+    "доставка весов": (WEIGHTS_GB / 0.45, 0.0),
+    "загрузка в карту": (WEIGHTS_GB / 0.31, WEIGHTS_GB / 1.05),
+    "компиляция": (20.0, 5.0),
+    "кэш и прогрев": (2.0, 2.0),
+    "запись графов": (2.0, 2.0),
+}
+GROWTH, PER_REPLICA = 6.0 / 900, 1.32   # прирост документов/с за секунду; документов/с на реплику
+
+
+def spare_replicas(start: float) -&gt; int:
+    return math.ceil(GROWTH * start / PER_REPLICA)
+
+
+if __name__ == "__main__":
+    clean = sum(before for before, _ in STAGES.values())
+    prepared = sum(after for _, after in STAGES.values())
+    for name, (before, after) in sorted(STAGES.items(), key=lambda item: item[1][1] - item[1][0]):
+        print(f"{name}: {before:.0f} с, {before / clean:.0%}, можно сократить на {before - after:.0f} с")
+    ready_node = clean - STAGES["узел"][0]
+    print(f"чистый узел {clean:.0f} с, узел есть {ready_node:.0f} с, подготовленный узел {prepared:.0f} с")
+    assert clean &lt; 600 and ready_node &lt; 240 and prepared &lt; 60
+    for start in (600, 240, 60):
+        growth, spare = GROWTH * start, spare_replicas(start)
+        print(f"запуск {start} с: нагрузка вырастет на {growth:.1f} документа/с, запасных реплик {spare}")</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="(IMAGE_GB / 0.08, 0.0)">строка 6</span><p>Первое число относится к чистому узлу, второе к подготовленному. Образ, который уже есть на диске, не загружается.</p></div>
+<div><span class="at" data-anchor="(WEIGHTS_GB / 0.31, WEIGHTS_GB / 1.05)">строка 9</span><p>Стандартный загрузчик и загрузчик с чтением в несколько потоков. Обе скорости в ГБ/с взяты из измерения NVIDIA.</p></div>
+<div><span class="at" data-anchor="def spare_replicas(start">строка 17</span><p>Сколько реплик требует рост нагрузки за время одного запуска. Результат понадобится в разделе 13.7.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="cold_start"><table>
+<thead><tr><th>Этап</th><th>Время</th><th>Доля</th><th>Можно сократить на</th></tr></thead>
+<tbody>
+<tr><th scope="row">Узел</th><td>360 с</td><td>61 %</td><td>360 с</td></tr>
+<tr><th scope="row">Образ</th><td>127 с</td><td>22 %</td><td>127 с</td></tr>
+<tr><th scope="row">Запуск процесса</th><td>25 с</td><td>4 %</td><td>0 с</td></tr>
+<tr><th scope="row">Доставка весов</th><td>21 с</td><td>4 %</td><td>21 с</td></tr>
+<tr><th scope="row">Загрузка в карту</th><td>30 с</td><td>5 %</td><td>21 с</td></tr>
+<tr><th scope="row">Компиляция</th><td>20 с</td><td>3 %</td><td>15 с</td></tr>
+<tr><th scope="row">Кэш и прогрев</th><td>2 с</td><td>0 %</td><td>0 с</td></tr>
+<tr><th scope="row">Запись графов</th><td>2 с</td><td>0 %</td><td>0 с</td></tr>
+</tbody></table></div>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="cold_start">
+<svg viewBox="0 0 880 384" role="img" aria-label="Этапы запуска полосами в масштабе: на чистом узле 587 секунд, из них узел занимает 360 и образ 127, при готовом узле 227 секунд, на подготовленном узле 43 секунды">
+  <text x="20" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">чистый узел</text>
+  <rect x="20.0" y="40" width="475.2" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="257.6" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">узел 360</text>
+  <rect x="495.2" y="40" width="167.5" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="578.938" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">образ 127</text>
+  <rect x="662.7" y="40" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="695.7" y="40" width="27.7" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="723.4" y="40" width="40.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="763.6" y="40" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="790.0" y="40" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="805.314" y="61" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">587 с</text>
+  <text x="20" y="106" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">узел есть</text>
+  <rect x="20.0" y="116" width="167.5" height="34" rx="2" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="103.737" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">образ 127</text>
+  <rect x="187.5" y="116" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="220.5" y="116" width="27.7" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="248.2" y="116" width="40.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="288.4" y="116" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="314.8" y="116" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="330.114" y="137" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">227 с</text>
+  <text x="20" y="182" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">подготовленный узел</text>
+  <rect x="20.0" y="192" width="33.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="53.0" y="192" width="11.9" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="64.9" y="192" width="6.6" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <rect x="71.5" y="192" width="5.3" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="86.76" y="213" font-family="JetBrains Mono,monospace" font-size="11" fill="currentColor">43 с</text>
+  <line x1="20" y1="268" x2="812" y2="268" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <line x1="20" y1="264" x2="20" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="20" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="152" y1="264" x2="152" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="152" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <line x1="284" y1="264" x2="284" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="284" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <line x1="416" y1="264" x2="416" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="416" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">300</text>
+  <line x1="548" y1="264" x2="548" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="548" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">400</text>
+  <line x1="680" y1="264" x2="680" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="680" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">500</text>
+  <line x1="812" y1="264" x2="812" y2="272" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="812" y="288" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">600</text>
+  <text x="860" y="258" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">секунды</text>
+  <text x="20" y="326" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">после образа, масштаб крупнее в 5 раз</text>
+  <rect x="20.0" y="336" width="165.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="102.5" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">процесс 25</text>
+  <rect x="185.0" y="336" width="138.6" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="254.3" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">веса 21</text>
+  <rect x="323.6" y="336" width="201.2" height="34" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="424.197" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">загрузка 30</text>
+  <rect x="524.8" y="336" width="132.0" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="590.794" y="357" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">компиляция 20</text>
+  <rect x="656.8" y="336" width="26.4" height="34" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="691.194" y="357" font-family="Inter,sans-serif" font-size="12" fill="currentColor">прочее 4</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Узел и образ занимают пять шестых холодного старта. Этапы внутри vLLM становятся заметны только после того, как эти два устранены.</figcaption>
+</figure>
+
+<p>Холодный старт на чистом узле занимает <data data-kind="computed" data-ref="cold_start">587 с</data>. В модели выше он округлён до десяти минут, поскольку время нужно и самому масштабированию. Порядок работы следует из таблицы.</p>
+
+<p><b>Первым сокращают ожидание узла.</b> Это экономит <data data-kind="computed" data-ref="cold_start">360 с</data> и обходится дороже всего, потому что ожидающий узел с картой стоит столько же, сколько работающий. Если узлом пользуется одна модель, лучше держать на нём работающую реплику, которая возьмёт часть нагрузки. Свободный узел оправдан, когда его делят несколько моделей.</p>
+
+<p><b>Вторым устраняют загрузку образа.</b> Его заранее загружают на все узлы или включают в образ диска, с которого запускаются узлы. При отложенной загрузке контейнер запускается раньше, чем образ получен целиком, а файлы поступают по мере чтения. В испытании Microsoft запуск vLLM занял тогда больше <data data-kind="cited" data-ref="ms-container-cold-start">900 с</data>, а llama.cpp с упреждающей загрузкой файлов запускался быстрее обычного.<a class="src" data-source="ms-container-cold-start" href="https://techcommunity.microsoft.com/blog/linuxandopensourceblog/dissecting-llm-container-cold-start-where-the-time-actually-goes/4508831" target="_blank" rel="noreferrer">Microsoft, Dissecting LLM container cold start</a> Прежде чем полагаться на этот способ, проверьте его со своим сервером.</p>
+
+<p><b>Третьей сокращают доставку весов.</b> Их доставке посвящён раздел 13.5. Время загрузки в карту зависит от способа чтения файлов. По умолчанию vLLM отображает файлы в память, а с сетевых файловых систем NFS (Network File System) и Lustre читает их заранее, если они помещаются в 90 % свободной памяти узла.<a class="src" data-source="vllm-load-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/load.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/load.py</a> С параметром <code>--load-format runai_streamer</code> чтение идёт в несколько потоков, и веса можно брать прямо из объектного хранилища.<a class="src" data-source="vllm-runai-streamer" href="https://docs.vllm.ai/en/v0.36.0/models/extensions/runai_model_streamer.html" target="_blank" rel="noreferrer">vLLM 0.36.0, Run:ai Model Streamer</a> В измерении NVIDIA время сократилось с <data data-kind="cited" data-ref="runai-streamer-benchmark">48 с</data> до <data data-kind="cited" data-ref="runai-streamer-benchmark">14 с</data>. Этот загрузчик разрабатывает сама NVIDIA, поэтому повторите измерение на своём диске.</p>
+
+<p><b>Последней сокращают компиляцию.</b> В исследовании при заполненном кэше она занимала <data data-kind="cited" data-ref="vllm-cold-start-study">от 3 до 6 с</data>, а без него <data data-kind="cited" data-ref="vllm-cold-start-study">от 11 до 21 с</data>. Каталог кэша можно копировать между одинаковыми узлами.<a class="src" data-source="vllm-torch-compile" href="https://docs.vllm.ai/en/v0.36.0/design/torch_compile/" target="_blank" rel="noreferrer">vLLM 0.36.0, torch.compile</a> vLLM загружает его без проверки, поэтому писать в него должен только доверенный процесс, как объяснено в <a href="#s-16-2" data-secref="16.2">разделе 16.2</a>.</p>
+
+<p>На записи графов экономить почти не стоит. Параметр <code>--enforce-eager</code> отключает её вместе с компиляцией, и каждый последующий шаг становится медленнее. В исследовании запись занимала от <data data-kind="cited" data-ref="vllm-cold-start-study">0,33 с</data> до <data data-kind="cited" data-ref="vllm-cold-start-study">1,8 с</data> в зависимости от числа размеров батча. Реплика, которая работает пять часов, потеряет на медленных шагах больше времени, чем сэкономит на запуске.</p>
+
+<p>Прежде чем сокращать этапы, измерьте их в своём кластере. По событиям пода видно, когда назначен узел и когда загружен образ. Остальные этапы видны в журнале запуска vLLM, строки которого разобраны в <a href="#s-5-8" data-secref="5.8">разделе 5.8</a>.</p>
+
+<h3 id="s-13-5"><span class="num">13.5</span>Доставка весов</h3>
+
+<p>Одна реплика получает веса за секунды. Когда одновременно запускается много реплик, они делят пропускную способность источника, и время растёт вместе с их числом. Листинг сравнивает пять способов для файлов Qwen3 8B FP8. Мы принимаем, что узел получает <data data-kind="computed" data-ref="weight_delivery">0,45 ГБ/с</data>, а хранилище отдаёт всем узлам вместе <data data-kind="computed" data-ref="weight_delivery">2,0 ГБ/с</data>.</p>
+
+<figure class="code" data-fold="0"><figcaption><span class="file">weight_delivery.py</span></figcaption><pre><code>import math
+
+WEIGHTS = 9.45          # ГБ файлов, Qwen3 8B FP8
+NODE, STORE = 0.45, 2.0         # ГБ/с: приём одним узлом, отдача хранилища всем
+
+
+def from_store(nodes: int) -&gt; float:
+    return max(WEIGHTS / NODE, nodes * WEIGHTS / STORE)
+
+
+def by_tree(nodes: int) -&gt; float:
+    holders = rounds = 0
+    while holders &lt; nodes:              # каждый узел с полной копией передаёт её ещё одному
+        holders += holders + math.floor(STORE / NODE)
+        rounds += 1
+    return rounds * WEIGHTS / NODE
+
+
+def by_peers(nodes: int) -&gt; float:      # нижняя граница: файлы идут мелкими частями
+    return max(WEIGHTS / NODE, nodes * WEIGHTS / (STORE + nodes * NODE))
+
+
+if __name__ == "__main__":
+    counts = (1, 8, 32)
+    # первый запуск на узлах, повторный запуск на тех же узлах
+    rows = {
+        "хранилище": ([from_store(n) for n in counts], [from_store(n) for n in counts]),
+        "дерево": ([by_tree(n) for n in counts], [0.0] * 3),
+        "обмен между узлами": ([by_peers(n) for n in counts], [0.0] * 3),
+        "том из образа": ([from_store(n) for n in counts], [0.0] * 3),
+        "диск, заполненный заранее": ([0.0] * 3, [0.0] * 3),
+    }
+    print(f"узел получает {NODE} ГБ/с, хранилище отдаёт {STORE} ГБ/с")
+    print("доставка на 1, 8, 32 узла, затем повторный запуск на 32")
+    for name, (first, repeat) in rows.items():
+        print(f"{name}: " + ", ".join(f"{t:.0f}" for t in [*first, repeat[-1]]) + " с")
+    print(f"хранилище становится пределом, начиная с {math.ceil(STORE / NODE)} узлов")
+    assert by_peers(32) &lt; by_tree(32) &lt; from_store(32)</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="return max(WEIGHTS / NODE, nodes * WEIGHTS / STORE)">строка 8</span><p>Больший из двух пределов: канал одного узла или хранилище, которое обслуживает все узлы.</p></div>
+<div><span class="at" data-anchor="holders += holders +">строка 14</span><p>В каждом раунде хранилище обслуживает четыре узла, а каждый узел с полной копией ещё один.</p></div>
+<div><span class="at" data-anchor="return max(WEIGHTS / NODE, nodes * WEIGHTS / (STORE + nodes * NODE))">строка 20</span><p>Узел передаёт дальше уже полученные части, поэтому все каналы работают с самого начала. Настоящей системе нужно несколько больше времени.</p></div>
+</div></figure>
+
+<div class="tw" data-kind="computed" data-ref="weight_delivery"><table>
+<thead><tr><th>Способ</th><th>1 узел</th><th>8 узлов</th><th>32 узла</th><th>Повторно</th></tr></thead>
+<tbody>
+<tr><th scope="row">Объектное хранилище</th><td>21 с</td><td>38 с</td><td>151 с</td><td>151 с</td></tr>
+<tr><th scope="row">Дерево узлов</th><td>21 с</td><td>42 с</td><td>84 с</td><td>0 с</td></tr>
+<tr><th scope="row">Обмен между узлами</th><td>21 с</td><td>21 с</td><td>21 с</td><td>0 с</td></tr>
+<tr><th scope="row">Том из образа</th><td>21 с</td><td>38 с</td><td>151 с</td><td>0 с</td></tr>
+<tr><th scope="row">Диск, заполненный заранее</th><td>0 с</td><td>0 с</td><td>0 с</td><td>0 с</td></tr>
+</tbody></table></div>
+
+<p>Последний столбец относится к повторному запуску на тех же 32 узлах. При прямом чтении объектное хранилище отдаёт всё заново, а остальные способы оставляют копию на диске узла. В нашем примере хранилище становится пределом начиная с пятого узла. Расписание Transkontinent запрашивает по четыре узла, поэтому прямого способа достаточно. Обмен между узлами начинает окупаться при десятках узлов или на моделях в сотни гигабайт.</p>
+
+<p><b>Объектное хранилище.</b> Это самый простой способ. Загрузчик читает файлы сразу в память, и большой диск узлу не нужен.</p>
+
+<p><b>Общая файловая система.</b> Kubernetes подключает один том ко многим узлам в режиме ReadOnlyMany. Заранее ничего не копируется, но пропускная способность делится так же, как у хранилища, и к этому способу относится первая строка таблицы.</p>
+
+<p><b>Обмен между узлами.</b> Dragonfly распространяет файлы, образы контейнеров и модели между узлами кластера.<a class="src" data-source="dragonfly" href="https://github.com/dragonflyoss/dragonfly" target="_blank" rel="noreferrer">Dragonfly, README</a> Вместе с ним появляется ещё одна служба, которую нужно сопровождать.</p>
+
+<p><b>Том из образа (image volume).</b> Под может подключить образ из реестра как каталог, доступный только для чтения. Образ соответствует формату Open Container Initiative (OCI), а сама возможность стабильна начиная с Kubernetes 1.36.<a class="src" data-source="k8s-image-volume" href="https://kubernetes.io/docs/reference/storage/volume-types/" target="_blank" rel="noreferrer">Kubernetes 1.38, volume types</a> Веса получают версию, хеш и правила доступа реестра. Образ загружается во время запуска пода, поэтому первый запуск быстрее не становится. Какие виды объектов OCI принимаются, зависит от среды исполнения контейнеров, а обычный образ принимается всегда.</p>
+
+<p><b>Диск, заполненный заранее.</b> Веса лежат на локальном диске узла ещё до запуска реплики. В KServe 0.21 для этого есть ресурс LocalModelCache, который копирует модель на группу узлов. По умолчанию эта функция выключена. Она работает с ресурсами InferenceService и LLMInferenceService.<a class="src" data-source="kserve-model-cache" href="https://kserve.github.io/website/docs/model-serving/generative-inference/modelcache/localmodel" target="_blank" rel="noreferrer">KServe 0.21, Local Model Cache</a><a class="src" data-source="kserve-llmisvc-cache" href="https://github.com/kserve/kserve/blob/v0.21.0/pkg/webhook/admission/llminferenceservice/defaulter.go" target="_blank" rel="noreferrer">KServe 0.21, llminferenceservice/defaulter.go</a> У узла, заказанного в облаке минуту назад, диск пуст, поэтому нужны постоянные узлы или подготовленный образ диска.</p>
+
+<p>Включать веса в образ сервера мы не советуем. В третьем из испытаний выше загрузка образа заняла тогда <data data-kind="cited" data-ref="aks-weight-delivery">564 с</data> вместо <data data-kind="cited" data-ref="aks-weight-delivery">111 с</data>, и весь запуск оказался самым долгим из трёх. Кроме того, при каждом обновлении vLLM веса передавались бы заново.</p>
+
+<p>При любом способе файлы после получения сверяют с подписанным манифестом, как в <a href="#s-16-3" data-secref="16.3">разделе 16.3</a>. Площадки без внешней сети получают веса в пакете, который описан в <a href="#s-16-5" data-secref="16.5">разделе 16.5</a>.</p>
+
+<h3 id="s-13-6"><span class="num">13.6</span>Настройка KEDA</h3>
+
+<p>Сам HPA не умеет читать Prometheus. Внешние метрики ему передаёт KEDA. По ресурсу ScaledObject KEDA создаёт HPA и отвечает на его запросы, а число реплик рассчитывает HPA. Сама KEDA только переводит нагрузку от нуля реплик к одной и обратно.<a class="src" data-source="keda-scaling" href="https://keda.sh/docs/2.21/concepts/scaling-deployments/" target="_blank" rel="noreferrer">KEDA 2.21, Scaling Deployments</a> Настройки ниже относятся к KEDA 2.21.2.</p>
+
+<figure class="code" data-fold="0" data-run="no"><figcaption><span class="file">scaled_object.yaml</span></figcaption><pre><code>apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: documents
+  namespace: transkontinent
+spec:
+  scaleTargetRef:
+    name: vllm-documents                # объект Deployment
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  fallback:                             # Prometheus не отвечает
+    failureThreshold: 3
+    replicas: 6
+    behavior: currentReplicasIfHigher
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+  triggers:
+    - type: prometheus
+      name: requests
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: &gt;-
+          sum(vllm:num_requests_running{namespace="transkontinent"})
+          + sum(vllm:num_requests_waiting{namespace="transkontinent"})
+        threshold: "7"                  # запросов на реплику
+        ignoreNullValues: "false"       # пустой ответ считается ошибкой
+    - type: cron
+      name: night
+      metadata:
+        timezone: Europe/Berlin
+        start: 45 20 * * *
+        end: 30 1 * * *
+        desiredReplicas: "6"</code></pre>
+<div class="gloss" data-level="2">
+<div><span class="at" data-anchor="minReplicaCount: 2">строка 9</span><p>По умолчанию здесь ноль. Две реплики обслуживают спокойные часы и переживают отказ одной карты.</p></div>
+<div><span class="at" data-anchor="behavior: currentReplicasIfHigher">строка 14</span><p>Когда подряд не удалось больше трёх запросов, KEDA запрашивает шесть реплик или текущее число, если оно выше.</p></div>
+<div><span class="at" data-anchor="metricType: AverageValue">строка 23</span><p>Сумма делится на порог независимо от текущего числа реплик.</p></div>
+<div><span class="at" data-anchor="sum(vllm:num_requests_running">строка 27</span><p>Запрос возвращает одно число для всей службы. Ответ из нескольких рядов KEDA отвергает.</p></div>
+<div><span class="at" data-anchor="timezone: Europe/Berlin">строка 34</span><p>С названием часового пояса расписание учитывает переход на летнее время. Окно может включать полночь.</p></div>
+</div></figure>
+
+<p>Два триггера работают вместе. HPA берёт большее из их предложений, поэтому триггер cron задаёт нижнюю границу в шесть реплик с 20:45 до 1:30.<a class="src" data-source="keda-cron" href="https://keda.sh/docs/2.21/scalers/cron/" target="_blank" rel="noreferrer">KEDA 2.21, Cron scaler</a> Окно открывается за пятнадцать минут до подъёма, а запуск занимает десять. Если запуск станет дольше, окно нужно открывать раньше. После 1:30 граница возвращается к двум репликам, и скорость их удаления определяет сигнал очереди.</p>
+
+<p>Параметр <code>ignoreNullValues</code> определяет, что происходит при исчезновении метрики. По умолчанию он равен true, и пустой ответ KEDA считает нулём.<a class="src" data-source="keda-prometheus" href="https://keda.sh/docs/2.21/scalers/prometheus/" target="_blank" rel="noreferrer">KEDA 2.21, Prometheus scaler</a> Если Prometheus потеряет серверы, сумма запросов окажется равна нулю. Внутри окна расписания останется шесть реплик, а вне этого окна — две реплики, даже если документов много. Со значением false пустой ответ считается ошибкой, и после нескольких ошибок подряд действует раздел <code>fallback</code>.</p>
+
+<p>Некоторые параметры KEDA в нашей настройке не действуют.<a class="src" data-source="keda-scaledobject" href="https://keda.sh/docs/2.21/reference/scaledobject-spec/" target="_blank" rel="noreferrer">KEDA 2.21, спецификация ScaledObject</a></p>
+<ul>
+<li>Параметр <code>cooldownPeriod</code> (<data data-kind="cited" data-ref="keda-scaledobject">300 секунд</data>) относится только к переходу от одной реплики к нулю. Уменьшением от десяти до двух управляет окно стабилизации HPA.</li>
+<li>Параметр <code>activationThreshold</code> тоже касается только перехода от нуля и не учитывается, если наименьшее число реплик равно единице или больше.</li>
+<li>Параметр <code>pollingInterval</code> (<data data-kind="cited" data-ref="keda-scaledobject">30 секунд</data>) не влияет на масштабирование, пока наименьшее число реплик выше нуля, и задаёт только частоту обновления состояния объекта. Метрика читается тогда по запросу HPA, каждые <data data-kind="cited" data-ref="keda-scaledobject">15 секунд</data>.</li>
+</ul>
+
+<p>При уменьшении числа реплик нельзя обрывать документы, которые уже обрабатываются. Когда Kubernetes удаляет под, он посылает процессу сигнал остановки и по умолчанию ждёт <data data-kind="cited" data-ref="k8s-pod-lifecycle">30 секунд</data>, прежде чем завершить его принудительно.<a class="src" data-source="k8s-pod-lifecycle" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" target="_blank" rel="noreferrer">Kubernetes 1.38, Pod Lifecycle</a> vLLM 0.36.0 прерывает исполняемые запросы сразу, потому что параметр <code>--shutdown-timeout</code> по умолчанию равен нулю.<a class="src" data-source="vllm-shutdown" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> Мы задаём <code>--shutdown-timeout 20</code>. Документ занимает меньше восьми секунд, поэтому двадцати достаточно, и это меньше времени ожидания Kubernetes. Для длинных ответов оба значения увеличивают вместе. Манифест пода приведён в <a href="#s-12-3" data-secref="12.3">разделе 12.3</a>, а вывод из обслуживания целого узла описан в <a href="#s-14-6" data-secref="14.6">разделе 14.6</a>.</p>
+
+<p>После запуска следите за самим масштабированием. Сравнивайте запрошенное число реплик с числом готовых и считайте опоздавшие документы по часам. Если два числа расходятся дольше, чем длится запуск, в кластере закончились узлы или карты. Оповещения по таким условиям строятся в <a href="#s-14-3" data-secref="14.3">разделе 14.3</a>.</p>
+
+<h3 id="s-13-7" data-level="3"><span class="num">13.7</span>Вглубь: запас реплик и масштабирование до нуля</h3>
+
+<h4 data-level="3">Сколько реплик держать в запасе</h4>
+<p data-level="3">Запасные реплики должны принять рост нагрузки за время одного запуска. Их число равно скорости роста, умноженной на время запуска и делённой на частоту одной реплики при пороговой нагрузке. У Transkontinent нагрузка за пятнадцать минут вырастает на шесть документов в секунду, а реплика с семью документами обрабатывает <data data-kind="computed" data-ref="naive_autoscaler">1,32</data> документа в секунду.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="cold_start"><table>
+<thead><tr><th>Запуск</th><th>Рост, документов/с</th><th>Реплик в запасе</th></tr></thead>
+<tbody>
+<tr><th scope="row">600 с</th><td>4,0</td><td>4</td></tr>
+<tr><th scope="row">240 с</th><td>1,6</td><td>2</td></tr>
+<tr><th scope="row">60 с</th><td>0,4</td><td>1</td></tr>
+</tbody></table></div>
+
+<p data-level="3">При запуске за десять минут нужны четыре запасные реплики сверх двух, которые обслуживают спокойную нагрузку. Отсюда шесть реплик в расписании. Без расписания их пришлось бы держать круглые сутки, а это ещё 96 реплико-часов, больше, чем расходует вся служба с масштабированием. Если пики нельзя предсказать, сокращение запуска до <data data-kind="computed" data-ref="cold_start">60 с</data> оставляет в запасе одну реплику вместо четырёх.</p>
+
+<p data-level="3">Даже с расписанием используется лишь <data data-kind="computed" data-ref="scaling_signal">38 %</data> наибольшей частоты реплик. Остальное уходит на вторую реплику в спокойные часы, на свободные места и на окно, которое открывается заранее. Стоимость документа при такой доле рассчитана в <a href="#s-17-3" data-secref="17.3">разделе 17.3</a>.</p>
+
+<h4 data-level="3">Когда оправдано масштабирование до нуля</h4>
+<p data-level="3">Без запросов службу можно сократить до нуля реплик, и она не будет занимать ни одной карты. Первый запрос тогда ждёт весь холодный старт, <data data-kind="computed" data-ref="cold_start">587 с</data> на чистом узле и <data data-kind="computed" data-ref="cold_start">43 с</data> на подготовленном. Ни то, ни другое не укладывается в восемь секунд Transkontinent, к тому же документы поступают туда круглые сутки. Масштабирование до нуля подходит для испытательных сред, редко используемых моделей и ночных заданий, которые могут начаться позже.</p>
+
+<p data-level="3">KEDA делает это, если <code>minReplicaCount</code> равен нулю. Начиная с Kubernetes 1.37 HPA умеет это и без KEDA, если сигналом служит внешняя метрика или метрика другого объекта. Возможность находится в стадии бета и включена по умолчанию.<a class="src" data-source="k8s-hpa" href="https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/" target="_blank" rel="noreferrer">Kubernetes 1.38, Horizontal Pod Autoscaling</a></p>
+
+<p data-level="3">Метрики vLLM не могут разбудить службу, у которой нет реплик, потому что их некому публиковать. В руководстве vLLM Production Stack первый запрос после масштабирования до нуля получает ошибку 503.<a class="src" data-source="vllm-stack-keda" href="https://github.com/vllm-project/production-stack/blob/main/tutorials/20-keda-autoscaling.md" target="_blank" rel="noreferrer">vLLM Production Stack, руководство по KEDA</a> Сигнал должен поступать от компонента, который стоит перед сервером.</p>
+<ul data-level="3">
+<li>Для документов подходит очередь заданий. Они ждут в брокере сообщений, и KEDA масштабирует службу по длине его очереди.</li>
+<li>Шлюз может считать запросы и удерживать их, пока реплика не готова. Шлюзы описаны в <a href="#ch-11" data-secref="11">главе 11</a>.</li>
+<li>Дополнение KEDA для HTTP делает то же для обычных запросов HTTP. Оно может удержать запрос, вернуть готовый ответ или передать запрос другой службе, а <code>maxPendingRequests</code> ограничивает число удержанных.<a class="src" data-source="keda-http-cold-start" href="https://keda.sh/http-add-on/0.16/user-guide/configure-cold-start/" target="_blank" rel="noreferrer">KEDA HTTP Add-on 0.16, Configure Cold-Start Behavior</a> Дополнение находится в стадии бета, а у клиентов и прокси перед ним время ожидания должно быть больше холодного старта.</li>
+</ul>
+
+<h4 data-level="3">Режим сна</h4>
+<p data-level="3">vLLM может освободить память карты, не завершая процесс. С параметром <code>--enable-sleep-mode</code> первый уровень переносит веса в память узла и удаляет кэш ключей и значений (KV-кэш). Второй уровень удаляет и то, и другое, и после пробуждения веса загружают заново отдельным вызовом.<a class="src" data-source="vllm-sleep-mode" href="https://docs.vllm.ai/en/v0.36.0/features/sleep_mode/" target="_blank" rel="noreferrer">vLLM 0.36.0, Sleep Mode</a> Процесс и скомпилированные графы сохраняются, поэтому пробуждение быстрее запуска. Узел при этом не освобождается, и карту всё равно оплачивают. Режим сна полезен, когда несколько моделей по очереди работают на одной карте.</p>
+<p data-level="3">По HTTP этим режимом можно управлять, только если задано <code>VLLM_SERVER_DEV_MODE=1</code>. Та же переменная открывает и другие адреса для разработки, и <a href="#s-16-2" data-secref="16.2">раздел 16.2</a> запрещает её в промышленной среде. Вызовы должны поступать от доверенного процесса внутри узла, а не из сети пользователей.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Загрузка равна 100 % при цели 90 %. Почему добавляется только одна реплика, хотя в очереди уже десятки документов?</summary>
+<div class="ans"><p>Для расчёта известно только отношение 100 к 90, и запрашивается не более чем на 11 % больше реплик. Загрузка не поднимается выше 100 %, поэтому длина очереди на расчёт не влияет. Следующий шаг делается только после того, как новая реплика запустилась и тоже оказалась занята.</p></div>
+</details>
+<details>
+<summary>Почему мы складываем исполняемые запросы с ожидающими, а не масштабируем только по очереди?</summary>
+<div class="ans"><p>Очередь пуста, пока не заняты все места, поэтому сигнал появляется слишком поздно. Когда очередь разобрана, он снова равен нулю, и работающие реплики удаляются. В расчёте из-за этого опоздала почти треть документов.</p></div>
+</details>
+<details>
+<summary>Реплика запускается за десять минут, и команда предлагает начать с кэша компиляции. Что вы ответите?</summary>
+<div class="ans"><p>Сначала нужно измерить этапы. В нашем расчёте компиляция занимает 3 % холодного старта, а узел и образ 83 %. Первыми готовят узлы и образ. Кэш компиляции становится полезен, когда запуск уже сокращён примерно до минуты.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Загрузка GPU сообщает, занята ли карта, и достигает предела уже при нескольких запросах. Сколько реплик не хватает, по ней не видно.</li>
+<li>Сумма исполняемых и ожидающих запросов, делённая на порог, даёт число реплик. Порог лежит ниже того числа запросов, при котором реплика достигает предела задержки.</li>
+<li>Сигнал очереди отражает уже поступившую нагрузку. К предсказуемому пику готовятся по расписанию, а при непредсказуемом помогают короткий запуск реплики или запасные реплики.</li>
+<li>В холодном старте больше всего времени занимают узел и образ. Доставку весов и компиляцию сокращают после них.</li>
+<li>До включения масштабирования задайте поведение при потере метрики и время на завершение запросов, потому что оба значения по умолчанию приводят к потере документов.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-3" data-secref="3">Глава 3: процентили, открытый цикл и устойчивая частота</a>
+<a href="#ch-12" data-secref="12">Глава 12: манифест пода и проверки готовности</a>
+<a href="#ch-14" data-secref="14">Глава 14: оповещения, выпуски и вывод узла из обслуживания</a>
+<a href="#ch-17" data-secref="17">Глава 17: стоимость документа и простаивающей карты</a>
+</p>
+</div>
+</section>

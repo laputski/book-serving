@@ -1,0 +1,139 @@
+<section class="chapter" id="ch-0">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Введение</p>
+    <span class="strata" role="img" aria-label="Слои главы: нет"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+  </div>
+  <h2 id="s-0"><span class="num">0</span>Введение</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении введения читатель сможет</p>
+<ul>
+<li>выбрать уровень подробности и порядок чтения;</li>
+<li>назвать семь слоёв сервиса и прочитать их индикатор в шапке главы;</li>
+<li>отличить замер от цитаты и расчёта;</li>
+<li>определить, какие листинги исполнены при проверке книги, а какие нужно испытать на собственном стенде.</li>
+</ul>
+</div>
+
+<h3 id="s-0-1"><span class="num">0.1</span>Для кого написана книга</h3>
+<p>Книга написана для инженера, который отвечает за сервер языковой модели. Это может быть инженер машинного обучения, инженер платформы или инженер по надёжности. Мы предполагаем, что он уверенно пишет на Python и знаком с Linux и контейнерами. Устройство графического процессора (graphics processing unit, GPU) и устройство сервера модели книга объясняет с самых основ.</p>
+
+<p>После чтения книги читатель сможет выбрать ускоритель, развернуть модель с открытыми весами, измерить и настроить её производительность, эксплуатировать сервис и рассчитать его стоимость.</p>
+
+<p>Мы предполагаем, что организация уже рассматривает возможность запустить модель на собственном сервере. Выбор между облаком и собственной площадкой для всей системы разобран в <a href="https://fde.ragworld.org/#ch-14" target="_blank" rel="noreferrer">главе 14 учебника Forward Deployed Engineering</a>. Этот учебник откроется на том языке, который вы выбрали в нём в последний раз.</p>
+
+<p>Книга не рассматривает обучение и дообучение моделей, модели для обработки изображений и звука, а также модели, которые вычисляют векторные представления текста (embeddings). Готовые адаптеры, полученные при дообучении, описаны в <a href="#ch-15">главе 15</a>, потому что их обслуживает тот же сервер, что и базовую модель.</p>
+
+<h3 id="s-0-2"><span class="num">0.2</span>Семь слоёв сервиса</h3>
+<p>Сервис языковой модели мы делим на семь слоёв. Неисправность часто проявляется в одном слое, а возникает в другом. Например, увеличение времени до первого токена заметно на слое сервера модели, хотя его причиной может быть медленный запуск новой копии на платформе или нехватка памяти под KV-кэш (key-value cache), где хранятся ключи и значения прежних токенов.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 388" role="img" aria-label="Запросы нагрузки проходят через сервер модели к модели, которая читает и пишет KV-кэш; модель и кэш размещены на ускорителях, платформа запускает сервер и выделяет карты, а безопасность, арендаторы и стоимость охватывают все слои" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar0a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<g data-step="1" data-caption="Нагрузка определяет, сколько запросов приходит и какой они длины. Целевые уровни определяют, как быстро нужно отвечать."><rect x="32" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/><text x="112" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">нагрузка и</text><text x="112" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">целевые уровни</text><text x="112" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 3, 11, 14, 15, 17</text></g>
+<g data-step="2" data-caption="Сервер модели принимает запросы, а планировщик объединяет их в батч для каждого шага."><path d="M192,84 H248" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="220" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">запросы</text><rect x="250" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="330" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">сервер модели</text><text x="330" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">и планировщик</text><text x="330" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 1, 5–8, 11, 15</text></g>
+<g data-step="3" data-caption="Модель вычисляет следующий токен каждой последовательности. Ключи и значения прежних токенов она читает из KV-кэша."><path d="M410,84 H466" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="438" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">батч</text><rect x="468" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.8"/><text x="548" y="95" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">модель</text><text x="548" y="111" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 1, 2, 8–10</text><path d="M628,84 H684" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="656" y="77" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">запись</text><path d="M686,114 H630" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="658" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">чтение</text><rect x="686" y="58" width="160" height="80" rx="6" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="766" y="87" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">KV-кэш</text><text x="766" y="103" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">и память</text><text x="766" y="119" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 2, 6, 7, 9, 11</text><path d="M468,114 H412" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="440" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">токены</text><path d="M250,114 H194" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="222" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="middle">токены</text></g>
+<g data-step="4" data-caption="Вычисления идут на ускорителе, в его памяти лежат веса и кэш. Сеть соединяет ускорители, если одного недостаточно."><path d="M548,138 V184" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="556" y="165" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="start">вычисления</text><path d="M766,138 V184" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="758" y="165" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="end">хранение</text><rect x="468" y="186" width="378" height="56" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="657" y="211" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">ускорители и сеть</text><text x="657" y="227" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 1, 4, 10, 12, 13</text></g>
+<g data-step="5" data-caption="Платформа выделяет карты, запускает сервер, меняет число его копий и следит за показателями."><path d="M330,300 V140" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="320" y="224" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="end">запускает, наблюдает</text><path d="M657,300 V244" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar0a)"/><text x="665" y="276" font-family="Inter,sans-serif" font-size="11" fill="currentColor" text-anchor="start">выделяет карты</text><rect x="32" y="302" width="814" height="56" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="439" y="327" font-family="Inter,sans-serif" font-size="13" fill="currentColor" text-anchor="middle">платформа и эксплуатация</text><text x="439" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">гл. 3, 5, 12–14, 16</text></g>
+<g data-step="6" data-caption="Безопасность, разделение между арендаторами и стоимость касаются каждого слоя внутри рамки."><rect x="12" y="12" width="856" height="364" rx="8" fill="none" stroke="var(--sG)" stroke-width="1.8" stroke-dasharray="6 5"/><text x="32" y="38" font-family="Inter,sans-serif" font-size="13" fill="currentColor">безопасность, арендаторы, стоимость</text><text x="846" y="38" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="end">гл. 4, 15–17</text></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Один запрос затрагивает все семь слоёв, поэтому причина медленного ответа может находиться в любом из них. Под названием слоя указаны главы, которые к нему относятся.</figcaption>
+</figure>
+
+<p>Индикатор в шапке каждой главы отмечает слои, к которым она относится. Те же цвета обозначают слои на диаграммах. В других книгах серии палитра такая же, но каждый цвет имеет там другое значение.</p>
+
+<h3 id="s-0-3"><span class="num">0.3</span>Три уровня подробности</h3>
+<p>Книгу можно читать на трёх уровнях подробности. Уровень выбирается переключателем в верхней полосе страницы, и каждый следующий уровень дополняет текст предыдущего уровня.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Уровень</th><th>Что показано</th></tr></thead>
+<tbody>
+<tr><th scope="row">Обзор</th><td>определения, механизмы, диаграммы, продуманные решения, итоги глав</td></tr>
+<tr><th scope="row">Стандарт</th><td>дополнительно наивные решения, пояснения к строкам листингов, вопросы для самопроверки</td></tr>
+<tr><th scope="row">Полный</th><td>дополнительно разделы «Вглубь» с устройством механизмов и неочевидными случаями</td></tr>
+</tbody>
+</table></div>
+
+<p>Текст каждого уровня закончен и не ссылается на скрытые абзацы. Если ссылка ведёт к более подробному фрагменту, его глава раскрывается полностью, а выбранный уровень сохраняется.</p>
+
+<h3 id="s-0-4"><span class="num">0.4</span>Откуда взялись числа</h3>
+<p>Каждое число производительности в книге имеет видимую пометку. Пометка сообщает, измерили ли мы это число сами, взяли из источника или вычислили.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Пометка</th><th>Происхождение</th><th>Что проверяет сборка</th></tr></thead>
+<tbody>
+<tr><th scope="row">замер</th><td>опыт на нашем ноутбуке</td><td>совпадение с сырыми результатами, которые лежат в репозитории</td></tr>
+<tr><th scope="row">цитата</th><td>документация, статья или отчёт</td><td>наличие источника, его даты и самого числа в записи об источнике</td></tr>
+<tr><th scope="row">расчёт</th><td>листинг этой книги</td><td>совпадение с тем, что листинг печатает при исполнении</td></tr>
+<tr><th scope="row">требование</th><td>досье вымышленного заказчика</td><td>наличие числа в досье</td></tr>
+</tbody>
+</table></div>
+
+<p>Собственные замеры относятся к одной модели, Qwen3 8B, на одном ноутбуке с процессором Apple M3 Max. На серверных ускорителях мы ничего не запускали, поэтому скорость работы таких ускорителей в книге всегда взята из источника или рассчитана. Условия замеров перечислены в <a href="#app-f">приложении F</a>.</p>
+
+<p>Расчёт показывает поведение модели при названных допущениях. Работающий сервер не превысит предел скорости, вычисленный по пропускной способности памяти, но может порождать токены заметно медленнее. Поэтому расчёт помогает отбросить неподходящие варианты, а для окончательного решения нужно испытать сервер на собственной нагрузке. Порядок такого испытания описан в <a href="#ch-3">главе 3</a>. В шести главах есть упражнения, которые можно выполнить на ноутбуке. Мы сами эти упражнения не выполняли, поэтому результатов не приводим.</p>
+
+<p>Версии серверов, параметры и характеристики карт сверены с документацией, исходным кодом или статьями в декабре 2026 года. Источник стоит рядом с утверждением, а полный список собран в <a href="#app-e">приложении E</a>.</p>
+
+<h3 id="s-0-5"><span class="num">0.5</span>Листинги и их проверка</h3>
+<p>Книга содержит 82 листинга: 66 программ на Python и 16 конфигураций. Программы и конфигурации проверяются по-разному.</p>
+
+<p>Программы используют только стандартную библиотеку Python 3.13 или новее. Им не нужны сеть, ускоритель и сама модель. При проверке книги каждая программа исполняется и сама сверяет свои результаты с утверждениями текста. Среди программ есть симуляторы планировщика, расчёты памяти и стоимости.</p>
+
+<p>Команды запуска серверов, манифесты Kubernetes и другие конфигурации при сборке не запускаются, и под ними стоит соответствующая пометка. Мы проверяем их синтаксис, соответствие схеме и наличие каждого параметра в описываемой версии сервера. Такая проверка не заменяет запуска. Испытайте конфигурацию на собственном испытательном стенде, прежде чем переносить её в рабочую среду.</p>
+
+<p>Каждая глава приводит наивное решение своей задачи и условия, при которых это решение отказывает. Рядом стоят продуманное решение и разбор различий между двумя решениями. Типичные ошибки из всех глав собраны в <a href="#app-d">приложении D</a>.</p>
+
+<h3 id="s-0-6"><span class="num">0.6</span>Порядок чтения</h3>
+<p>Главы 1 и 2 нужны каждому читателю, потому что остальные главы опираются на приведённые в них расчёты скорости и памяти. Дальнейший порядок чтения зависит от задачи.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Задача</th><th>Главы после 1 и 2</th></tr></thead>
+<tbody>
+<tr><th scope="row">выбрать ускоритель и запустить один сервер модели</th><td>3, 4, 5, 9</td></tr>
+<tr><th scope="row">ускорить работающий сервер модели</th><td>3, 6, 7, 8, 9</td></tr>
+<tr><th scope="row">обслуживать модель на нескольких ускорителях или узлах</th><td>6, 7, 10, 11, 12</td></tr>
+<tr><th scope="row">эксплуатировать готовый сервис</th><td>3, 12, 13, 14, 16</td></tr>
+<tr><th scope="row">разделить парк ускорителей между подразделениями</th><td>6, 14, 15, 17</td></tr>
+<tr><th scope="row">решить, нужен ли организации собственный сервер</th><td>3, 4, 17</td></tr>
+</tbody>
+</table></div>
+
+<p>Каждая глава решает задачу одного из четырёх вымышленных заказчиков. Meridian объединяет сеть клиник, Transkontinent занимается логистикой, Orion предоставляет услуги связи, а Helix выпускает гидравлические узлы. Требования этих заказчиков перечислены в <a href="#app-g">приложении G</a>.</p>
+
+<p>Для справок служат <a href="#app-a">приложение A</a> с параметрами и метриками серверов, <a href="#app-b">калькулятор памяти ускорителя</a> и <a href="#app-c">глоссарий</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Рядом с числом стоит пометка «расчёт». Можно ли обещать заказчику такую скорость?</summary>
+<div class="ans"><p>Нет, потому что расчёт верен только при названных допущениях. Сервер не превысит предел, который задаёт пропускная способность памяти, а действительную скорость сервера покажет испытание на вашей нагрузке.</p></div>
+</details>
+<details>
+<summary>Манифест Kubernetes прошёл проверку при сборке книги. Что ещё нужно сделать, прежде чем применять его в рабочей среде?</summary>
+<div class="ans"><p>Применить его на испытательном стенде. Сборка проверяет синтаксис, схему и имена параметров, но кластер и сервер модели не запускает.</p></div>
+</details>
+<details>
+<summary>Время до первого токена выросло. Почему недостаточно изучить только сервер модели?</summary>
+<div class="ans"><p>Причина может находиться в другом слое. Очередь запросов растёт и при нехватке памяти под KV-кэш, и при всплеске нагрузки, и при медленном запуске новой копии сервера.</p></div>
+</details>
+</div>
+<div class="recap">
+<p class="eyebrow">Итог введения</p>
+<ul>
+<li>Сервис состоит из семи слоёв, и причина неисправности может находиться в любом из них.</li>
+<li>Уровень «Обзор» содержит законченный текст, уровни «Стандарт» и «Полный» его дополняют.</li>
+<li>Пометка у числа отличает замер от цитаты, расчёта и требования заказчика.</li>
+<li>Программы на Python исполнены при проверке книги, а конфигурации проверены без запуска.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-1" data-secref="1">Глава 1: путь запроса</a>
+<a href="#app-f" data-secref="F">Приложение F: реестр замеров</a>
+<a href="#app-g" data-secref="G">Приложение G: досье заказчиков</a>
+</p>
+</div>
+</section>

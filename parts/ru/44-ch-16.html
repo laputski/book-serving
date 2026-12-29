@@ -1,0 +1,867 @@
+<!-- ────────────────────────── ГЛАВА 16 ────────────────────────── -->
+<section class="chapter" id="ch-16">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава шестнадцатая</p>
+    <span class="strata" role="img" aria-label="Слои F и G: платформа и эксплуатация, безопасность, арендаторы, стоимость">
+      <i></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i data-s="G"></i>
+    </span>
+  </div>
+  <h2 id="s-16"><span class="num">16</span>Безопасность, поставка весов, лицензии, изолированные площадки</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>назвать границы доверия сервера модели и закрыть каждую из них;</li>
+<li>доказать, откуда получены веса и что они не изменились в пути;</li>
+<li>определить по тексту лицензии, разрешён ли задуманный вид использования;</li>
+<li>собрать пакет, установить его на площадке без сети и вернуться к предыдущей версии;</li>
+<li>объяснить, какие файлы модели могут исполнить чужой код.</li>
+</ul>
+</div>
+
+<h3 id="s-16-1"><span class="num">16.1</span>Задача: три завода без сети</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Досье CF6 · Helix Manufacturing</a></span>
+  <span class="tag">три завода без внешней сети</span>
+  <span class="tag">узел с двумя картами L4</span>
+  <span class="tag">Qwen3 8B, веса 8 бит</span>
+  <span>производитель гидравлических узлов</span>
+</div>
+
+<p>Из четырнадцати заводов Helix три изолированы от внешних сетей. На каждом стоит узел с двумя картами NVIDIA L4 по 24 ГиБ. Каждая карта исполняет собственную копию Qwen3 8B с весами в FP8 (восьмибитный формат с плавающей точкой). Ответ должен начинаться быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data> в 95 % случаев. Карты и параметры запуска мы выбрали в <a href="#s-4-1" data-secref="4.1">разделе 4.1</a> и <a href="#s-2-7" data-secref="2.7">разделе 2.7</a>.</p>
+
+<p>Всё, что нужно узлу, приносит человек на носителе. Веса, образ сервера, лицензии и исправления приходят одним пакетом. Если в нём не хватает файла, загрузить его на месте неоткуда. Поэтому до отправки Helix должен установить три факта: веса получены от издателя и не изменены, лицензия разрешает такое использование, а завод сумеет установить новую версию и вернуться к прежней.</p>
+
+<dl class="def">
+<dt>Изолированная площадка <span class="en">(air-gapped site)</span></dt>
+<dd>Площадка, сеть которой не соединена с внешними сетями. Данные попадают на неё только на носителях.</dd>
+<dt>Пакет <span class="en">(bundle)</span></dt>
+<dd>Набор файлов одной версии: веса, образ, проверки, лицензии и манифест с подписью.</dd>
+<dt>Манифест <span class="en">(manifest)</span></dt>
+<dd>Перечень файлов пакета с размером и суммой SHA-256 каждого файла.</dd>
+<dt>Граница доверия <span class="en">(trust boundary)</span></dt>
+<dd>Место, где данные или команды переходят от одной стороны к другой, а принимающая сторона обязана их проверить.</dd>
+</dl>
+
+<p>Без сети часть привычных проверок становится недоступна. Для каждой нужна замена, которую готовят заранее.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Действие</th><th>С сетью</th><th>Без сети</th></tr></thead>
+<tbody>
+<tr><th scope="row">Получить веса</th><td>репозиторий модели, закреплённая ревизия</td><td>каталог из пакета, проверенный по манифесту</td></tr>
+<tr><th scope="row">Проверить подпись</th><td>корень доверия обновляется при проверке</td><td>открытый ключ доставлен заранее</td></tr>
+<tr><th scope="row">Узнать об отзыве ключа</th><td>запрос к издателю сертификата</td><td>список отозванных ключей в следующем пакете</td></tr>
+<tr><th scope="row">Получить исправление</th><td>новый образ из реестра</td><td>следующий пакет или внеочередная поездка</td></tr>
+<tr><th scope="row">Узнать время</th><td>внешний сервер времени</td><td>часы завода, поэтому порядок версий задаёт номер</td></tr>
+</tbody></table></div>
+
+<p>Изоляция убирает внешнего нарушителя, но оставляет остальных. Сервер по-прежнему открывает файлы, которые кто-то подготовил, а к его порту могут обратиться другие машины заводской сети. Вдобавок узел стареет. Проект vLLM опубликовал 53 бюллетеня безопасности (security advisories) только за декабрь 2026 года.<a class="src" data-source="vllm-advisories" href="https://github.com/vllm-project/vllm/security/advisories" target="_blank" rel="noreferrer">vLLM, Security Advisories, на 29 декабря 2026 года</a> Узел, который обновляют раз в квартал, всё это время работает с известными уязвимостями. Каждую из них приходится либо закрыть настройкой, либо признать неприменимой.</p>
+
+<h3 id="s-16-2"><span class="num">16.2</span>Границы доверия сервера модели</h3>
+
+<p>Сервер модели состоит из нескольких процессов, и каждый принимает данные от других. Ключ доступа защищает только один из этих входов.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 346" role="img" aria-label="Пять границ доверия сервера модели: между клиентами и шлюзом, между шлюзом и процессом API, между процессами узла, между узлами и между хранилищем весов и исполнителями" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar16a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="352" y="26" width="316" height="306" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="510" y="322" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">узел сервера модели</text>
+<rect x="16" y="94" width="104" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="68" y="121" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">клиенты</text>
+<rect x="176" y="94" width="124" height="46" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="238" y="121" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">шлюз</text>
+<rect x="176" y="26" width="124" height="42" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="238" y="51" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">сбор метрик</text>
+<rect x="372" y="84" width="276" height="70" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+<text x="510" y="104" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">процесс API, порт 8000</text>
+<text x="510" y="124" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">/v1, /v2, /inference, /cohere: ключ</text>
+<text x="510" y="142" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">/metrics, /invocations и др.: открыты</text>
+<rect x="372" y="196" width="126" height="46" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/><text x="435" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">движок</text>
+<rect x="522" y="196" width="126" height="46" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/><text x="585" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">исполнители</text>
+<rect x="724" y="196" width="140" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6" stroke-dasharray="5 4"/><text x="794" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">другой узел</text>
+<rect x="176" y="272" width="124" height="46" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.6"/><text x="238" y="299" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">хранилище весов</text>
+<path d="M120,117 H136" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M156,117 H174" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,117 H310" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M330,117 H370" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,47 H342 V96 H370" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M435,154 V194" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar16a)" marker-end="url(#ar16a)"/>
+<path d="M498,219 H520" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar16a)" marker-end="url(#ar16a)"/>
+<path d="M684,219 H650" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M704,219 H722" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,295 H310" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M330,295 H585 V244" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<circle cx="146" cy="117" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="146" y="121" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">1</text>
+<circle cx="320" cy="117" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="320" y="121" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">2</text>
+<circle cx="413" cy="175" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="413" y="179" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">3</text>
+<circle cx="694" cy="219" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="694" y="223" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">4</text>
+<circle cx="320" cy="295" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="320" y="299" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">5</text>
+<text x="452" y="179" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="start">без проверки подлинности</text>
+<text x="794" y="260" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">без проверки подлинности</text>
+<text x="794" y="275" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">и шифрования</text>
+<text x="372" y="287" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="start">файлы и, возможно, код</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Пять границ доверия. Ключ сервера действует на второй границе и только для части путей. Границы 3 и 4 закрывает сеть, границу 5 закрывает проверка файлов до загрузки.</figcaption>
+</figure>
+
+<div class="tw"><table>
+<thead><tr><th>Граница</th><th>Угроза</th><th>Защита</th></tr></thead>
+<tbody>
+<tr><th scope="row">1. Клиент и шлюз</th><td>чужой клиент, поток запросов, перехват</td><td>шифрование, ключ клиента, пределы частоты</td></tr>
+<tr><th scope="row">2. Шлюз и процесс API</th><td>обращение к служебному пути в обход шлюза</td><td>список разрешённых путей, доступ к порту только от шлюза</td></tr>
+<tr><th scope="row">3. Процессы узла</th><td>поддельное сообщение во внутреннем канале</td><td>отдельный контейнер, внутренние порты не опубликованы</td></tr>
+<tr><th scope="row">4. Узел и узел</th><td>чтение и подмена данных между узлами</td><td>выделенная сеть, куда нет доступа другим машинам</td></tr>
+<tr><th scope="row">5. Веса и исполнитель</th><td>изменённый файл, код внутри файла</td><td>манифест, подпись, запрет на код модели</td></tr>
+</tbody></table></div>
+
+<h4>Что закрывает ключ</h4>
+
+<p>В vLLM 0.36.0 параметр <code>--api-key</code> защищает только пути, которые начинаются с <code>/v1</code>, <code>/v2</code>, <code>/inference</code> и <code>/cohere</code>. Без ключа остаются <code>/invocations</code>, <code>/pooling</code>, <code>/classify</code>, <code>/score</code>, <code>/rerank</code>, <code>/metrics</code>, <code>/tokenize</code> и ряд других.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Путь <code>/invocations</code> порождает текст так же, как обычный запрос. Открытый порт с заданным ключом поэтому остаётся бесплатным доступом к модели. Документация vLLM советует ставить перед сервером обратный прокси, который пропускает только перечисленные пути.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Сервер</th><th>Открыто при заданном ключе</th><th>Особенность</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td>все пути, кроме четырёх названных групп</td><td>нужен список разрешённых путей на шлюзе</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td><code>/health</code>, <code>/liveness</code>, <code>/ready</code>, <code>/metrics</code></td><td>управляющие пути требуют отдельного ключа <code>--admin-api-key</code></td></tr>
+<tr><th scope="row">llama-server b13793</th><td><code>/health</code>, <code>/v1/health</code>, файлы веб-страницы</td><td><code>--slots</code> включён по умолчанию и закрыт тем же ключом</td></tr>
+</tbody></table></div>
+
+<p>Без заданного ключа все три сервера отвечают любому, кто достучался до порта. SGLang и llama-server по умолчанию слушают только локальный адрес <code>127.0.0.1</code>.<a class="src" data-source="sglang-auth" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/utils/auth.py" target="_blank" rel="noreferrer">SGLang 1.0.1, auth.py</a><a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama-server b13793, README</a> Ошибки находили и в самой проверке ключа. До версии 0.35.0 в vLLM её можно было обойти при некоторых значениях <code>--root-path</code>.<a class="src" data-source="vllm-ghsa-gjxg" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-gjxg-fg82-xghr" target="_blank" rel="noreferrer">vLLM, GHSA-gjxg-fg82-xghr</a> По этой причине ключ на сервере мы считаем вторым рубежом, а первым остаётся шлюз.</p>
+
+<h4>Параметры, которые открывают новый вход</h4>
+
+<p>Часть параметров разрешает серверу исполнять код модели, скачивать файлы по адресу из запроса или менять собственное состояние. Для каждого такого параметра должна существовать причина.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Возможность</th><th>Параметры серверов</th></tr></thead>
+<tbody>
+<tr><th scope="row">Код из репозитория модели</th><td><b>vLLM:</b> <code>--trust-remote-code</code>, выключен<br><b>SGLang:</b> <code>--trust-remote-code</code>, выключен<br><b>llama-server:</b> не поддерживается</td></tr>
+<tr><th scope="row">Файлы по адресу из запроса</th><td><b>vLLM:</b> ограничивает <code>--allowed-media-domains</code><br><b>SGLang:</b> частные адреса запрещены, <code>--allowed-media-domains</code> задаёт список разрешённых узлов<br><b>llama-server:</b> частные адреса запрещены, <code>--media-allow-private-urls</code> их разрешает</td></tr>
+<tr><th scope="row">Файлы с диска сервера</th><td><b>vLLM:</b> <code>--allowed-local-media-path</code>, выключен<br><b>SGLang:</b> разрешены, запрещает <code>--no-allow-local-media-files</code><br><b>llama-server:</b> <code>--media-path</code>, выключен</td></tr>
+<tr><th scope="row">Шаблон диалога из запроса</th><td><b>vLLM:</b> <code>--trust-request-chat-template</code><br><b>SGLang:</b> <code>--trust-request-chat-template</code><br><b>llama-server:</b> шаблон задают при запуске</td></tr>
+<tr><th scope="row">Управление и команды</th><td><b>vLLM:</b> переменная <code>VLLM_SERVER_DEV_MODE</code><br><b>SGLang:</b> пути с ключом администратора<br><b>llama-server:</b> <code>--tools</code>, включая запуск команд</td></tr>
+</tbody></table></div>
+
+<p>Режим разработки vLLM включает переменная <code>VLLM_SERVER_DEV_MODE=1</code>. Он добавляет пути, которые усыпляют сервер, заменяют веса и вызывают произвольные методы внутри исполнителей. Документация запрещает его в рабочей среде.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Сервер, который скачивает изображение по адресу из запроса, становится посредником. Через него внешний клиент обращается к машинам внутренней сети. Поэтому моделям с изображениями задают список разрешённых узлов.<a class="src" data-source="sglang-media" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Модель Qwen3 8B принимает только текст, и Helix оставляет все параметры таблицы выключенными.</p>
+
+<h4>Внутренние каналы</h4>
+
+<p>Процессы vLLM обмениваются сообщениями без проверки подлинности. Связь между узлами также не шифруется, а формат обмена позволяет исполнить код тому, кто получил доступ к сети.<a class="src" data-source="vllm-parallelism-security" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/parallelism_scaling.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Parallelism and Scaling</a> Это относится к распределённому исполнению, к параллелизму по данным и к передаче KV-кэша (кэша ключей и значений). Защитой служит только сеть. Переменная <code>VLLM_HOST_IP</code> выбирает адрес в выделенном сегменте, а межсетевой экран закрывает все порты, кроме порта API.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a></p>
+
+<p>Такие уязвимости уже находили. В SGLang версий с 0.5.7 по 0.5.20 кодировщик изображений и звука можно было вынести в отдельную службу. Канал между ней и сервером языковой модели принимал сообщения от любого отправителя, и при их разборе исполнялся код (CVE-2026-3060; CVE, common vulnerabilities and exposures, это общий перечень уязвимостей). Исправление вошло в версию 0.5.21.<a class="src" data-source="sglang-ghsa-xmq5" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-xmq5-469h-5mwf" target="_blank" rel="noreferrer">SGLang, GHSA-xmq5-469h-5mwf</a> Проект llama.cpp предупреждает, что удалённое исполнение и llama-server нельзя открывать недоверенной сети.<a class="src" data-source="llama-security" href="https://github.com/ggml-org/llama.cpp/blob/b13793/SECURITY.md" target="_blank" rel="noreferrer">llama.cpp b13793, SECURITY.md</a> Критическая уязвимость удалённого исполнения (CVE-2026-34159) затрагивает сборки до b7991 включительно, а исправленную сборку бюллетень не называет.<a class="src" data-source="llama-ghsa-j8rj" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-j8rj-fmpv-wcxw" target="_blank" rel="noreferrer">llama.cpp, GHSA-j8rj-fmpv-wcxw</a> На заводе Helix второго узла нет, поэтому четвёртая граница отсутствует. Третью границу закрывает контейнер, у которого опубликован один порт.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Каталоги кэша копируют на новый узел вместе с весами, чтобы ускорить запуск. vLLM считает их доверенными и загружает без проверки, а среди форматов есть такие, которые исполняют код.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Кэш компиляции либо создают на самом узле, либо включают в подписанный манифест.</div>
+
+<p>Внутри одного процесса границы между клиентами нет: их запросы попадают в один батч и в один кэш. Разделение кэша по арендаторам разобрано в <a href="#s-7-7" data-secref="7.7">разделе 7.7</a>, пределы изоляции в <a href="#s-15-7" data-secref="15.7">разделе 15.7</a>.</p>
+
+<h3 id="s-16-3"><span class="num">16.3</span>Происхождение и подпись весов</h3>
+
+<p>Имя модели ещё не определяет файлы. Ветка <code>main</code> репозитория меняется, и завтра то же имя может дать другие веса. Точное содержимое задаёт хеш ревизии. Маленькие файлы входят в неё напрямую, а вместо больших в репозитории хранится указатель с суммой SHA-256 и размером.<a class="src" data-source="git-lfs-spec" href="https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md" target="_blank" rel="noreferrer">Git LFS, спецификация указателя</a> Параметр <code>--revision</code> сервера vLLM принимает ветку, метку или хеш. Без него берётся версия по умолчанию.<a class="src" data-source="vllm-config-model" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/model.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/model.py</a> Токенизатор и код из того же репозитория берутся из той же ревизии.<a class="src" data-source="transformers-dynamic-module" href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/dynamic_module_utils.py" target="_blank" rel="noreferrer">Transformers 5.27.1, dynamic_module_utils.py</a> Параметры <code>--tokenizer-revision</code> и <code>--code-revision</code> нужны, если токенизатор или код лежит в другом репозитории или в другой ревизии.</p>
+
+<p>Закреплённая ревизия не защищает, если сервер её не учитывает. До версии 0.31.0 вторичные загрузчики vLLM брали часть файлов без указанной ревизии.<a class="src" data-source="vllm-ghsa-3hxx" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-3hxx-64c2-p36x" target="_blank" rel="noreferrer">vLLM, GHSA-3hxx-64c2-p36x</a> На изолированный узел такая ошибка не влияет. Он загружает локальный каталог и не может обратиться к репозиторию.</p>
+
+<p>Работа делится между двумя сторонами. Площадка с сетью загружает закреплённую ревизию и командой <code>hf cache verify</code> сравнивает файлы с суммами репозитория.<a class="src" data-source="hf-cache-verify" href="https://huggingface.co/docs/huggingface_hub/guides/cli" target="_blank" rel="noreferrer">Hugging Face Hub, CLI</a> О недостающих и лишних файлах команда по умолчанию только предупреждает, поэтому к ней добавляют параметры <code>--fail-on-missing-files</code> и <code>--fail-on-extra-files</code>. Затем площадка составляет собственный манифест и подписывает его. Завод проверяет подпись и пересчитывает суммы. Репозиторий ему больше не нужен.</p>
+
+<div class="tabs" data-tabs>
+<div role="tablist" aria-label="Два способа загрузить веса">
+<button role="tab" aria-selected="false" data-level="2">Наивно</button>
+<button role="tab" aria-selected="true">Продуманно</button>
+<button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+</div>
+<div role="tabpanel" data-title="Наивно" data-level="2">
+<p>Код загружает файл и проверяет только то, что в результате получены веса. Подменённый файл даёт те же числа, но по дороге вызывает функцию. Здесь это безобидная запись в журнал процесса.</p>
+<figure class="code" data-fold="26">
+  <figcaption><span class="file">naive_weights_load.py</span></figcaption>
+  <pre><code>"""Загружает файл весов и доверяет ему полностью."""
+import pickle
+import pickletools
+
+JOURNAL: list[str] = []
+
+
+def note(text: str) -&gt; float:
+    """Безобидная замена чужому коду: оставляет запись в журнале процесса."""
+    JOURNAL.append(text)
+    return 0.5
+
+
+class Planted:
+    """Вместо данных записывает в файл просьбу вызвать функцию."""
+
+    def __reduce__(self) -&gt; tuple[object, tuple[str]]:
+        return note, ("код из файла выполнен",)
+
+
+def load_weights(data: bytes) -&gt; dict[str, list[float]]:
+    weights: dict[str, list[float]] = pickle.loads(data)
+    return weights
+
+
+def operations(data: bytes) -&gt; list[str]:
+    """Читает команды файла, ничего не исполняя."""
+    return [op.name for op, _, _ in pickletools.genops(data)]
+
+
+if __name__ == "__main__":
+    clean = pickle.dumps({"layer.0": [0.5, 0.25]})
+    altered = pickle.dumps({"layer.0": [Planted(), 0.25]})
+    for name, data in (("исходный файл", clean), ("подменённый файл", altered)):
+        JOURNAL.clear()
+        print(f"{name}: вызовов в командах {operations(data).count('REDUCE')}, "
+              f"веса {load_weights(data)}, журнал {JOURNAL}")
+    JOURNAL.clear()
+    assert load_weights(clean) == load_weights(altered) and len(JOURNAL) == 1</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def __reduce__">строка 17</span><p>Метод сообщает модулю <code>pickle</code>, как восстановить объект. Вместо данных он возвращает функцию и её аргументы.</p></div>
+    <div><span class="at" data-anchor="pickle.loads(data)">строка 22</span><p>Функция вызывается во время загрузки, ещё до того как вызывающий код получит результат.</p></div>
+    <div><span class="at" data-anchor="pickletools.genops">строка 28</span><p>Список команд можно прочитать, не исполняя файл. Команда <code>REDUCE</code> означает вызов.</p></div>
+  </div>
+</figure>
+</div>
+<div role="tabpanel" data-title="Продуманно">
+<p>Каталог сравнивается с подписанным манифестом до того, как сервер откроет хотя бы один файл. Проверка сообщает об изменённых, пропавших и лишних файлах.</p>
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">manifest_verify.py</span></figcaption>
+  <pre><code>"""Манифест каталога с весами: суммы SHA-256, размеры, подпись и проверка."""
+import hashlib
+import hmac
+import json
+import tempfile
+from pathlib import Path
+
+Manifest = dict[str, dict[str, list[int | str]]]
+# Файлы Qwen3-8B-FP8, ревизия 220b46e3: два файла весов и десять остальных.
+WEIGHTS, OTHERS = (4_953_240_624, 4_483_388_160), 15_968_428
+
+
+def sha256_of(path: Path) -&gt; str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def build(root: Path) -&gt; Manifest:
+    """Путь, размер и сумма каждого файла. Ссылки запрещены: они выводят за пределы каталога."""
+    files: dict[str, list[int | str]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"символическая ссылка: {path.name}")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = [path.stat().st_size, sha256_of(path)]
+    return {"files": files}
+
+
+def encode(manifest: Manifest) -&gt; bytes:
+    """Одинаковое содержание всегда даёт одинаковые байты."""
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+
+
+def sign(payload: bytes, key: bytes) -&gt; str:
+    """Имитация подписи. Ключ общий, поэтому проверяющий сам может подписать что угодно."""
+    return hmac.new(key, payload, "sha256").hexdigest()
+
+
+def verify(root: Path, payload: bytes, signature: str, key: bytes) -&gt; list[str]:
+    """Пустой список означает, что каталог совпадает с подписанным манифестом."""
+    if not hmac.compare_digest(sign(payload, key), signature):
+        return ["подпись манифеста неверна"]
+    wanted, found = json.loads(payload)["files"], build(root)["files"]
+    return ([f"нет файла {name}" for name in sorted(wanted.keys() - found.keys())]
+            + [f"лишний файл {name}" for name in sorted(found.keys() - wanted.keys())]
+            + [f"изменён {name}" for name in sorted(wanted.keys() &amp; found.keys())
+               if wanted[name] != found[name]])
+
+
+def demo(root: Path, key: bytes) -&gt; None:
+    (root / "config.json").write_text('{"model_type": "qwen3"}')
+    (root / "model.safetensors").write_bytes(bytes(1_000))
+    payload = encode(build(root))
+    signature = sign(payload, key)
+    assert verify(root, payload, signature, key) == []
+    print("нетронутый каталог: замечаний нет")
+
+    (root / "model.safetensors").write_bytes(bytes(999) + b"\x01")
+    (root / "modeling_custom.py").write_text("# чужой код\n")
+    (root / "config.json").unlink()
+    findings = verify(root, payload, signature, key)
+    assert len(findings) == 3
+    print("изменённый каталог:", "; ".join(findings))
+
+    # Манифест пересчитан под новые файлы, но подписать его нечем.
+    findings = verify(root, encode(build(root)), signature, key)
+    assert findings == ["подпись манифеста неверна"]
+    print("переписанный манифест:", findings[0])
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        demo(Path(folder), key=b"example key, not a secret")
+    total = sum(WEIGHTS) + OTHERS
+    print(f"Qwen3-8B-FP8: {len(WEIGHTS) + 10} файлов, {total:,} байт, {total / 1e9:.2f} ГБ, "
+          f"из них веса {sum(WEIGHTS) / 2**30:.2f} ГиБ")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="raise ValueError">строка 23</span><p>Ссылка может указывать на файл вне каталога, и его сумма ничего не скажет о содержимом пакета.</p></div>
+    <div><span class="at" data-anchor="hmac.new">строка 36</span><p>В стандартной библиотеке Python нет подписи с открытым ключом. Её заменяет HMAC (hash-based message authentication code, код подлинности на общем ключе).</p></div>
+    <div><span class="at" data-anchor="if not hmac.compare_digest">строка 41</span><p>Подпись проверяется первой. Содержимое неподписанного манифеста не читается вовсе.</p></div>
+    <div><span class="at" data-anchor="found.keys() - wanted.keys()">строка 45</span><p>Лишний файл опасен не меньше изменённого. Сервер может найти в каталоге код модели, которого не было у издателя.</p></div>
+  </div>
+</figure>
+</div>
+<div role="tabpanel" data-title="В чём разница" data-level="2">
+<div class="tw"><table>
+<thead><tr><th>Изменение</th><th>Наивно</th><th>Продуманно</th></tr></thead>
+<tbody>
+<tr><th scope="row">Один байт весов</th><td>модель отвечает хуже, причина не видна</td><td>файл назван изменённым</td></tr>
+<tr><th scope="row">Вызов в файле весов</th><td>код исполнен при загрузке</td><td>файл отвергнут до загрузки</td></tr>
+<tr><th scope="row">Добавлен файл с кодом</th><td>не замечен</td><td>файл назван лишним</td></tr>
+<tr><th scope="row">Переписан и манифест</th><td>манифеста нет</td><td>подпись не сходится</td></tr>
+</tbody></table></div>
+</div>
+</div>
+
+<p>Закреплённая ревизия Qwen3-8B-FP8 содержит 12 файлов общим размером <data data-kind="computed" data-ref="manifest_verify">9,45 ГБ</data>.<a class="src" data-source="qwen3-8b-fp8-files" href="https://huggingface.co/Qwen/Qwen3-8B-FP8/tree/220b46e3b2180893580a4454f21f22d3ebb187d3" target="_blank" rel="noreferrer">Qwen3-8B-FP8, файлы ревизии 220b46e3</a> Веса занимают из этого объёма <data data-kind="computed" data-ref="manifest_verify">8,79 ГиБ</data>, как и в расчёте <a href="#s-2-5" data-secref="2.5">раздела 2.5</a>. Общий размер полезен до пересчёта сумм: недокопированный каталог виден сразу, без чтения всех байт.</p>
+
+<h4>Что добавляет настоящая подпись</h4>
+
+<p>Общий ключ подтверждает только то, что манифест составил кто-то из его владельцев. Каждый завод с таким ключом способен подписать поддельный пакет для остальных. Подпись с открытым ключом разделяет эти роли. Закрытый ключ остаётся на площадке с сетью, а завод хранит открытый и может только проверять.</p>
+
+<p>Для весов моделей такую подпись описывает проект OpenSSF Model Signing. Его инструмент <code>model_signing</code> версии 1.1.1 записывает в файл подписи перечень путей и сумм, а при проверке пересчитывает их. Лишний файл по умолчанию считается ошибкой.<a class="src" data-source="model-signing" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/README.md" target="_blank" rel="noreferrer">OpenSSF Model Signing 1.1.1, README</a><a class="src" data-source="model-signing-verify" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/verifying.py" target="_blank" rel="noreferrer">OpenSSF Model Signing 1.1.1, verifying.py</a> Подписать можно тремя способами, и без сети они ведут себя по-разному.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Способ</th><th>Доставить на завод</th><th>Чего проверка не видит</th></tr></thead>
+<tbody>
+<tr><th scope="row">Ключ</th><td>открытый ключ</td><td>кому принадлежит ключ и не отозван ли он</td></tr>
+<tr><th scope="row">Сертификат</th><td>корневой сертификат</td><td>отзыв и истечение срока сертификата</td></tr>
+<tr><th scope="row">Sigstore</th><td>файл корня доверия</td><td>изменения корня, вышедшие после доставки файла</td></tr>
+</tbody></table></div>
+
+<p>Способ с ключом не обращается ни к сети, ни к журналу прозрачности (transparency log), то есть к открытому списку всех сделанных подписей.<a class="src" data-source="model-signing-key" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_ec_key.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_ec_key.py</a> При проверке сертификата время берётся равным началу его действия, поэтому просроченный сертификат пройдёт.<a class="src" data-source="model-signing-cert" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_certificate.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_certificate.py</a> Способ Sigstore связывает подпись с учётной записью издателя. Обычно он обновляет корень доверия через сеть, а без неё читает его из переданного файла.<a class="src" data-source="model-signing-sigstore" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_sigstore.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_sigstore.py</a> Журнал прозрачности позволяет издателю заметить чужую подпись от своего имени. Завод этой возможности лишён, и следить за журналом должна площадка с сетью.</p>
+
+<p>Helix выбирает способ с ключом. Подпись издателя, если она есть, проверяет площадка с сетью, а затем подписывает весь пакет ключом Helix. Открытый ключ попадает на завод при первой установке узла, отдельно от пакетов. Новый ключ приходит в пакете, подписанном старым.</p>
+
+<h4>Образ сервера</h4>
+
+<p>Метку образа издатель может перенести на другой образ, а хеш (digest) указывает на неизменное содержимое.<a class="src" data-source="docker-pinning" href="https://docs.docker.com/build/building/best-practices/" target="_blank" rel="noreferrer">Docker, Building best practices</a> В <a href="#s-5-3" data-secref="5.3">разделе 5.3</a> мы закрепили vLLM 0.36.0 именно хешем. Он относится к списку из двух образов, для amd64 и для arm64. На завод нужен только первый, и его собственный хеш тоже записывают в манифест.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, vllm/vllm-openai</a> Команда <code>cosign save</code> сохраняет образ в каталог вместе с подписями, а <code>cosign verify</code> умеет проверять такой каталог на диске.<a class="src" data-source="cosign-save" href="https://github.com/sigstore/cosign/blob/v3.1.7/doc/cosign_save.md" target="_blank" rel="noreferrer">cosign 3.1.7, save</a><a class="src" data-source="cosign-verify" href="https://github.com/sigstore/cosign/blob/v3.1.7/doc/cosign_verify.md" target="_blank" rel="noreferrer">cosign 3.1.7, verify</a></p>
+
+<p>Рядом с манифестом полезен SBOM (software bill of materials, перечень состава программного обеспечения). По нему площадка с сетью определяет, затрагивает ли новый бюллетень установленный образ. Формат CycloneDX описывает и модели, для них в нём есть отдельный вид компонента с описанием модели (model card).<a class="src" data-source="cyclonedx" href="https://github.com/CycloneDX/specification/blob/master/schema/bom-1.6.schema.json" target="_blank" rel="noreferrer">CycloneDX 1.6, схема</a></p>
+
+<p>Подпись доказывает, что файлы те же самые. Она ничего не говорит о том, хороша ли модель и нет ли в ней скрытого поведения. На первый вопрос отвечают ворота качества из <a href="#s-9-5" data-secref="9.5">раздела 9.5</a>. Второй остаётся вопросом доверия к издателю, и проверка на заданиях снимает его лишь отчасти.</p>
+
+<h3 id="s-16-4"><span class="num">16.4</span>Лицензии моделей</h3>
+
+<p>Открытые веса можно скачать, но условия использования задаёт лицензия. У двенадцати моделей из <a href="#app-b" data-secref="B">приложения B</a> их четыре вида. Ниже мы пересказываем тексты лицензий своими словами. Это не юридическая консультация, и решение для своей компании принимает её юрист.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Лицензия</th><th>Модели</th><th>Главные условия</th></tr></thead>
+<tbody>
+<tr><th scope="row">Apache 2.0</th><td>Qwen3, Mistral Small 3.2, Gemma 4, gpt-oss</td><td>при передаче приложить текст лицензии, сохранить указания авторства, отметить изменённые файлы, приложить файл NOTICE, если он есть</td></tr>
+<tr><th scope="row">MIT</th><td>DeepSeek V3.2, GLM-5</td><td>сохранить указание автора и текст лицензии во всех копиях</td></tr>
+<tr><th scope="row">Modified MIT</th><td>Kimi K2.5</td><td>условия MIT, а для крупного коммерческого продукта ещё и имя модели в интерфейсе</td></tr>
+<tr><th scope="row">DeepSeek</th><td>DeepSeek V3</td><td>перечень запрещённых применений, который нужно передавать дальше; военное применение исключено</td></tr>
+</tbody></table></div>
+
+<p>Условия Apache 2.0 вступают в силу при передаче копии другому лицу. Лицом при этом считается организация вместе со всеми, кого она контролирует.<a class="src" data-source="apache-2" href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noreferrer">Apache License 2.0, разделы 1 и 4</a> Мы читаем это так: доставка весов на собственный завод Helix передачей не считается, а доставка подрядчику считается. Текст лицензии мы кладём в пакет в обоих случаях. Лицензия также не даёт права на товарные знаки издателя и прекращает патентную часть, если получатель подаёт патентный иск из-за этой работы.</p>
+
+<p>MIT требует только сохранять указание автора и текст лицензии.<a class="src" data-source="mit-licence" href="https://opensource.org/license/mit" target="_blank" rel="noreferrer">MIT License</a> Kimi K2.5 добавляет к этому порог. Если продукт или услуга имеет больше 100 миллионов активных пользователей в месяц либо больше 20 миллионов долларов США выручки в месяц, имя «Kimi K2.5» должно быть заметно в интерфейсе. Условие распространяется и на производные работы.<a class="src" data-source="kimi-licence" href="https://huggingface.co/moonshotai/Kimi-K2.5/blob/main/LICENSE" target="_blank" rel="noreferrer">Kimi K2.5, LICENSE</a> Порог по выручке крупная компания может превысить и при небольшом числе пользователей.</p>
+
+<p>Лицензия DeepSeek V3 относится к другому типу. Она считает распространением и доступ через API или сайт, даже бесплатный, обязывает включать ограничения в договор с пользователем и относит к производным модели, обученные на ответах исходной.<a class="src" data-source="deepseek-licence" href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/LICENSE-MODEL" target="_blank" rel="noreferrer">DeepSeek V3, LICENSE-MODEL</a> Следующая версия, DeepSeek V3.2, вышла уже под MIT. Лицензию поэтому записывают отдельно для каждой ревизии.</p>
+
+<p>Собственные лицензии встречаются и у других издателей. Llama 3.3 требует надписи «Built with Llama» и файла с указанием авторства, а имя модели, обученной на её ответах, должно начинаться со слова Llama. Компании, у которых на дату выхода модели было больше 700 миллионов активных пользователей в месяц, запрашивают у Meta отдельное разрешение.<a class="src" data-source="llama-licence" href="https://github.com/meta-llama/llama-models/blob/main/models/llama3_3/LICENSE" target="_blank" rel="noreferrer">Llama 3.3 Community License</a></p>
+
+<p>Реестр лицензий переводит эти условия в решение для конкретного применения.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">licence_register.py</span></figcaption>
+  <pre><code>"""Реестр лицензий: модель, вид использования, решение и условия."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Use:
+    name: str
+    passed_on: bool = False                 # копию весов получает другое лицо
+    hosted: bool = False                    # моделью пользуются внешние клиенты
+    modified: bool = False                  # веса изменены: квантизация, дообучение
+    military: bool = False
+    users: int = 0                          # активных пользователей в месяц
+    revenue: int = 0                        # выручка в месяц, доллары США
+
+
+def apache(use: Use) -&gt; list[str]:
+    if not use.passed_on:
+        return []
+    return ["текст лицензии", "указания авторства"] + ["пометка об изменениях"] * use.modified
+
+
+def mit(use: Use) -&gt; list[str]:
+    return ["текст лицензии"] if use.passed_on else []
+
+
+def kimi(use: Use) -&gt; list[str]:
+    large = use.users &gt; 100_000_000 or use.revenue &gt; 20_000_000
+    return mit(use) + ["имя Kimi K2.5 в интерфейсе"] * (use.hosted and large)
+
+
+def deepseek(use: Use) -&gt; list[str] | None:
+    if use.military:
+        return None                         # приложение A исключает военное применение
+    if not (use.passed_on or use.hosted):
+        return ["ограничения приложения A"]
+    return ["ограничения приложения A в договоре", *apache(Use("", True, modified=use.modified))]
+
+
+RULES = {"Apache 2.0": apache, "MIT": mit, "Modified MIT": kimi, "DeepSeek": deepseek}
+# Модель, лицензия и наличие файла LICENSE в закреплённой ревизии.
+MODELS = {
+    "Qwen3 8B": ("Apache 2.0", True), "Qwen3 32B": ("Apache 2.0", True),
+    "Qwen3 30B-A3B": ("Apache 2.0", True), "Qwen3-Next 80B-A3B": ("Apache 2.0", True),
+    "Mistral Small 3.2 24B": ("Apache 2.0", False), "Gemma 4 31B": ("Apache 2.0", False),
+    "gpt-oss-20b": ("Apache 2.0", True), "gpt-oss-120b": ("Apache 2.0", True),
+    "DeepSeek V3": ("DeepSeek", True), "DeepSeek V3.2": ("MIT", True),
+    "GLM-5": ("MIT", False), "Kimi K2.5": ("Modified MIT", True),
+}
+
+
+def decide(model: str, use: Use) -&gt; tuple[str, list[str]]:
+    """Модель без прочитанной лицензии отклоняется."""
+    licence, has_file = MODELS.get(model, ("", False))
+    if licence not in RULES:
+        return "отказ", ["лицензия не прочитана"]
+    conditions = RULES[licence](use)
+    if conditions is None:
+        return "отказ", ["вид использования запрещён"]
+    return "можно", conditions + ["сохранить описание модели"] * (not has_file)
+
+
+USES = [
+    Use("помощник на своих заводах"),
+    Use("квантизованная копия подрядчику", passed_on=True, modified=True),
+    Use("сервис для клиентов, выручка 25 млн", hosted=True, revenue=25_000_000),
+    Use("военный заказ", military=True),
+]
+
+if __name__ == "__main__":
+    for use in USES:
+        print(f"{use.name}:")
+        groups: dict[str, list[str]] = {}
+        for model in MODELS:
+            verdict, conditions = decide(model, use)
+            groups.setdefault(f"{verdict}: {', '.join(conditions) or 'без условий'}", []).append(model)
+        for answer, models in groups.items():
+            print(f"  {answer} ({len(models)}): {', '.join(models)}")
+    assert decide("Qwen3 8B", USES[0]) == ("можно", [])
+    assert decide("DeepSeek V3", USES[3])[0] == decide("неизвестная", USES[0])[0] == "отказ"
+    assert len(decide("Kimi K2.5", USES[2])[1]) == 1 and decide("DeepSeek V3.2", USES[2])[1] == []</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="large = use.users">строка 27</span><p>В лицензии сказано «больше», поэтому ровно 100 миллионов условия ещё не включают.</p></div>
+    <div><span class="at" data-anchor="if use.military">строка 32</span><p>Значение None означает запрет. Пустой список означает разрешение без условий.</p></div>
+    <div><span class="at" data-anchor='"Mistral Small 3.2 24B": ("Apache 2.0", False)'>строка 44</span><p>В закреплённой ревизии нет файла LICENSE, лицензия названа только в описании модели.</p></div>
+    <div><span class="at" data-anchor="if licence not in RULES">строка 54</span><p>Новая модель не получает разрешения, пока кто-то не прочитал её лицензию и не добавил правило.</p></div>
+  </div>
+</figure>
+
+<p>Для помощника на собственных заводах подходят все двенадцать моделей. Для военного заказа реестр отклоняет DeepSeek V3. У Mistral Small 3.2, Gemma 4 31B и GLM-5 в закреплённой ревизии нет файла с текстом лицензии, и реестр требует сохранить описание модели на дату загрузки. Gemma 4 дополнительно подтверждает Apache 2.0 на странице издателя.<a class="src" data-source="gemma-4-licence" href="https://ai.google.dev/gemma/docs/gemma_4_license" target="_blank" rel="noreferrer">Google, Gemma 4 License</a> Репозитории gpt-oss содержат ещё и короткие правила использования, их кладут в пакет рядом с лицензией.</p>
+
+<h4>Производные веса</h4>
+
+<p>Квантизованные веса остаются производными от исходных, и условия исходной лицензии сохраняются. Кандидат из <a href="#ch-9" data-secref="9">главы 9</a>, Qwen3 30B-A3B в четырёх битах, подготовлен другим издателем и тоже распространяется под Apache 2.0.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a> В реестре у него две строки: исходная модель с её ревизией и квантизованная с её ревизией. Если веса квантизует сам Helix, к ним прикладывают рецепт из <a href="#s-9-4" data-secref="9.4">раздела 9.4</a> и пометку об изменении.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Лицензию берут из поля в описании квантизованной копии. Это поле заполняет автор копии, и он может ошибиться. Проверяют файл LICENSE исходной модели в той ревизии, из которой копия получена.</div>
+
+<h3 id="s-16-5"><span class="num">16.5</span>Перенос пакета на изолированную площадку</h3>
+
+<p>Пакет должен содержать всё, что понадобится узлу до следующей поездки. Завод не сможет загрузить недостающие файлы, поэтому полноту проверяют заранее: пакет устанавливают на такой же узел с отключённой сетью.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Часть</th><th>Содержимое</th><th>Назначение</th></tr></thead>
+<tbody>
+<tr><th scope="row">Веса</th><td>все файлы ревизии с токенизатором и шаблоном диалога</td><td>запуск из локального каталога</td></tr>
+<tr><th scope="row">Образ</th><td>vLLM для amd64, архив с хешем</td><td>запуск без реестра образов</td></tr>
+<tr><th scope="row">Конфигурация</th><td>параметры запуска, правила сети</td><td>одинаковые узлы на трёх заводах</td></tr>
+<tr><th scope="row">Проверки</th><td>пробный запуск из <a href="#s-5-7" data-secref="5.7">раздела 5.7</a>, набор задач из <a href="#s-9-5" data-secref="9.5">раздела 9.5</a></td><td>решение о переключении на месте</td></tr>
+<tr><th scope="row">Документы</th><td>лицензии, SBOM, список закрытых и открытых уязвимостей</td><td>ответ аудитору без обращения к центру</td></tr>
+<tr><th scope="row">Манифест</th><td>номер версии, суммы, подпись, отозванные ключи</td><td>проверка всего остального</td></tr>
+</tbody></table></div>
+
+<p>Половину пакета занимает образ сервера. Веса с токенизатором составляют <data data-kind="computed" data-ref="bundle_import">9,45 ГБ</data>, сжатый образ vLLM для amd64 <data data-kind="computed" data-ref="bundle_import">10,15 ГБ</data>.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, vllm/vllm-openai</a> На проверки и документы мы отвели <data data-kind="computed" data-ref="bundle_import">0,2 ГБ</data>, и вместе получается <data data-kind="computed" data-ref="bundle_import">19,8 ГБ</data>. Время переноса зависит от носителя. Скорости в таблице приняты нами для расчёта, свой носитель нужно измерить.</p>
+
+<div class="tw" data-kind="computed" data-ref="bundle_import"><table>
+<thead><tr><th>Скорость носителя</th><th>Один проход</th><th>Три прохода</th></tr></thead>
+<tbody>
+<tr><th scope="row">100 МБ/с</th><td>198 с</td><td>9,9 минуты</td></tr>
+<tr><th scope="row">400 МБ/с</th><td>50 с</td><td>2,5 минуты</td></tr>
+<tr><th scope="row">1 000 МБ/с</th><td>20 с</td><td>1,0 минуты</td></tr>
+</tbody></table></div>
+
+<p>Носитель проходят трижды: записывают пакет, читают его обратно для проверки и копируют на узел. Даже медленный носитель укладывается в десять минут. Время обновления определяют дорога, проверка качества и согласование остановки. Копирование на него почти не влияет. Быстрая доставка весов на многие узлы, о которой говорит <a href="#s-13-5" data-secref="13.5">раздел 13.5</a>, здесь не нужна.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 286" role="img" aria-label="Пакет собирают и подписывают на площадке с сетью, переносят на носителе, проверяют на изолированном заводе, устанавливают рядом с действующей версией и переключают; предыдущая версия остаётся для отката, отчёт возвращается" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar16b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="16" y="26" width="368" height="212" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="200" y="226" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">площадка с сетью</text>
+<rect x="496" y="26" width="368" height="212" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="680" y="226" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">изолированный завод</text>
+<g data-step="1" data-caption="Площадка с сетью собирает веса закреплённой ревизии, образ, проверки и лицензии."><rect x="32" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.6"/><text x="112" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Сборка</text><text x="112" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">веса, образ, проверки</text></g>
+<g data-step="2" data-caption="Для всех файлов вычисляются суммы. Манифест с номером версии подписывают закрытым ключом, который не покидает эту площадку."><path d="M192,77 H206" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="208" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="288" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Подпись</text><text x="288" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">манифест и номер</text></g>
+<g data-step="3" data-caption="Пакет переносят на носителе. Доверие к самому носителю не требуется."><path d="M368,77 H402" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="404" y="52" width="72" height="50" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="440" y="81" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">носитель</text><path d="M476,77 H510" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/></g>
+<g data-step="4" data-caption="Завод проверяет подпись, номер версии и суммы. При отказе действующая версия не меняется."><rect x="512" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="592" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Проверка</text><text x="592" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">подпись, номер, суммы</text></g>
+<g data-step="5" data-caption="Новая версия ложится в отдельный каталог и проходит пробный запуск на одной карте. Вторая карта продолжает отвечать."><path d="M672,77 H686" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="688" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="768" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Установка рядом</text><text x="768" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">пробный запуск</text></g>
+<g data-step="6" data-caption="Ссылка current переключается на новую версию, и сервер на второй карте перезапускается."><path d="M768,102 V146" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="688" y="148" width="160" height="50" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="768" y="169" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Действующая версия</text><text x="768" y="186" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">ссылка current</text></g>
+<g data-step="7" data-caption="Предыдущая версия остаётся на диске узла. Откат возвращает ссылку и не требует носителя."><path d="M688,173 H674" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="512" y="148" width="160" height="50" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="592" y="169" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Предыдущая версия</text><text x="592" y="186" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">цель отката</text></g>
+<g data-step="8" data-caption="Отчёт об установке возвращается с носителем, и центр знает, какая версия работает на заводе."><path d="M768,198 V268 H112 V104" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><text x="440" y="260" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">отчёт об установке</text></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Путь пакета. Завод доверяет подписи и ничего не предполагает о носителе. Предыдущая версия остаётся на узле, поэтому откат не ждёт новой поездки.</figcaption>
+</figure>
+
+<p>Листинг устанавливает пакет по этим шагам во временном каталоге. Проверка на узле в нём задана функцией. На заводе её место занимают пробный запуск и ворота качества.</p>
+
+<figure class="code" data-fold="32">
+  <figcaption><span class="file">bundle_import.py</span></figcaption>
+  <pre><code>"""Ступенчатая установка пакета на изолированном узле и откат."""
+import hashlib
+import hmac
+import io
+import json
+import os
+import shutil
+import tarfile
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+KEY = b"example key, not a secret"          # имитация подписи, как в manifest_verify.py
+Check = Callable[[Path], bool]
+# Гигабайты: веса, образ vLLM для amd64 в сжатом виде, остальное принято с запасом.
+SIZES = {"веса и токенизатор": 9.4526, "образ": 10.1510, "проверки и документы": 0.2}
+
+
+class Refused(Exception):
+    """Пакет не принят, действующая версия не изменилась."""
+
+
+def sums_of(folder: Path) -&gt; dict[str, str]:
+    """Суммы всех файлов каталога. Большой файл читается частями."""
+    sums = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as file:
+                sums[path.relative_to(folder).as_posix()] = hashlib.file_digest(file, "sha256").hexdigest()
+    return sums
+
+
+def pack(archive: Path, version: int, files: dict[str, bytes]) -&gt; None:
+    """Сторона с сетью: манифест и подпись идут первыми, затем файлы."""
+    sums = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    manifest = json.dumps({"version": version, "files": sums}, sort_keys=True).encode()
+    signature = hmac.new(KEY, manifest, "sha256").hexdigest().encode()
+    with tarfile.open(archive, "w") as tar:
+        for name, data in {"manifest.json": manifest, "manifest.sig": signature, **files}.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+
+
+def read_manifest(folder: Path) -&gt; tuple[int, dict[str, str]]:
+    payload, signature = ((folder / name).read_bytes() for name in ("manifest.json", "manifest.sig"))
+    if not hmac.compare_digest(hmac.new(KEY, payload, "sha256").hexdigest().encode(), signature):
+        raise Refused("подпись неверна")
+    manifest = json.loads(payload)
+    return manifest["version"], manifest["files"]
+
+
+class Site:
+    """Узел завода: каталоги версий, ссылка current и номер последней принятой версии."""
+
+    def __init__(self, root: Path) -&gt; None:
+        self.root, self.incoming = root, root / "incoming"
+        self.state, self.link = root / "state.json", root / "current"
+
+    def load(self) -&gt; dict[str, int]:
+        """Действующую версию называет сама ссылка, поэтому они не могут разойтись."""
+        state: dict[str, int] = {"accepted": 0, "previous": 0}
+        if self.state.exists():
+            state = json.loads(self.state.read_text())
+        return state | {"current": int(os.readlink(self.link)[1:]) if self.link.is_symlink() else 0}
+
+    def point(self, **changes: int) -&gt; None:
+        """Переименование заменяет файл и ссылку целиком, промежуточного состояния нет."""
+        state = self.load() | changes
+        link, draft = self.root / "current.new", self.root / "state.new"
+        draft.write_text(json.dumps(state))
+        os.replace(draft, self.state)
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"v{state['current']}")
+        os.replace(link, self.link)
+
+    def install(self, archive: Path, check: Check) -&gt; None:
+        shutil.rmtree(self.incoming, ignore_errors=True)
+        with tarfile.open(archive) as tar:
+            for name in ("manifest.json", "manifest.sig"):
+                tar.extract(name, self.incoming, filter="data")
+            version, sums = read_manifest(self.incoming)
+            state = self.load()
+            if version &lt;= state["accepted"]:
+                raise Refused(f"версия {version} не новее {state['accepted']}")
+            tar.extractall(self.incoming, filter="data")    # путь за пределы каталога вызовет ошибку
+        found = sums_of(self.incoming)
+        del found["manifest.json"], found["manifest.sig"]
+        if found != sums:
+            raise Refused("файлы не совпадают с манифестом")
+        if not check(self.incoming):
+            raise Refused("проверка на узле не пройдена")
+        os.rename(self.incoming, self.root / f"v{version}")
+        self.point(accepted=version, current=version, previous=state["current"])
+        for old in self.root.glob("v*"):
+            if old.name not in (f"v{version}", f"v{state['current']}"):
+                shutil.rmtree(old)
+
+    def rollback(self) -&gt; None:
+        state = self.load()
+        if not state["previous"]:
+            raise Refused("предыдущей версии нет")
+        self.point(current=state["previous"], previous=0)
+
+
+def demo(root: Path) -&gt; None:
+    site = Site(root / "node")
+    site.root.mkdir()
+
+    def attempt(label: str, version: int, *, passes: bool = True, spoil: bool = False) -&gt; None:
+        archive = root / f"bundle-{version}.tar"
+        pack(archive, version, {"model.safetensors": bytes([version]) * 600, "LICENSE": b"text"})
+        if spoil:
+            archive.write_bytes(archive.read_bytes().replace(bytes([version]) * 600, bytes(600)))
+        try:
+            site.install(archive, lambda folder: passes)
+            result = "установлена"
+        except Refused as error:
+            result = f"отказ, {error}"
+        state = site.load()
+        print(f"{label}: {result}; действует {state['current']}, предыдущая {state['previous']}")
+        assert (site.root / "current").resolve().name == f"v{state['current']}"
+
+    attempt("версия 1", 1)
+    attempt("версия 2", 2)
+    attempt("версия 3, повреждена в пути", 3, spoil=True)
+    attempt("версия 3, не прошла проверку", 3, passes=False)
+    attempt("версия 3", 3)
+    site.rollback()
+    assert site.load() == {"accepted": 3, "current": 2, "previous": 0}
+    print("откат: действует", site.load()["current"])
+    attempt("повтор версии 1", 1)
+    assert sorted(path.name for path in site.root.glob("v*")) == ["v2", "v3"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        demo(Path(folder))
+    total = sum(SIZES.values())
+    print("; ".join(f"{name} {size:.2f} ГБ" for name, size in SIZES.items()))
+    print(f"пакет {total:.1f} ГБ, три версии на диске узла {3 * total:.1f} ГБ")
+    for speed in (100, 400, 1_000):          # МБ/с, скорость носителя принята, а не измерена
+        once = total * 1_000 / speed
+        print(f"{speed} МБ/с: проход {once:.0f} с, три прохода, минут: {3 * once / 60:.1f}")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor='for name in ("manifest.json", "manifest.sig"):'>строка 80</span><p>Сначала извлекаются только манифест и подпись. Остальной архив не распаковывается, пока подпись не проверена.</p></div>
+    <div><span class="at" data-anchor='if version <= state["accepted"]'>строка 84</span><p>Старый пакет подписан верно, но содержит уже закрытые уязвимости. Номер не даёт установить его повторно.</p></div>
+    <div><span class="at" data-anchor="tar.extractall">строка 86</span><p>Фильтр <code>data</code> отклоняет абсолютные пути и ссылки за пределы каталога.</p></div>
+    <div><span class="at" data-anchor="os.replace(link, self.link)">строка 75</span><p>Ссылка меняется одной операцией. При отказе питания она указывает на старую или на новую версию.</p></div>
+    <div><span class="at" data-anchor="def rollback">строка 99</span><p>Откат разрешён только к версии, которая уже прошла проверку на этом узле.</p></div>
+  </div>
+</figure>
+
+<p>Повреждённый пакет и пакет, не прошедший проверку, оставляют действующую версию на месте. Откат возвращает версию 2, а повторная попытка установить версию 1 отклоняется. Во время установки на диске лежат три версии: действующая, предыдущая и новая. Для них нужно <data data-kind="computed" data-ref="bundle_import">59,4 ГБ</data>, не считая распакованных образов.</p>
+
+<h4>Запуск без сети</h4>
+
+<p>Вместо имени репозитория серверу передают путь к каталогу. Параметр <code>--served-model-name</code> сохраняет прежнее имя <code>helix-assistant</code>, поэтому клиенты замены не замечают. Переменная <code>HF_HUB_OFFLINE=1</code> запрещает библиотеке Hugging Face обращаться к репозиторию. Если файла нет на диске, она сразу сообщает об ошибке.<a class="src" data-source="hf-offline" href="https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables" target="_blank" rel="noreferrer">Hugging Face Hub, Environment variables</a> Сервер vLLM в этом режиме заменяет имя модели путём к локальной копии и пишет об этом в журнал.<a class="src" data-source="vllm-arg-offline" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, arg_utils.py</a> Без переменной сервер сначала попробует обратиться к сети, и причина отказа видна хуже. Отправку статистики отключает <code>DO_NOT_TRACK=1</code>.</p>
+
+<p>Две карты узла позволяют обновиться без остановки. Новую версию запускают на одной карте, а вторая карта продолжает отвечать. После проверки перезапускают сервер и на второй карте. На время проверки узел теряет половину мест, поэтому обновление назначают между сменами. На связанном кластере ту же задачу решает пробный выпуск из <a href="#s-14-4" data-secref="14.4">раздела 14.4</a>.</p>
+
+<h4>Время, отзыв и бюллетени</h4>
+
+<p>Часы изолированного узла могут отставать, а узнать об отзыве ключа ему негде. Поэтому порядок версий определяет номер в подписанном манифесте, а список отозванных ключей приходит с каждым пакетом. Между пакетами завод продолжает доверять отозванному ключу. Если ключ украден, ждать планового пакета нельзя, и новый открытый ключ везут отдельно.</p>
+
+<p>За бюллетенями следит площадка с сетью. Она сопоставляет их с SBOM каждого завода, а отчёт об установке говорит ей, какая версия там работает. Для каждого бюллетеня записывают одно из трёх решений.</p>
+
+<ul>
+<li><b>Неприменим.</b> Уязвимая возможность на заводе выключена. Причину записывают, потому что следующий пакет может её включить.</li>
+<li><b>Закрыт настройкой.</b> Завод меняет правило сети или шлюза по инструкции и ждёт планового пакета.</li>
+<li><b>Требует пакета.</b> Уязвимость доступна из заводской сети или через файлы модели. Пакет собирают вне графика.</li>
+</ul>
+
+<p>Организация таких обновлений у того же заказчика со стороны внедрения описана в книге о работе с заказчиком.<a class="src" data-source="book-fde-isolated" href="https://fde.ragworld.org/#s-14-10" target="_blank" rel="noreferrer">Forward Deployed Engineering, раздел 14.10</a></p>
+
+<h3 id="s-16-6"><span class="num">16.6</span>Сетевые ограничения</h3>
+
+<p>Сеть закрывает те границы, на которых сервер ничего не проверяет. Серверу модели достаточно трёх правил:</p>
+
+<ul>
+<li>порт API принимает соединения от шлюза и от сборщика метрик;</li>
+<li>внутренние порты доступны только узлам той же группы;</li>
+<li>исходящие соединения запрещены.</li>
+</ul>
+
+<p>Третье правило нужно и на изолированном заводе. Оно не даёт серверу скачивать файлы по адресу из запроса и ограничивает код, который всё же попал в процесс.</p>
+
+<p>На узле без Kubernetes правила задают межсетевой экран и публикация порта. Docker по умолчанию публикует порт на всех адресах узла, и он становится доступен извне. Запись <code>127.0.0.1:8000:8000</code> оставляет его только шлюзу на том же узле.<a class="src" data-source="docker-ports" href="https://docs.docker.com/engine/network/port-publishing/" target="_blank" rel="noreferrer">Docker, Port publishing</a> Остальные порты контейнера снаружи закрыты, пока контейнер не использует сеть узла напрямую.</p>
+
+<p>В Kubernetes те же правила описывает объект NetworkPolicy. Первая политика запрещает всё, две следующие разрешают по одному источнику.</p>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">network_policy.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38. Пространство имён model содержит только сервер модели.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: model
+spec:
+  podSelector: {}                 # все поды пространства имён
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:      # оба условия в одном элементе списка, поэтому нужны оба
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: metrics-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: metrics-collector
+      ports:
+        - protocol: TCP
+          port: 8000              # тот же порт, что у API: пути политика не различает</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor='policyTypes: ["Ingress", "Egress"]'>строка 9</span><p>Направления названы, но разрешений нет, поэтому запрещены и входящие, и исходящие соединения, включая запросы DNS.</p></div>
+    <div><span class="at" data-anchor="name: gateway-to-api">строка 14</span><p>Политики складываются. Эта добавляет к общему запрету одно разрешение.</p></div>
+    <div><span class="at" data-anchor="kubernetes.io/metadata.name: monitoring">строка 47</span><p>Метку с именем пространства имён ставит сам Kubernetes.</p></div>
+  </div>
+</figure>
+
+<p>У таких политик есть четыре свойства, которые легко упустить.</p>
+
+<ul>
+<li><b>Политику исполняет сетевой модуль.</b> Если установленный модуль её не поддерживает, объект создаётся, но ни на что не влияет.<a class="src" data-source="k8s-network-policy" href="https://kubernetes.io/docs/concepts/services-networking/network-policies/" target="_blank" rel="noreferrer">Kubernetes, Network Policies</a></li>
+<li><b>Узел пода проходит всегда.</b> Поэтому проверки готовности работают и при полном запрете. Любая программа на самом узле тоже достигает порта.</li>
+<li><b>Политика не различает пути.</b> Метрики vLLM отдаёт на том же порту, что и ответы. Сборщик метрик поэтому получает доступ и к <code>/invocations</code>. Исключить это может только прокси.</li>
+<li><b>Разрешение нужно с обеих сторон.</b> Если пространство имён шлюза тоже закрыто, в нём разрешают исходящие соединения к порту 8000.</li>
+</ul>
+
+<p>Правило считается действующим после проверки. Из пода без метки шлюза обращаются к порту 8000 и ожидают отказа по времени. Затем из пода сервера обращаются к любому внешнему адресу и ожидают того же. Обе проверки повторяют после каждого обновления сетевого модуля.</p>
+
+<p>Модель, распределённая по нескольким узлам, требует ещё одного разрешения: между подами одной группы. Группу целиком помещают в отдельный сетевой сегмент, потому что трафик внутри неё не шифруется. Такие группы разобраны в <a href="#s-12-5" data-secref="12.5">разделе 12.5</a>.</p>
+
+<h3 id="s-16-7" data-level="3"><span class="num">16.7</span>Вглубь: форматы файлов и исполнение чужого кода</h3>
+
+<p data-level="3">Каталог модели содержит не только числа. Часть форматов описывает действия, и сервер их выполняет. Подпись не делает такой файл безопасным. Она лишь сохраняет то, что подписали, поэтому содержимое проверяет площадка с сетью до подписи.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Файл</th><th>Содержимое</th><th>Код</th><th>Правило Helix</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>.safetensors</code></th><td>заголовок JSON и байты тензоров</td><td>нет</td><td>единственный формат весов</td></tr>
+<tr><th scope="row"><code>.bin</code>, <code>.pt</code></th><td>команды модуля pickle</td><td>да</td><td>не принимать</td></tr>
+<tr><th scope="row"><code>.gguf</code></th><td>метаданные, шаблон, тензоры</td><td>нет, но разбор сложен</td><td>принимать с проверенной суммой</td></tr>
+<tr><th scope="row">шаблон диалога</th><td>программа на языке Jinja</td><td>в песочнице</td><td>сравнивать с прошлой версией</td></tr>
+<tr><th scope="row"><code>.py</code> и <code>auto_map</code></th><td>код модели на Python</td><td>да, с правами сервера</td><td>не принимать</td></tr>
+</tbody></table></div>
+
+<h4 data-level="3">Модуль pickle</h4>
+
+<p data-level="3">Файл pickle представляет собой список команд для восстановления объектов, и среди них есть вызов функции. Документация Python предупреждает, что загрузка подготовленных злоумышленником данных исполняет произвольный код.<a class="src" data-source="python-pickle" href="https://docs.python.org/3/library/pickle.html" target="_blank" rel="noreferrer">Python, pickle</a> Именно это показал листинг <code>naive_weights_load.py</code>. Репозиторий Hugging Face перечисляет функции, на которые ссылается такой файл, и сам отмечает, что проверка не даёт полной гарантии.<a class="src" data-source="hf-pickle-scan" href="https://huggingface.co/docs/hub/security-pickle" target="_blank" rel="noreferrer">Hugging Face, Pickle Scanning</a></p>
+
+<p data-level="3">Ограниченный режим PyTorch <code>weights_only=True</code> разрешает только известные типы. Его тоже обходили. В версиях до 2.5.1 включительно файл мог исполнить код (CVE-2025-32434), а в 2.14 мог прочитать чужой файл на диске.<a class="src" data-source="pytorch-cve-2025" href="https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6" target="_blank" rel="noreferrer">PyTorch, GHSA-53q9-r3pm-6pq6</a><a class="src" data-source="pytorch-ghsa-v32g" href="https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83" target="_blank" rel="noreferrer">PyTorch, GHSA-v32g-mr63-3j83</a> В SGLang версий с 0.5.8 по 0.5.22 загрузчик после неудачи повторял попытку уже без ограничений (CVE-2026-15976).<a class="src" data-source="sglang-ghsa-f4vj" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-f4vj-wx52-xw47" target="_blank" rel="noreferrer">SGLang, GHSA-f4vj-wx52-xw47</a></p>
+
+<p data-level="3">Формат лучше запретить, чем ограничивать. По умолчанию vLLM ищет safetensors, а если не находит, берёт файлы PyTorch. Параметр <code>--load-format safetensors</code> убирает второй вариант.<a class="src" data-source="vllm-config-load" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/load.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/load.py</a></p>
+
+<h4 data-level="3">Формат safetensors</h4>
+
+<p data-level="3">Файл начинается с восьми байт, в которых записана длина заголовка. Заголовок JSON называет тип, форму и положение каждого тензора, дальше идут сами байты. Команд в формате нет. Библиотека ограничивает заголовок размером <data data-kind="cited" data-ref="safetensors">100 МБ</data> и не допускает пересечений и пропусков между тензорами, поэтому файл не может занять в памяти больше собственного размера.<a class="src" data-source="safetensors" href="https://github.com/huggingface/safetensors/blob/main/README.md" target="_blank" rel="noreferrer">safetensors, README</a></p>
+
+<h4 data-level="3">Формат GGUF</h4>
+
+<p data-level="3">GGUF тоже не содержит команд, но его разбирает программа на C++, и ошибка в арифметике размеров приводит к записи за границу памяти. В llama.cpp до сборки b7824 к этому приводил подобранный размер тензора (CVE-2026-33298).<a class="src" data-source="llama-ghsa-96jg" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-96jg-mvhq-q7q7" target="_blank" rel="noreferrer">llama.cpp, GHSA-96jg-mvhq-q7q7</a> Другая уязвимость обходила более раннее исправление и была закрыта в сборке b8146 (CVE-2026-27940).<a class="src" data-source="llama-ghsa-3p4r" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-3p4r-fq3f-q74v" target="_blank" rel="noreferrer">llama.cpp, GHSA-3p4r-fq3f-q74v</a> Проект советует запускать недоверенные модели в песочнице и сверять хеш каждого загруженного файла.<a class="src" data-source="llama-security" href="https://github.com/ggml-org/llama.cpp/blob/b13793/SECURITY.md" target="_blank" rel="noreferrer">llama.cpp b13793, SECURITY.md</a> Сборка b13793, которую описывает книга, новее обоих исправлений.</p>
+
+<h4 data-level="3">Шаблон диалога</h4>
+
+<p data-level="3">Шаблон превращает сообщения в текст для модели. Он написан на языке Jinja и исполняется при каждом запросе. Песочница Jinja перехватывает обращения к внутренним атрибутам Python.<a class="src" data-source="jinja-sandbox" href="https://jinja.palletsprojects.com/en/stable/sandbox/" target="_blank" rel="noreferrer">Jinja, Sandbox</a> В SGLang версий с 0.5.8 по 0.5.10.post1 путь <code>/v1/rerank</code>, который упорядочивает документы, исполнял шаблон модели без неё, и шаблон из чужого файла мог запустить код на сервере (CVE-2026-5760).<a class="src" data-source="sglang-ghsa-vc5r" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-vc5r-g848-c7rr" target="_blank" rel="noreferrer">SGLang, GHSA-vc5r-g848-c7rr</a> Песочница не ограничивает время. В vLLM с версии 0.19.0 до исправления в 0.32.0 шаблон мог занять сервер бесконечной работой (CVE-2026-115911). Такой шаблон мог прийти и в запросе от клиента с действующим ключом.<a class="src" data-source="vllm-ghsa-542m" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-542m-9234-8gvf" target="_blank" rel="noreferrer">vLLM, GHSA-542m-9234-8gvf</a></p>
+
+<p data-level="3">Шаблон опасен и без уязвимости. Изменённая строка в нём незаметно добавит указание к каждому запросу. Поэтому при подготовке пакета шаблон сравнивают с предыдущей версией построчно, а изменение читает человек.</p>
+
+<h4 data-level="3">Код из репозитория модели</h4>
+
+<p data-level="3">Поле <code>auto_map</code> в <code>config.json</code> называет классы Python, которые лежат рядом с весами. Библиотека Transformers загружает их только с явного разрешения и советует закреплять ревизию по хешу.<a class="src" data-source="transformers-remote-code" href="https://huggingface.co/docs/transformers/models" target="_blank" rel="noreferrer">Transformers, Loading models</a> Параметр <code>--trust-remote-code</code> даёт такое разрешение, и код получает все права процесса сервера. Запрет тоже обходился из-за ошибки. До версии 0.28.0 загрузчик одного из обработчиков в vLLM исполнял код репозитория при выключенном параметре (CVE-2026-90553).<a class="src" data-source="vllm-ghsa-3c86" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-3c86-2m5g-59q7" target="_blank" rel="noreferrer">vLLM, GHSA-3c86-2m5g-59q7</a></p>
+
+<p data-level="3">Надёжнее всего не доставлять код вовсе. Qwen3 8B поддерживается сервером напрямую, и файлов <code>.py</code> в её репозитории нет. В репозиториях DeepSeek V3 и Kimi K2.5 они есть. Площадка с сетью отказывается подписывать пакет, в котором встретился файл <code>.py</code>, <code>.bin</code> или <code>.pt</code>. Исключение возможно, если код прочитан и его сумма записана в реестр.</p>
+
+<p data-level="3">Последним рубежом остаются права процесса. Контейнер сервера работает без прав администратора, каталог весов подключён только для чтения, исходящая сеть закрыта. Если код из файла всё же исполнится, он не сможет изменить веса и отправить данные наружу.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Сервер vLLM запущен с ключом, а порт 8000 доступен всей заводской сети. Что может сделать машина без ключа?</summary>
+<div class="ans"><p>Она может порождать текст через <code>/invocations</code>, читать метрики и вызывать <code>/tokenize</code>. Ключ защищает только четыре группы путей. Порт закрывают сетью, а шлюз пропускает лишь перечисленные пути.</p></div>
+</details>
+<details>
+<summary>Манифест на носителе совпадает со всеми файлами, но подпись неверна. Можно ли установить пакет?</summary>
+<div class="ans"><p>Нет. Совпадение сумм показывает только то, что манифест составлен для этих файлов. Его мог пересчитать тот, кто их подменил. Происхождение доказывает подпись, и при её ошибке содержимое манифеста не рассматривают.</p></div>
+</details>
+<details>
+<summary>Завод откатился с версии 3 на версию 2, и на складе нашёлся подписанный пакет версии 1. Почему его нельзя установить?</summary>
+<div class="ans"><p>Последним принятым был номер 3, и установка требует номера больше него. Верная подпись доказывает происхождение и ничего не говорит о возрасте пакета. В старом пакете остаются уязвимости, исправленные позже. Если нужна именно прежняя модель, площадка с сетью выпускает её под номером 4.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Ключ сервера закрывает часть путей. Внутренние каналы и связь между узлами защищает только сеть.</li>
+<li>Веса определяет хеш ревизии, неизменность доказывает подписанный манифест, а открытый ключ завод получает заранее и отдельно от пакетов.</li>
+<li>Лицензию читают для конкретной ревизии и конкретного применения. Производные веса сохраняют условия исходных.</li>
+<li>Пакет устанавливают рядом с действующей версией, проверяют на одной карте и только потом переключают. Предыдущая версия остаётся на узле.</li>
+<li>Формат safetensors не содержит команд. Файлы pickle и код модели исполняются с правами сервера, поэтому Helix их не принимает.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-5-7" data-secref="5.7">Раздел 5.7: проверка запуска</a>
+<a href="#s-7-7" data-secref="7.7">Раздел 7.7: изоляция арендаторов и соль хеша</a>
+<a href="#s-9-5" data-secref="9.5">Раздел 9.5: ворота качества</a>
+<a href="#s-13-5" data-secref="13.5">Раздел 13.5: доставка весов</a>
+<a href="#s-14-4" data-secref="14.4">Раздел 14.4: пробный выпуск и откат</a>
+<a href="#s-15-7" data-secref="15.7">Раздел 15.7: границы изоляции</a></p>
+</div>
+</section>

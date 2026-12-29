@@ -1,0 +1,946 @@
+<!-- ────────────────────────── ГЛАВА 6 ────────────────────────── -->
+<section class="chapter" id="ch-6">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава шестая</p>
+    <span class="strata" role="img" aria-label="Слои C и D: сервер модели и планировщик, KV-кэш и память">
+      <i></i><i></i><i data-s="C"></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-6"><span class="num">6</span>Планирование запросов внутри сервера</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>объяснить, почему батч с постоянным составом простаивает и как непрерывный батчинг устраняет простой;</li>
+<li>выбрать число токенов в одном шаге так, чтобы длинный запрос не останавливал начатые ответы;</li>
+<li>проследить, как сервер выдаёт последовательностям блоки кэша, и посчитать, сколько памяти остаётся пустой;</li>
+<li>распознать вытеснение последовательностей по метрикам и ограничить его параметрами сервера;</li>
+<li>настроить планировщик для диалога и для пакетной обработки.</li>
+</ul>
+</div>
+
+<h3 id="s-6-1"><span class="num">6.1</span>Задача: общий сервер Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">учёт по потреблению</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Пять бизнес-единиц Orion отправляют запросы одним и тем же серверам. Абонент массового рынка задаёт короткий вопрос о тарифе и ждёт ответа у экрана. Инженер эксплуатации сети прикладывает к вопросу журнал аварии на несколько тысяч токенов. Оба запроса попадают в один батч, и длительность его шага определяет задержку для обоих.</p>
+
+<p>Досье не сообщает размеров запросов, поэтому нагрузку мы предполагаем. В таблице указано, сколько токенов содержат типичный запрос и ответ каждой бизнес-единицы. Перед настройкой рабочего сервера эти значения заменяют данными из его журналов.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Бизнес-единица</th><th>Запрос</th><th>Ответ</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>600</td><td>80</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>1 500</td><td>250</td></tr>
+<tr><th scope="row">домашний интернет</th><td>900</td><td>120</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>2 500</td><td>400</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>6 000</td><td>300</td></tr>
+</tbody></table></div>
+
+<p>Планировщик сервера решает на каждом шаге три вопроса: какие последовательности участвуют в шаге, сколько токенов запросов он обрабатывает и что делать, когда закончилась память под KV-кэш (key-value cache, кэш ключей и значений). Параметры сервера ограничивают эти решения. Чтобы сравнивать варианты, нужна модель длительности шага, и мы берём её из границ <a href="#s-1-4" data-secref="1.4">раздела 1.4</a> для Qwen3 8B в формате FP8 (восьмибитные числа с плавающей точкой) на карте NVIDIA L4.</p>
+
+<p>Шаг в этой модели складывается из трёх частей. Чтение весов занимает <data data-kind="computed" data-ref="naive_static_batching">27,3 мс</data> и не зависит от числа последовательностей. Чтение кэша добавляет <data data-kind="computed" data-ref="naive_static_batching">1,65 мс</data> на каждую последовательность, а prefill добавляет <data data-kind="computed" data-ref="naive_static_batching">61,3 мс</data> на 1 000 токенов запроса. Во всех расчётах главы используются эти три константы. Симулятор <a href="#s-3-5" data-secref="3.5">раздела 3.5</a> устроен так же, но его константы выбраны условно и описывают более быстрый сервер.</p>
+
+<p>Модель упрощает работу сервера в четырёх местах. Кэш каждой последовательности считается равным 3 350 токенам, хотя на деле он растёт с ответом. Время вычислений и время чтения памяти складываются, хотя ускоритель частично совмещает их, поэтому цена prefill внутри общего шага завышена. Затраты самого планировщика и сеть не учтены. Наконец, константы получены из предельных скоростей карты, и шаг на реальном сервере длиннее. Поэтому результаты пригодны для сравнения вариантов, а абсолютные значения измеряют на своём сервере.</p>
+
+<h3 id="s-6-2"><span class="num">6.2</span>Статический батч и его потери</h3>
+
+<dl class="def">
+<dt>Статический батч <span class="en">(static batch)</span></dt>
+<dd>Группа запросов, состав которой не меняется от начала prefill до последнего токена самого длинного ответа.</dd>
+<dt>Дополнение <span class="en">(padding)</span></dt>
+<dd>Пустые токены, которыми короткие последовательности выравнивают до длины самой длинной, чтобы обработать батч как прямоугольную таблицу.</dd>
+</dl>
+
+<p>Батч с постоянным составом теряет время, потому что ответы заканчиваются в разные моменты. Место законченного ответа до конца батча участвует в шагах и не даёт токенов. Запросы, которые пришли позже, ждут, пока освободится весь батч. В статье о системе Orca 2022 года оба недостатка названы главным ограничением серверов, которые планируют работу целыми запросами.<a class="src" data-source="orca" href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noreferrer">Yu et al., Orca, OSDI 2022</a></p>
+
+<p>Возьмём восемь запросов и сервер, в батче которого четыре места. Запросы A–D уже стоят в очереди, а E–H приходят через одну, две, три и четыре секунды. Самый короткий ответ состоит из 80 токенов, самый длинный из 400. Ответ A готов первым, но клиент получает его через <data data-kind="computed" data-ref="naive_static_batching">14,2 с</data>, вместе с ответом на 400 токенов. Последний ответ отдан через <data data-kind="computed" data-ref="naive_static_batching">25,8 с</data>, а <data data-kind="computed" data-ref="naive_static_batching">43 %</data> мест в шагах израсходованы впустую.</p>
+
+<p>Дополнение увеличивает и стоимость prefill. Запрос на 600 токенов в одном батче с запросом на 6 000 обрабатывается как запрос на 6 000. В нашем примере дополнение составляет <data data-kind="computed" data-ref="naive_static_batching">57 %</data> всех токенов prefill. Если отсортировать запросы по длине, дополнения станет меньше, но разная длина ответов останется, потому что она заранее неизвестна.</p>
+
+<p>Статический батч остаётся разумным, когда все последовательности одинаковы. Так бывает при вычислении векторных представлений или при классификации, где модель выполняет один проход и не порождает текст.</p>
+
+<h3 id="s-6-3"><span class="num">6.3</span>Непрерывный батчинг</h3>
+
+<dl class="def">
+<dt>Непрерывный батчинг <span class="en">(continuous batching)</span></dt>
+<dd>Способ планирования, при котором состав батча пересматривается перед каждым шагом. Законченная последовательность сразу уходит из батча, и её место получает запрос из очереди.</dd>
+</dl>
+
+<p>Авторы Orca назвали этот приём планированием на уровне шага (iteration-level scheduling).<a class="src" data-source="orca" href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noreferrer">Yu et al., Orca, OSDI 2022</a> Сервер вызывает модель на один шаг, получает по одному токену для каждой последовательности и снова принимает решение. Дополнение при этом не требуется. Последовательности разной длины проходят слой внимания каждая со своим кэшем, а остальные операции выполняются для всех токенов батча вместе. На модели со 175 млрд параметров авторы получили в <data data-kind="cited" data-ref="orca">36,9 раза</data> большую пропускную способность, чем у NVIDIA FasterTransformer, при той же задержке. Этот результат относится к серверам и нагрузке 2022 года, и переносить его на свою систему нельзя.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="naive_static_batching continuous_batching">
+<svg viewBox="0 0 880 350" role="img" aria-label="Восемь запросов на четырёх местах: при статическом батче короткие ответы ждут самого длинного и второй батч начинается после первого, при непрерывном батчинге освободившееся место сразу получает следующий запрос" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="26" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">статический батч</text>
+  <text x="20" y="182" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">непрерывный батчинг</text>
+  <text x="116" y="55" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 1</text>
+  <text x="116" y="211" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 1</text>
+  <text x="116" y="81" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 2</text>
+  <text x="116" y="237" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 2</text>
+  <text x="116" y="107" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 3</text>
+  <text x="116" y="263" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 3</text>
+  <text x="116" y="133" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 4</text>
+  <text x="116" y="289" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">место 4</text>
+  <line x1="130" y1="316" x2="858" y2="316" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="116" y="336" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">секунды</text>
+  <line x1="130" y1="312" x2="130" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="130" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="270" y1="312" x2="270" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="270" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5</text>
+  <line x1="410" y1="312" x2="410" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="410" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">10</text>
+  <line x1="550" y1="312" x2="550" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="550" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">15</text>
+  <line x1="690" y1="312" x2="690" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="690" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">20</text>
+  <line x1="830" y1="312" x2="830" y2="320" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="830" y="336" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">25</text>
+  <g data-step="1" data-caption="Статический батч принимает четыре запроса, A–D. Закрашенное начало полосы обозначает prefill, число после буквы равно длине ответа в токенах."><rect x="130" y="40" width="93.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="40" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="185.6" y="55" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">A, 80</text><rect x="130" y="66" width="254.5" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="66" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="266.3" y="81" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">B, 250</text><rect x="130" y="92" width="131.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="92" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="204.6" y="107" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">C, 120</text><rect x="130" y="118" width="396.8" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="118" width="18.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="337.5" y="133" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">D, 400</text></g>
+  <g data-step="2" data-caption="Ответ A готов первым, но его место остаётся в батче до конца ответа D. Запросы E–H уже пришли и ждут."><line x1="228.1" y1="51" x2="521.8" y2="51" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="389.5" y1="77" x2="521.8" y2="77" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="266.1" y1="103" x2="521.8" y2="103" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><text x="435" y="34" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">места простаивают до конца батча</text></g>
+  <g data-step="3" data-caption="Второй батч начинается, когда закончен первый. Последний ответ отдан через 25,8 с."><rect x="526.8" y="40" width="326" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="40" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="710.9" y="55" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">E, 300</text><rect x="526.8" y="66" width="117.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="66" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="606.5" y="81" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">F, 80</text><line x1="649" y1="77" x2="847.8" y2="77" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><rect x="526.8" y="92" width="155.1" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="92" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="625.5" y="107" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">G, 120</text><line x1="686.9" y1="103" x2="847.8" y2="103" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><rect x="526.8" y="118" width="278.5" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="526.8" y="118" width="42.1" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="687.2" y="133" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">H, 250</text><line x1="810.3" y1="129" x2="847.8" y2="129" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="852.8" y1="30" x2="852.8" y2="146" stroke="currentColor" stroke-width="1.3"/><text x="852.8" y="160" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">25,8 с</text></g>
+  <g data-step="4" data-caption="Непрерывный батчинг начинает с тех же четырёх запросов."><rect x="130" y="196" width="85.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="196" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="177.9" y="211" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">A, 80</text><rect x="130" y="222" width="259.6" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="222" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="265" y="237" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">B, 250</text><rect x="130" y="248" width="133.6" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="248" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="202" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">C, 120</text><rect x="130" y="274" width="399.9" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="130" y="274" width="10.4" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="335.2" y="289" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">D, 400</text></g>
+  <g data-step="5" data-caption="Место A сразу получает запрос E, место C получает F, затем G, место B получает H."><rect x="215.4" y="196" width="297.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="215.4" y="196" width="11.2" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="369.7" y="211" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">E, 300</text><rect x="389.6" y="222" width="221.4" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="389.6" y="222" width="3.5" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="502.1" y="237" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">H, 250</text><rect x="263.6" y="248" width="77" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="263.6" y="248" width="2" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="303.1" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">F, 80</text><rect x="340.6" y="248" width="118" height="22" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/><rect x="340.6" y="248" width="2.5" height="22" rx="2" fill="var(--sE)" opacity=".85"/><text x="400.9" y="263" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="currentColor">G, 120</text></g>
+  <g data-step="6" data-caption="Последний ответ отдан через 17,2 с. Места пустуют только в конце, когда очередь закончилась."><line x1="517.8" y1="207" x2="606" y2="207" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="463.6" y1="259" x2="606" y2="259" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="534.9" y1="285" x2="606" y2="285" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><line x1="611" y1="186" x2="611" y2="302" stroke="currentColor" stroke-width="1.3"/><text x="619" y="237" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">17,2 с</text></g>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Одни и те же восемь запросов на четырёх местах. Полоса изображает последовательность, её закрашенное начало обозначает prefill, а число равно длине ответа в токенах. Пунктиром отмечены места, которые не дают токенов. Статический батчинг заканчивает работу через <data data-kind="computed" data-ref="naive_static_batching">25,8 с</data>, а непрерывный — через <data data-kind="computed" data-ref="continuous_batching">17,2 с</data>.</figcaption>
+</figure>
+
+<p>Непрерывный батчинг обрабатывает те же восемь запросов за <data data-kind="computed" data-ref="continuous_batching">17,2 с</data>. Запрос E занимает место A, как только ответ A закончен, и получает первый токен через <data data-kind="computed" data-ref="continuous_batching">3,5 с</data> после начала расчёта. При статическом батче он до <data data-kind="computed" data-ref="naive_static_batching">14,2 с</data> стоял бы в очереди. Листинг выполняет этот расчёт шаг за шагом.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы составить батч">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">naive_static_batching.py</span></figcaption>
+      <pre><code>"""Статический батч: состав не меняется, пока не закончен самый длинный ответ."""
+from dataclasses import dataclass
+
+# Миллисекунды. Границы главы 1 для Qwen3 8B в FP8 на NVIDIA L4: чтение весов,
+# чтение кэша одной последовательности на 3 350 токенов, prefill одного токена.
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613
+
+
+def step_time(sequences: int, prefill: int = 0) -&gt; float:
+    return STEP + PER_SEQUENCE * sequences + PER_TOKEN * prefill
+
+
+@dataclass(frozen=True)
+class Request:
+    name: str
+    arrival: float                    # мс от начала расчёта
+    prompt: int                       # токены запроса
+    answer: int                       # токены ответа, серверу заранее не известны
+
+
+# Допущение о нагрузке Orion: токены запроса и ответа пяти подразделений.
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+EIGHT = [Request(name, arrival * 1_000.0, *PROFILE[unit])
+         for name, arrival, unit in zip("ABCDEFGH", (0, 0, 0, 0, 1, 2, 3, 4), (0, 1, 2, 3, 4, 0, 2, 1),
+                                        strict=True)]
+QUEUE = [Request(str(i), 0.0, *PROFILE[i % 5]) for i in range(200)]
+LAPTOP = [Request(str(i), 0.0, 256, (32, 64, 128, 256)[i % 4]) for i in range(64)]     # нагрузка упражнения
+
+
+@dataclass
+class Result:
+    finish: dict[str, float]          # когда ответ отдан клиенту
+    idle: float                       # доля мест, в которых шаг не дал нужного токена
+    padding: float                    # доля дополнения среди токенов prefill
+
+
+def serve(requests: list[Request], places: int) -&gt; Result:
+    waiting, now = list(requests), 0.0
+    finish: dict[str, float] = {}
+    slots = useful = padded = 0
+    while waiting:
+        now = max(now, waiting[0].arrival)
+        batch = [r for r in waiting if r.arrival &lt;= now][:places]
+        waiting = [r for r in waiting if r not in batch]
+        longest_prompt = max(r.prompt for r in batch)
+        steps = max(r.answer for r in batch)
+        now += step_time(places, places * longest_prompt)      # короткие запросы дополнены
+        now += (steps - 1) * step_time(places)
+        finish |= {r.name: now for r in batch}
+        slots += places * steps
+        useful += sum(r.answer for r in batch)
+        padded += places * longest_prompt
+    return Result(finish, 1 - useful / slots, 1 - sum(r.prompt for r in requests) / padded)
+
+
+if __name__ == "__main__":
+    print(f"шаг: чтение весов {STEP} мс, последовательность {PER_SEQUENCE} мс, "
+          f"prefill 1 000 токенов {1_000 * PER_TOKEN:.1f} мс")
+    small = serve(EIGHT, places=4)
+    for r in EIGHT:
+        print(f"  {r.name}: пришёл {r.arrival / 1_000:.0f} с, запрос {r.prompt:,}, ответ {r.answer}, "
+              f"отдан в {small.finish[r.name] / 1_000:.1f} с")
+    for title, requests, places in (("8 запросов, 4 места", EIGHT, 4),
+                                    ("200 запросов, 8 мест", QUEUE, 8),
+                                    ("упражнение: 64 запроса, 4 места", LAPTOP, 4)):
+        result = serve(requests, places)
+        total = max(result.finish.values())
+        mean = sum(result.finish[r.name] - r.arrival for r in requests) / len(requests)
+        print(f"{title}: всего {total / 1_000:.1f} с, {sum(r.answer for r in requests) / total * 1_000:.0f} токенов/с, "
+              f"полная задержка в среднем {mean / 1_000:.1f} с")
+        print(f"  мест впустую {result.idle:.0%}, занято {places * (1 - result.idle):.1f} из {places}, "
+              f"дополнение в prefill {result.padding:.0%}")
+    assert small.finish["A"] == small.finish["D"]            # 80 токенов ждали 400</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="STEP, PER_SEQUENCE, PER_TOKEN = 27.3">строка 6</span><p>Константы получены из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>. Каждый шаг читает 8,19 ГБ весов, а кэш одной последовательности на 3 350 токенов занимает 0,49 ГБ.</p></div>
+        <div><span class="at" data-anchor="steps = max(r.answer for r in batch)">строка 46</span><p>Число шагов задаёт самый длинный ответ, и все места участвуют в каждом из них.</p></div>
+        <div><span class="at" data-anchor="places * longest_prompt)">строка 47</span><p>Prefill выполняется по длине самого длинного запроса, умноженной на число мест.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">continuous_batching.py</span></figcaption>
+      <pre><code>"""Непрерывный батчинг: состав батча пересматривается на каждом шаге."""
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, как в naive_static_batching
+
+
+def step_time(sequences: int, prefill: int = 0) -&gt; float:
+    return STEP + PER_SEQUENCE * sequences + PER_TOKEN * prefill
+
+
+@dataclass
+class Request:
+    name: str
+    arrival: float
+    prompt: int
+    answer: int
+    place: int = -1
+    tokens: list[float] = field(default_factory=list)         # когда готов каждый токен ответа
+
+
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+
+
+def eight() -&gt; list[Request]:
+    return [Request(name, arrival * 1_000.0, *PROFILE[unit])
+            for name, arrival, unit in zip("ABCDEFGH", (0, 0, 0, 0, 1, 2, 3, 4), (0, 1, 2, 3, 4, 0, 2, 1),
+                                           strict=True)]
+
+
+def queue(count: int, every: float = 0.0) -&gt; list[Request]:
+    return [Request(str(i), i * every, *PROFILE[i % 5]) for i in range(count)]
+
+
+def laptop() -&gt; list[Request]:
+    return [Request(str(i), 0.0, 256, (32, 64, 128, 256)[i % 4]) for i in range(64)]     # нагрузка упражнения
+
+
+def by_arrival(request: Request) -&gt; float:
+    return request.arrival
+
+
+def serve(requests: list[Request], places: int, order: Callable[[Request], float] = by_arrival) -&gt; float:
+    """Возвращает долю мест, в которых шаг не дал токена."""
+    waiting, now, steps = list(requests), 0.0, 0
+    running: list[Request] = []
+    while waiting or running:
+        arrived = sorted((r for r in waiting if r.arrival &lt;= now), key=order)
+        admitted = arrived[:places - len(running)]
+        if not admitted and not running:
+            now = min(r.arrival for r in waiting)
+            continue
+        free = sorted(set(range(places)) - {r.place for r in running})
+        for request, place in zip(admitted, free, strict=False):
+            request.place = place
+            waiting.remove(request)
+        running += admitted
+        now += step_time(len(running), sum(r.prompt for r in admitted))
+        steps += 1
+        for request in running:
+            request.tokens.append(now)                        # каждая последовательность получает один токен
+        running = [r for r in running if len(r.tokens) &lt; r.answer]
+    return 1 - sum(r.answer for r in requests) / (steps * places)
+
+
+if __name__ == "__main__":
+    small = eight()
+    serve(small, places=4)
+    for r in small:
+        print(f"  {r.name}: место {r.place + 1}, первый токен в {r.tokens[0] / 1_000:.1f} с, "
+              f"отдан в {r.tokens[-1] / 1_000:.1f} с")
+    for title, requests, places in (("8 запросов, 4 места", eight(), 4),
+                                    ("200 запросов, 8 мест", queue(200), 8),
+                                    ("упражнение: 64 запроса, 4 места", laptop(), 4)):
+        idle = serve(requests, places)
+        total = max(r.tokens[-1] for r in requests)
+        mean = sum(r.tokens[-1] - r.arrival for r in requests) / len(requests)
+        rate = sum(r.answer for r in requests) / total * 1_000
+        print(f"{title}: всего {total / 1_000:.1f} с, {rate:.0f} токенов/с, "
+              f"полная задержка в среднем {mean / 1_000:.1f} с")
+        print(f"  мест впустую {idle:.0%}, занято {places * (1 - idle):.1f} из {places}")
+
+    # 300 запросов, по одному раз в 1,1 с: сервер перегружен. Порядок задаёт ключ сортировки.
+    orders: dict[str, Callable[[Request], float]] = {
+        "по времени поступления": by_arrival,
+        "приоритет массового рынка": lambda r: r.arrival + (0 if r.prompt == 600 else 1e9),
+        "сначала короткие": lambda r: r.prompt,
+        "короткие со старением": lambda r: r.prompt + 0.1 * r.arrival,
+    }
+    worst = {}
+    print("300 запросов, 8 мест, запрос раз в 1.1 с")
+    for title, order in orders.items():
+        requests = queue(300, every=1_100.0)
+        serve(requests, 8, order)
+        wait = [(r.tokens[0] - r.arrival) / 1_000 for r in requests]
+        worst[title] = max(wait)
+        print(f"TTFT, {title}: среднее {sum(wait) / 300:.1f} с, массовый рынок {sum(wait[::5]) / 60:.1f} с, "
+              f"эксплуатация сети {sum(wait[4::5]) / 60:.1f} с, наибольшее {max(wait):.1f} с")
+    assert max(worst, key=lambda title: worst[title]) == "сначала короткие"</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="admitted = arrived[:places - len(running)]">строка 49</span><p>Решение о приёме принимается перед каждым шагом. Запрос входит в батч, как только есть свободное место.</p></div>
+        <div><span class="at" data-anchor="now += step_time(len(running)">строка 58</span><p>Prefill новых запросов входит в общий шаг, поэтому остальные ответы ждут его окончания. Эту паузу сокращает <a href="#s-6-4" data-secref="6.4">раздел 6.4</a>.</p></div>
+        <div><span class="at" data-anchor="running = [r for r in running if len(r.tokens)">строка 62</span><p>Законченная последовательность уходит сразу после шага, в котором получен её последний токен.</p></div>
+        <div><span class="at" data-anchor="orders: dict[str">строка 84</span><p>Порядок очереди задаёт ключ сортировки. По умолчанию это время поступления.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Планировщики отличаются моментом, в который они принимают решение. Первый планировщик выбирает запросы один раз на весь батч, а второй выбирает их перед каждым шагом. Модель, карта и число мест одинаковы. Выигрыш складывается из мест, которые первый планировщик оставляет пустыми, и токенов, которые он тратит на дополнение. Если все ответы одинаковой длины и все запросы приходят вместе, оба планировщика работают почти одинаково.</p>
+  </div>
+</div>
+
+<p>Короткий пример заканчивается пустой очередью, поэтому на длинной очереди разница больше. В таблице 200 запросов с тем же составом ждут сервер на восемь мест.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Показатель</th><th>Статический</th><th>Непрерывный</th></tr></thead>
+<tbody>
+<tr><th scope="row">Общее время работы</th><td data-kind="computed" data-ref="naive_static_batching">478,6 с</td><td data-kind="computed" data-ref="continuous_batching">266,0 с</td></tr>
+<tr><th scope="row">Токены ответов за секунду</th><td data-kind="computed" data-ref="naive_static_batching">96 токенов/с</td><td data-kind="computed" data-ref="continuous_batching">173 токенов/с</td></tr>
+<tr><th scope="row">Средняя полная задержка</th><td data-kind="computed" data-ref="naive_static_batching">248,9 с</td><td data-kind="computed" data-ref="continuous_batching">134,3 с</td></tr>
+<tr><th scope="row">Места без полезного токена</th><td data-kind="computed" data-ref="naive_static_batching">43 %</td><td data-kind="computed" data-ref="continuous_batching">3 %</td></tr>
+</tbody></table></div>
+
+<p>Пропускная способность сервера выросла в 1,8 раза на той же карте. Средняя полная задержка сократилась почти вдвое, потому что короткие ответы больше не ждут длинных. Почти вся полная задержка здесь приходится на очередь, так как все 200 запросов поступили одновременно.</p>
+
+<p>В vLLM 0.36.0 состав шага выбирает метод <code>schedule()</code>. Он сначала выделяет токены последовательностям, которые уже выполняются, а затем принимает запросы из очереди.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> По умолчанию очередь обслуживается в порядке поступления (first-come, first-served, FCFS).<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Число одновременных последовательностей ограничивает параметр <code>--max-num-seqs</code>. Сервер OpenAI API берёт по умолчанию 1 024, если у карты не менее 70 ГиБ памяти, и 256 на картах меньшего объёма.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> Карты A100 относятся ко второй группе и при 80 ГБ памяти.</p>
+
+<p>Больше мест означает больше токенов в секунду для сервера и более медленный ответ для каждого клиента. По границе из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a> шаг с восемью последовательностями занимает не меньше <data data-kind="computed" data-ref="ch-1/decode_bound">40,5 мс</data>, а с двадцатью четырьмя не меньше <data data-kind="computed" data-ref="ch-1/decode_bound">66,8 мс</data>. Поэтому для диалога предел выбирают по допустимому времени между токенами (inter-token latency, ITL), а значение по умолчанию рассматривают только как верхнюю границу.</p>
+
+<h3 id="s-6-4"><span class="num">6.4</span>Prefill по частям</h3>
+
+<dl class="def">
+<dt>Prefill по частям <span class="en">(chunked prefill)</span></dt>
+<dd>Обработка длинного запроса за несколько шагов, в каждом из которых участвуют и последовательности в фазе decode.</dd>
+<dt>Бюджет токенов шага <span class="en">(token budget)</span></dt>
+<dd>Наибольшее число токенов, которое планировщик включает в один шаг. Последовательность в фазе decode расходует один токен, запрос в фазе prefill расходует столько, сколько его токенов обработано.</dd>
+</dl>
+
+<p>Длинный запрос останавливает все начатые ответы, если его prefill выполняется целиком. Журнал аварии на 6 000 токенов приходит, когда сервер отвечает семи клиентам. Обычный шаг занимает <data data-kind="computed" data-ref="chunked_prefill">38,9 мс</data>, а шаг с этим запросом занимает <data data-kind="computed" data-ref="chunked_prefill">408 мс</data>. Семь клиентов видят остановку текста в десять раз длиннее обычного промежутка.</p>
+
+<p>Бюджет ограничивает длительность шага независимо от длины запроса. При бюджете 1 024 токена семь из них достаются начатым ответам, а остальные 1 017 достаются длинному запросу, и он проходит prefill за шесть шагов. На диаграмме каждый шаг начерчен в масштабе времени.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="chunked_prefill">
+<svg viewBox="0 0 880 330" role="img" aria-label="Шкала времени шагов: запрос на 6 000 токенов, обработанный целиком, останавливает семь начатых ответов на 408 мс, а разделённый на шесть частей удлиняет промежуток до 103 мс и получает первый токен через 611 мс" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar6b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="20" y="110" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">целиком</text>
+  <text x="20" y="127" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">шаг до 8 192</text>
+  <rect x="160.1" y="92" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="191.3" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="194.3" y="92" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="225.5" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="228.5" y="92" width="359.3" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="584.8" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="587.8" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="620.4" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="623.4" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="656.1" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="659.1" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="691.7" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="694.7" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="727.4" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="730.4" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="763" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="766" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="798.6" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="801.6" y="92" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="834.3" y="78" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <text x="20" y="250" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">по частям</text>
+  <text x="20" y="267" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">шаг до 1 024</text>
+  <rect x="160.1" y="232" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="191.3" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="194.3" y="232" width="34.2" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="225.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="228.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="316" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="319" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="406.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="409.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="497" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="500" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="587.5" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="590.5" y="232" width="90.5" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="678" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="681" y="232" width="85" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="763" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="766" y="232" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="798.6" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <rect x="801.6" y="232" width="35.6" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.5"/>
+  <rect x="834.3" y="218" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/>
+  <text x="408" y="119" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">prefill, 6 000 токенов</text>
+  <text x="273.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1/6</text>
+  <text x="364.3" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">2/6</text>
+  <text x="454.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3/6</text>
+  <text x="545.3" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">4/6</text>
+  <text x="635.8" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">5/6</text>
+  <text x="723.5" y="259" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6/6</text>
+  <line x1="228.5" y1="30" x2="228.5" y2="62" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="236.5" y="38" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">пришёл длинный запрос</text>
+  <path d="M228.5,76 V68 H587.8 V76" fill="none" stroke="currentColor" stroke-width="1.3"/>
+  <text x="408.2" y="61" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">промежуток 408 мс</text>
+  <path d="M319,216 V208 H409.5 V216" fill="none" stroke="currentColor" stroke-width="1.3"/>
+  <text x="364.3" y="201" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">промежуток 103 мс</text>
+  <line x1="587.8" y1="154" x2="587.8" y2="140" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="687.8" y="168" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">первый токен длинного запроса, 408 мс</text>
+  <line x1="766" y1="294" x2="766" y2="280" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar6b)"/>
+  <text x="866" y="308" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">первый токен длинного запроса, 611 мс</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Прямоугольник изображает шаг, метка над его концом обозначает токены, которые получили семь начатых ответов. Вверху длинный запрос обработан за один шаг, внизу он разделён на шесть частей. Ответы идут с меньшими промежутками, а первый токен длинного запроса появляется позже.</figcaption>
+</figure>
+
+<p>Разделение переносит задержку с начатых ответов на длинный запрос. Его время до первого токена (time to first token, TTFT) растёт, потому что каждый шаг заново читает веса и обслуживает остальные последовательности. В таблице запрос на 6 000 токенов присоединяется к семи ответам при разном бюджете.</p>
+
+<div class="tw" data-kind="computed" data-ref="chunked_prefill"><table>
+<thead><tr><th>Бюджет, токенов</th><th>Шагов</th><th>TTFT длинного запроса</th><th>Наибольший промежуток</th></tr></thead>
+<tbody>
+<tr><th scope="row">8 192</th><td>1</td><td>408 мс</td><td>408 мс</td></tr>
+<tr><th scope="row">4 096</th><td>2</td><td>449 мс</td><td>291 мс</td></tr>
+<tr><th scope="row">2 048</th><td>3</td><td>489 мс</td><td>166 мс</td></tr>
+<tr><th scope="row">1 024</th><td>6</td><td>611 мс</td><td>103 мс</td></tr>
+<tr><th scope="row">512</th><td>12</td><td>854 мс</td><td>71 мс</td></tr>
+<tr><th scope="row">256</th><td>25</td><td>1 380 мс</td><td>56 мс</td></tr>
+</tbody></table></div>
+
+<p>Бюджет 1 024 сокращает наибольший промежуток вчетверо и увеличивает TTFT длинного запроса в полтора раза. Дальнейшее уменьшение бюджета приносит мало пользы. При бюджете 256 промежуток сокращается с <data data-kind="computed" data-ref="chunked_prefill">103 мс</data> до <data data-kind="computed" data-ref="chunked_prefill">56 мс</data>, а TTFT вырастает ещё более чем вдвое. На реальной карте малые части обходятся дешевле, чем в нашей модели, так как вычисления prefill частично совмещаются с чтением памяти. На этом основан планировщик Sarathi-Serve, авторы которого предложили батчи без остановок (stall-free batching).<a class="src" data-source="sarathi-serve" href="https://arxiv.org/abs/2403.02310" target="_blank" rel="noreferrer">Agrawal et al., Sarathi-Serve, 2024</a> В их опытах общий шаг с неразделённым prefill увеличивал промежуток между токенами в худшем случае в <data data-kind="cited" data-ref="sarathi-serve">28,3 раза</data> по сравнению с шагом, в котором есть только decode.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">chunked_prefill.py</span></figcaption>
+  <pre><code>"""Prefill по частям: длинный запрос входит в батч к семи отвечающим последовательностям."""
+from dataclasses import dataclass, field
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, как в naive_static_batching
+
+
+@dataclass
+class Prompt:
+    name: str
+    tokens: int
+    done: int = 0                     # сколько токенов запроса уже в кэше
+
+
+@dataclass
+class Trace:
+    steps: list[float] = field(default_factory=list)          # длительности шагов
+    first: dict[str, float] = field(default_factory=dict)     # первый токен каждого запроса
+
+
+def serve(prompts: list[Prompt], running: int, budget: int, cap: int = 0) -&gt; Trace:
+    """budget — токены одного шага, cap — предел для одного запроса, 0 его снимает."""
+    trace, now = Trace(), 0.0
+    while any(p.done &lt; p.tokens for p in prompts):
+        left, prefill, finished = budget - running, 0, []     # сначала по токену каждому ответу
+        for prompt in prompts:
+            if left &lt;= 0 or prompt.done == prompt.tokens:
+                continue
+            part = min(prompt.tokens - prompt.done, left, cap or left)
+            prompt.done += part
+            left -= part
+            prefill += part
+            if prompt.done == prompt.tokens:
+                finished.append(prompt.name)
+        batch = running + sum(p.done &gt; 0 for p in prompts)
+        duration = STEP + PER_SEQUENCE * batch + PER_TOKEN * prefill
+        now += duration
+        trace.steps.append(duration)
+        trace.first |= dict.fromkeys(finished, now)
+        running += len(finished)
+        prompts = [p for p in prompts if p.name not in finished]
+    return trace
+
+
+if __name__ == "__main__":
+    RUNNING, LONG, SHORT = 7, 6_000, 600
+    print(f"обычный шаг: {STEP + PER_SEQUENCE * RUNNING:.1f} мс")
+    gaps = []
+    for budget in (8_192, 4_096, 2_048, 1_024, 512, 256):
+        trace = serve([Prompt("длинный", LONG)], RUNNING, budget)
+        gaps.append(max(trace.steps))
+        print(f"бюджет {budget:,}: шагов {len(trace.steps)}, TTFT {trace.first['длинный']:,.0f} мс, "
+              f"наибольший промежуток {max(trace.steps):.0f} мс")
+    assert gaps == sorted(gaps, reverse=True)
+    parts = serve([Prompt("длинный", LONG)], RUNNING, 1_024).steps
+    print("шаги при бюджете 1 024, мс: " + ", ".join(f"{s:.0f}" for s in parts))
+    # Следом за длинным запросом стоит короткий.
+    for cap in (0, 1_024):
+        trace = serve([Prompt("длинный", LONG), Prompt("короткий", SHORT)], RUNNING, 2_048, cap)
+        title = f"{cap:,}" if cap else "нет"
+        print(f"бюджет 2 048, предел на запрос {title}: "
+              + ", ".join(f"TTFT {name} {ms:.0f} мс" for name, ms in trace.first.items()))
+    # Узел Orion: 23 отвечающие последовательности и длинный запрос.
+    for budget in (8_192, 2_048, 1_024):
+        trace = serve([Prompt("длинный", LONG)], 23, budget)
+        print(f"24 последовательности, бюджет {budget:,}: TTFT {trace.first['длинный']:.0f} мс, "
+              f"наибольший промежуток {max(trace.steps):.0f} мс")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="left, prefill, finished = budget - running">строка 24</span><p>Начатые ответы получают токены первыми, поэтому prefill не может их вытеснить из шага.</p></div>
+    <div><span class="at" data-anchor="part = min(">строка 28</span><p>Размер части ограничен остатком запроса, остатком бюджета и пределом на один запрос.</p></div>
+    <div><span class="at" data-anchor="for cap in (0, 1_024)">строка 57</span><p>Второй расчёт ставит за длинным запросом короткий и сравнивает их TTFT с пределом и без него.</p></div>
+  </div>
+</figure>
+
+<p>В vLLM 0.36.0 prefill по частям включён по умолчанию для моделей, которые его поддерживают. Сервер сначала собирает все последовательности в фазе decode, а остаток бюджета отдаёт фазе prefill.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> Бюджет задаёт <code>--max-num-batched-tokens</code>. Сервер OpenAI API берёт по умолчанию 2 048 токенов на картах с памятью менее 70 ГиБ, 8 192 токена на картах от 70 ГиБ и 16 384 токена на картах от 160 ГиБ.<a class="src" data-source="vllm-arg-defaults" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, engine/arg_utils.py</a> Карты A100 с 80 ГБ памяти и GB10 получают 2 048 токенов, хотя памяти у них больше 70 ГиБ. Документация советует малые значения, например 2 048, ради ITL, а для наибольшей пропускной способности советует значения больше 8 192.</p>
+
+<p>Длинный запрос задерживает и тех, кто стоит в очереди за ним. При бюджете 2 048 он забирает весь остаток шага, и короткий запрос на 600 токенов получает первый токен через <data data-kind="computed" data-ref="chunked_prefill">570 мс</data>. Параметр <code>--long-prefill-token-threshold</code> ограничивает долю одного запроса в шаге. С пределом 1 024 короткий запрос получает первый токен через <data data-kind="computed" data-ref="chunked_prefill">142 мс</data>, а длинный через <data data-kind="computed" data-ref="chunked_prefill">657 мс</data> вместо <data data-kind="computed" data-ref="chunked_prefill">498 мс</data>. По умолчанию предел выключен. Если кроме длинного запроса на сервере никого нет, vLLM предел не применяет.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a></p>
+
+<p>Полностью устранить влияние prefill на decode внутри одного сервера нельзя, потому что обе фазы делят одну карту. Влияние исчезает, если выполнять фазы на разных серверах, и этот способ рассмотрен в <a href="#ch-11" data-secref="11">главе 11</a>.</p>
+
+<h3 id="s-6-5"><span class="num">6.5</span>Страничный KV-кэш</h3>
+
+<dl class="def">
+<dt>Блок KV-кэша <span class="en">(block, page)</span></dt>
+<dd>Участок памяти постоянного размера, который хранит ключи и значения нескольких соседних токенов одной последовательности.</dd>
+<dt>Таблица блоков <span class="en">(block table)</span></dt>
+<dd>Список, который для каждого номера блока внутри последовательности указывает блок в памяти карты.</dd>
+<dt>Внутренняя фрагментация <span class="en">(internal fragmentation)</span></dt>
+<dd>Память, которая выделена последовательности и не занята её токенами.</dd>
+</dl>
+
+<p>Непрерывный батчинг требует, чтобы память можно было быстро выдать новой последовательности и вернуть после её окончания. Длина ответа заранее неизвестна. Сервер, который хранит кэш последовательности одним непрерывным участком, вынужден сразу резервировать место под предельную длину. Метод PagedAttention заимствует решение у виртуальной памяти операционных систем и выделяет кэш одинаковыми блоками по мере роста ответа.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a></p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="paged_kv">
+<svg viewBox="0 0 880 300" role="img" aria-label="Таблицы блоков двух последовательностей указывают на разбросанные блоки общей памяти: A занимает блоки 0–3 и 9, C занимает блоки 7, 8, 10, 11, 4 и 5, блок 6 свободен" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar6c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <text x="56" y="286" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">память карты, 12 блоков по 64 токена</text>
+  <text x="60" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">последовательность A, 260 токенов</text>
+  <text x="60" y="48" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">таблица блоков</text>
+  <rect x="60" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="88" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">0</text>
+  <line x1="88" y1="88" x2="86" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="116" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="144" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">1</text>
+  <line x1="144" y1="88" x2="150" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="172" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="200" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">2</text>
+  <line x1="200" y1="88" x2="214" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="228" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="256" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">3</text>
+  <line x1="256" y1="88" x2="278" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="284" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="312" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">9</text>
+  <line x1="312" y1="88" x2="662" y2="208" stroke="var(--sC)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <text x="470" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">последовательность C, 330 токенов</text>
+  <text x="470" y="48" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">таблица блоков</text>
+  <rect x="470" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="498" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">7</text>
+  <line x1="498" y1="88" x2="534" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="526" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="554" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">8</text>
+  <line x1="554" y1="88" x2="598" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="582" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="610" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">10</text>
+  <line x1="610" y1="88" x2="726" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="638" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="666" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">11</text>
+  <line x1="666" y1="88" x2="790" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="694" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="722" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">4</text>
+  <line x1="722" y1="88" x2="342" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="750" y="58" width="56" height="30" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="778" y="78" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">5</text>
+  <line x1="778" y1="88" x2="406" y2="208" stroke="var(--sD)" stroke-width="1.3" marker-end="url(#ar6c)"/>
+  <rect x="56" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="86" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">0</text>
+  <rect x="60" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="120" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="150" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">1</text>
+  <rect x="124" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="184" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="214" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">2</text>
+  <rect x="188" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="248" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="278" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">3</text>
+  <rect x="252" y="246" width="52" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="312" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="342" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">4</text>
+  <rect x="316" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="376" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="406" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">5</text>
+  <rect x="380" y="246" width="8.1" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="440" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="470" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="var(--muted)">6</text>
+  <text x="470" y="251" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">свободен</text>
+  <rect x="504" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="534" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">7</text>
+  <rect x="508" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="568" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="598" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">8</text>
+  <rect x="572" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="632" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+  <text x="662" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">9</text>
+  <rect x="636" y="246" width="3.2" height="7" rx="2" fill="var(--sC)" opacity=".85"/>
+  <rect x="696" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="726" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">10</text>
+  <rect x="700" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="760" y="212" width="60" height="48" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.6"/>
+  <text x="790" y="232" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">11</text>
+  <rect x="764" y="246" width="52" height="7" rx="2" fill="var(--sD)" opacity=".85"/>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Таблицы блоков двух последовательностей после того, как третья закончилась и вернула блоки 4, 5 и 6. Полоса внутри блока показывает, какая его часть занята токенами. Соседние части одной последовательности могут лежать в любых блоках, а пустые места есть только в последнем блоке каждой из них.</figcaption>
+</figure>
+
+<p>Блоки одной последовательности не обязаны стоять рядом. На диаграмме последовательность B закончилась, и два её блока сразу получила растущая последовательность C. Поскольку все блоки одного размера, любой свободный блок подходит любой последовательности, и память не дробится на непригодные промежутки. Пустым остаётся только конец последнего блока.</p>
+
+<p>Рассчитаем выигрыш для карты из <a href="#s-2-5" data-secref="2.5">раздела 2.5</a>, у которой под кэш остаётся 11,79 ГиБ. Блок vLLM 0.36.0 вмещает 64 токена, и таких блоков помещается 1 341. Запросы приходят с составом Orion и достигают полной длины.</p>
+
+<div class="tw" data-kind="computed" data-ref="paged_kv"><table>
+<thead><tr><th>Способ выделения</th><th>Блоков в кэше</th><th>Помещается</th><th>Пустых мест</th></tr></thead>
+<tbody>
+<tr><th scope="row">резерв на 8 192 токена</th><td>1 341</td><td>10</td><td>69 %</td></tr>
+<tr><th scope="row">блоки по 256 токенов</th><td>335</td><td>34</td><td>3,2 %</td></tr>
+<tr><th scope="row">блоки по 64 токена</th><td>1 341</td><td>34</td><td>1,2 %</td></tr>
+<tr><th scope="row">блоки по 16 токенов</th><td>5 365</td><td>34</td><td>0,3 %</td></tr>
+</tbody></table></div>
+
+<p>Выделение памяти блоками увеличивает число последовательностей с 10 до 34 на той же памяти. Размер блока влияет гораздо слабее. Блоки по 16 токенов сокращают потери ещё почти на один процентный пункт, но требуют вчетверо больше записей в таблицах и не добавляют ни одной последовательности. Крупный блок, напротив, реже удаётся использовать повторно для запросов с общим началом. Повторное использование блоков рассмотрено в <a href="#ch-7" data-secref="7">главе 7</a>.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">paged_kv.py</span></figcaption>
+  <pre><code>"""Страничный KV-кэш: блоки выдаются по мере роста последовательности."""
+from itertools import cycle
+
+CACHE_GIB, TOKEN_BYTES = 11.79, 147_456                       # карта и модель из главы 2
+PROFILE = [(600, 80), (1_500, 250), (900, 120), (2_500, 400), (6_000, 300)]
+
+
+class BlockPool:
+    """Распределитель блоков с таблицей блоков для каждой последовательности."""
+
+    def __init__(self, blocks: int, size: int) -&gt; None:
+        self.size = size
+        self.free = list(range(blocks))
+        self.tables: dict[str, list[int]] = {}
+        self.tokens: dict[str, int] = {}
+
+    def grow(self, name: str, tokens: int) -&gt; bool:
+        """Доводит длину до tokens. Если блоков не хватает, ничего не меняет."""
+        table = self.tables.get(name, [])
+        need = -(-tokens // self.size) - len(table)
+        if need &gt; len(self.free):
+            return False
+        self.tables[name] = table + [self.free.pop(0) for _ in range(need)]
+        self.tokens[name] = tokens
+        return True
+
+    def release(self, name: str) -&gt; None:
+        self.free += self.tables.pop(name)
+        del self.tokens[name]
+
+    def empty(self) -&gt; float:
+        """Доля пустых мест в выданных блоках."""
+        return 1 - sum(self.tokens.values()) / (self.size * sum(map(len, self.tables.values())))
+
+
+def admit(pool: BlockPool, reserve: int = 0) -&gt; int:
+    """Принимает запросы, пока хватает блоков. reserve: сколько токенов резервировать сразу."""
+    for i, (prompt, answer) in enumerate(cycle(PROFILE)):
+        if not pool.grow(str(i), reserve or prompt + answer):
+            return i
+        pool.tokens[str(i)] = prompt + answer
+    raise AssertionError
+
+
+if __name__ == "__main__":
+    small = BlockPool(blocks=12, size=64)
+    for name, tokens in (("A", 200), ("B", 150), ("C", 100), ("A", 260)):
+        small.grow(name, tokens)
+    small.release("B")
+    small.grow("C", 330)
+    for name, table in small.tables.items():
+        print(f"{name}: {small.tokens[name]} токенов, блоки {table}")
+    print(f"свободны {small.free}, пустых мест {small.empty():.0%}")
+
+    for size in (16, 64, 256):
+        blocks = int(CACHE_GIB * 2**30 // (size * TOKEN_BYTES))
+        pool = BlockPool(blocks, size)
+        count = admit(pool)
+        print(f"блок {size}: блоков {blocks:,}, последовательностей {count}, пустых мест {pool.empty():.1%}")
+    whole = BlockPool(int(CACHE_GIB * 2**30 // (64 * TOKEN_BYTES)), 64)
+    reserved = admit(whole, reserve=8_192)
+    print(f"резерв 8,192 токенов: последовательностей {reserved}, пустых мест {whole.empty():.0%}")
+    assert count &gt; 3 * reserved</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="need = -(-tokens // self.size) - len(table)">строка 20</span><p>Новый блок нужен, только когда последний заполнен. При блоке в 64 токена это происходит один раз за 64 шага decode.</p></div>
+    <div><span class="at" data-anchor="if need &gt; len(self.free)">строка 21</span><p>При нехватке блоков распределитель отвечает отказом. Решение о том, кто уступит место, принимает планировщик.</p></div>
+    <div><span class="at" data-anchor="self.free += self.tables.pop(name)">строка 28</span><p>Блоки возвращаются в общий список и сразу доступны любой последовательности.</p></div>
+  </div>
+</figure>
+
+<p>Число 34 описывает момент, когда все ответы достигли полной длины. Планировщик этого числа не знает, потому что не знает длин ответов. При приёме запроса vLLM 0.36.0 проверяет, помещается ли в свободные блоки весь его текст, а место под ответ не резервирует.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Поэтому сервер может принять больше последовательностей, чем поместится к концу их ответов.</p>
+
+<h3 id="s-6-6"><span class="num">6.6</span>Вытеснение последовательностей</h3>
+
+<dl class="def">
+<dt>Вытеснение последовательности <span class="en">(preemption)</span></dt>
+<dd>Возврат выполняемой последовательности в очередь с освобождением всех её блоков. Начатый ответ при этом сохраняется, а кэш позже восстанавливается.</dd>
+</dl>
+
+<p>Сервер вытесняет последовательность, когда начатому ответу нужен новый блок, а свободных нет. Блоки одной последовательности используются только вместе, поэтому освобождать их по частям бессмысленно, и сервер забирает все сразу. Авторы PagedAttention описали два способа вернуть кэш. Его можно скопировать в память процессора и затем обратно или вычислить заново.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a> По умолчанию vLLM 0.36.0 вычисляет кэш заново.<a class="src" data-source="vllm-optimization" href="https://docs.vllm.ai/en/v0.36.0/configuration/optimization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Optimization and Tuning</a> Запрос и готовая часть ответа при этом проходят prefill как один длинный запрос.</p>
+
+<p>При порядке поступления место уступает последовательность, принятая последней. Она возвращается в начало очереди, и в том же шаге новые запросы не принимаются.<a class="src" data-source="vllm-scheduler" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, scheduler.py</a> Листинг повторяет это правило для ночной нагрузки. Мы предполагаем, что оптовые услуги и эксплуатация сети заказывают 300 отчётов, каждый запрос содержит 1 500 токенов, а ответы содержат от 1 000 до 2 000 токенов.</p>
+
+<div class="tw" data-kind="computed" data-ref="preemption"><table>
+<thead><tr><th>Предел мест</th><th>Токенов в секунду</th><th>Вытеснений</th><th>Токенов пересчитано</th><th>Пауза в ответе, до</th></tr></thead>
+<tbody>
+<tr><th scope="row">16</th><td>288 токенов/с</td><td>0</td><td>0</td><td>0,3 с</td></tr>
+<tr><th scope="row">24</th><td>345 токенов/с</td><td>0</td><td>0</td><td>0,4 с</td></tr>
+<tr><th scope="row">32</th><td>381 токенов/с</td><td>0</td><td>0</td><td>1,0 с</td></tr>
+<tr><th scope="row">40</th><td>392 токенов/с</td><td>207</td><td>333 044</td><td>43,3 с</td></tr>
+<tr><th scope="row">256</th><td>392 токенов/с</td><td>231</td><td>374 852</td><td>145,4 с</td></tr>
+</tbody></table></div>
+
+<p>Рост предела с 16 до 32 увеличивает пропускную способность на треть и не вызывает вытеснений. Дальнейшее увеличение предела почти не даёт выигрыша. При пределе 40 сервер порождает на 3 % больше токенов в секунду, но вытесняет последовательности 207 раз, и один из ответов прерывается на <data data-kind="computed" data-ref="preemption">43,3 с</data>. Предел 256 ничего не ограничивает, потому что из-за нехватки блоков в этом расчёте одновременно выполнялось не более 55 последовательностей.</p>
+
+<p>Сам пересчёт кэша занимает мало времени, а ожидание в очереди продолжительно. Одно вытеснение требует заново обработать в среднем 1 623 токена, что занимает <data data-kind="computed" data-ref="preemption">99 мс</data> и задерживает весь батч. Затем вытесненная последовательность ждёт, пока закончится другая. Для ночного отчёта такая пауза безразлична. Для ответа, который пользователь читает с экрана, она равносильна отказу.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">preemption.py</span></figcaption>
+  <pre><code>"""Вытеснение: блоки закончились, последняя принятая последовательность уступает место."""
+from collections import deque
+from dataclasses import dataclass
+
+STEP, PER_SEQUENCE, PER_TOKEN = 27.3, 1.65, 0.0613            # мс, как в naive_static_batching
+BLOCKS, SIZE = 1_341, 64                                      # кэш из paged_kv
+
+
+@dataclass
+class Sequence:
+    prompt: int
+    answer: int
+    done: int = 0                     # готовые токены ответа
+    blocks: int = 0
+    last: float = 0.0                 # когда готов предыдущий токен
+
+
+@dataclass
+class Report:
+    time: float = 0.0
+    tokens: int = 0
+    preemptions: int = 0
+    recomputed: int = 0
+    pause: float = 0.0                # самый длинный промежуток внутри ответа, мс
+    most: int = 0                     # наибольшее число последовательностей в шаге
+
+
+def blocks_for(tokens: int) -&gt; int:
+    return -(-tokens // SIZE)
+
+
+def serve(load: list[tuple[int, int]], limit: int, watermark: int = 0) -&gt; Report:
+    waiting = deque(Sequence(p, a) for p, a in load)
+    running: list[Sequence] = []
+    free, report = BLOCKS, Report()
+    while waiting or running:
+        preempted, i = False, 0
+        while i &lt; len(running):                               # каждому ответу место ещё под один токен
+            need = blocks_for(running[i].prompt + running[i].done + 1) - running[i].blocks
+            while need &gt; free and len(running) &gt; i:
+                victim = running.pop()                        # вытесняется принятый последним
+                free += victim.blocks
+                victim.blocks = 0
+                waiting.appendleft(victim)
+                preempted = True
+                report.preemptions += 1
+                report.recomputed += victim.prompt + victim.done
+            if i &lt; len(running):
+                running[i].blocks += need
+                free -= need
+            i += 1
+        prefill = 0
+        while waiting and not preempted and len(running) &lt; limit:
+            tokens = waiting[0].prompt + waiting[0].done
+            if blocks_for(tokens + 1) &gt; free - (watermark if running else 0):
+                break
+            sequence = waiting.popleft()
+            sequence.blocks = blocks_for(tokens + 1)
+            free -= sequence.blocks
+            prefill += tokens                                 # после вытеснения сюда входит и начатый ответ
+            running.append(sequence)
+        report.time += STEP + PER_SEQUENCE * len(running) + PER_TOKEN * prefill
+        report.most = max(report.most, len(running))
+        for sequence in running:
+            if sequence.done:
+                report.pause = max(report.pause, report.time - sequence.last)
+            sequence.done, sequence.last = sequence.done + 1, report.time
+            report.tokens += 1
+        free += sum(s.blocks for s in running if s.done == s.answer)
+        running = [s for s in running if s.done &lt; s.answer]
+    return report
+
+
+if __name__ == "__main__":
+    # Допущение: 300 ночных отчётов, запрос 1 500 токенов, ответ от 1 000 до 2 000.
+    reports = [(1_500, 1_000 + 100 * (i * 7 % 11)) for i in range(300)]
+    results = {}
+    for limit, watermark in ((16, 0), (24, 0), (32, 0), (40, 0), (256, 0), (256, BLOCKS // 20)):
+        r = results[limit, watermark] = serve(reports, limit, watermark)
+        print(f"предел {limit}, запас блоков {watermark}: {r.tokens / r.time * 1_000:.0f} токенов/с, "
+              f"вытеснений {r.preemptions}, пересчитано токенов {r.recomputed:,}, "
+              f"пауза до {r.pause / 1_000:.1f} с, одновременно до {r.most}")
+    r = results[256, 0]
+    average = r.recomputed / r.preemptions
+    print(f"одно вытеснение: пересчёт {average:,.0f} токенов, {average * PER_TOKEN:.0f} мс")
+    print(f"длина последовательности в среднем {sum(map(sum, reports)) / 300:,.0f} токенов, "
+          f"помещается: {BLOCKS // blocks_for(3_000)}")
+    assert results[32, 0].preemptions == 0 &lt; results[40, 0].preemptions</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="victim = running.pop()">строка 41</span><p>Последовательность, принятая последней, освобождает все свои блоки. Если ею оказалась та, которой нужен блок, она вытесняет сама себя.</p></div>
+    <div><span class="at" data-anchor="waiting.appendleft(victim)">строка 44</span><p>Вытесненная последовательность встаёт в начало очереди и сохраняет готовые токены.</p></div>
+    <div><span class="at" data-anchor="if blocks_for(tokens + 1) &gt; free">строка 55</span><p>Проверяется только текст, который уже есть. Запас блоков применяется, пока на сервере выполняется хотя бы одна последовательность.</p></div>
+    <div><span class="at" data-anchor="prefill += tokens">строка 60</span><p>После вытеснения prefill включает и готовую часть ответа, поэтому поздние вытеснения обходятся дороже.</p></div>
+  </div>
+</figure>
+
+<p>Частоту вытеснений снижают двумя способами. Первый состоит в том, чтобы ограничить число последовательностей. Чтобы выбрать предел, число блоков в кэше делят на число блоков средней последовательности. В примере средняя длина равна 2 998 токенам, и помещаются 28 таких последовательностей. Одни ответы только начаты, другие почти закончены, поэтому в расчёте и предел 32 не вызвал вытеснений. Второй способ при приёме нового запроса сохраняет несколько свободных блоков для начатых ответов. Его задаёт <code>--watermark</code>, доля блоков кэша, по умолчанию равная нулю.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Запас в 67 блоков, то есть 5 % кэша, сокращает число вытеснений с 231 до 44 при пределе 256, но самая долгая пауза остаётся равной <data data-kind="computed" data-ref="preemption">135,3 с</data>. Поэтому для диалога нужен предел числа последовательностей, а запас блоков служит дополнением к этому пределу.</p>
+
+<p>Состояние планировщика видно по четырём метрикам vLLM.<a class="src" data-source="vllm-metrics" href="https://docs.vllm.ai/en/v0.36.0/usage/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, Production Metrics</a> <code>vllm:num_requests_running</code> показывает число выполняемых запросов, <code>vllm:num_requests_waiting</code> длину очереди, <code>vllm:kv_cache_usage_perc</code> занятую долю кэша от 0 до 1. Счётчик <code>vllm:num_preemptions_total</code> накапливает вытеснения. Очередь при неполном кэше обычно означает, что приём ограничивает число мест или бюджет токенов. Метрика <code>vllm:num_requests_waiting_by_reason</code> отделяет ожидание свободных ресурсов от других причин, например от передачи кэша или предела на число адаптеров. Очередь при полном кэше означает нехватку памяти, и увеличение <code>--max-num-seqs</code> её не сократит.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Увеличивать <code>--max-num-seqs</code> в ответ на растущую очередь, не посмотрев на заполнение кэша. Если кэш заполнен, новые места приводят к вытеснениям. Очередь в метриках становится короче, а начатые ответы останавливаются на десятки секунд.</div>
+
+<p>Параметры выбирают по виду нагрузки. В диалоге важны промежутки между токенами, а при пакетной обработке важно общее время работы. В таблице собраны параметры vLLM, а числа относятся к карте и нагрузке этой главы.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Параметр</th><th>Диалог</th><th>Пакетная обработка</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>--max-num-seqs</code></th><td>по пределу ITL и не больше, чем вмещает память; здесь 24</td><td>по памяти при средней длине; здесь 32</td></tr>
+<tr><th scope="row"><code>--max-num-batched-tokens</code></th><td>1 024 или 2 048</td><td>8 192 и больше</td></tr>
+<tr><th scope="row"><code>--long-prefill-token-threshold</code></th><td>половина бюджета, если длинные и короткие запросы смешаны</td><td>0, предел выключен</td></tr>
+<tr><th scope="row"><code>--watermark</code></th><td>несколько процентов, если есть вытеснения</td><td>несколько процентов, если есть вытеснения</td></tr>
+<tr><th scope="row"><code>--scheduling-policy</code></th><td>priority, если на сервере есть и фоновая работа</td><td>fcfs</td></tr>
+<tr><th scope="row"><code>--max-num-queued-reqs</code></th><td>сумма числа мест и допустимой очереди, чтобы лишние запросы сразу получали отказ</td><td>не задавать</td></tr>
+</tbody></table></div>
+
+<p>Для общего сервера Orion мы выбираем настройки диалога: 24 последовательности, бюджет 2 048 токенов и предел 1 024 токена на один запрос. Без разделения журнал аварии остановил бы 23 начатых ответа на <data data-kind="computed" data-ref="chunked_prefill">435 мс</data>, а при таком бюджете промежуток не превышает <data data-kind="computed" data-ref="chunked_prefill">191 мс</data>. Если этого недостаточно, бюджет 1 024 сокращает его до <data data-kind="computed" data-ref="chunked_prefill">128 мс</data>. Ночные отчёты отправляют с низким приоритетом или на отдельный сервер. Правила распределения мощности между бизнес-единицами рассмотрены в <a href="#ch-15" data-secref="15">главе 15</a>.</p>
+
+<p>SGLang и llama.cpp решают те же задачи другими параметрами. В таблице указано поведение SGLang 1.0.1 и llama-server сборки b13793 по умолчанию.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Решение</th><th>vLLM</th><th>SGLang</th><th>llama-server</th></tr></thead>
+<tbody>
+<tr><th scope="row">Предел мест</th><td><code>--max-num-seqs</code></td><td><code>--max-running-requests</code></td><td>слоты, <code>-np</code>; если не задан, четыре</td></tr>
+<tr><th scope="row">Токены шага</th><td><code>--max-num-<wbr>batched-tokens</code></td><td><code>--chunked-prefill-size</code></td><td><code>-b</code>, по умолчанию 2 048</td></tr>
+<tr><th scope="row">Порядок фаз</th><td>в одном шаге, decode первым</td><td>в разных шагах, prefill первым</td><td>в одном шаге, decode первым</td></tr>
+<tr><th scope="row">Нет памяти</th><td>вытесняет последнюю принятую, пересчитывает</td><td>отзывает первой ту, у которой ответ короткий, а запрос длинный</td><td>при общем кэше приостанавливает самый новый запрос, пересчитывает</td></tr>
+</tbody></table></div>
+
+<p>В SGLang запрос делится на части, но части и decode по умолчанию выполняются в разных шагах, причём prefill имеет преимущество.<a class="src" data-source="sglang-scheduler" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/scheduler.py" target="_blank" rel="noreferrer">SGLang 1.0.1, scheduler.py</a> Общий шаг включает <code>--enable-mixed-chunk</code>. Размер части SGLang выбирает по памяти карты, для 24 ГиБ это 4 096 токенов.<a class="src" data-source="sglang-memory-defaults" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/arg_groups/memory_hook.py" target="_blank" rel="noreferrer">SGLang 1.0.1, memory_hook.py</a> При приёме запроса он оценивает и будущую длину начатых ответов, а осторожность этой оценки задаёт <code>--schedule-conservativeness</code>.<a class="src" data-source="sglang-tuning" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hyperparameter_tuning.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Hyperparameter Tuning</a> Вытеснение в SGLang называется отзывом (retraction).</p>
+
+<p>Сервер llama-server распределяет запросы по слотам (slot). Слот соответствует месту в батче, а запрос без слота ждёт в очереди.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> Если число слотов не задано, их четыре, и они пользуются общим кэшем. При нехватке общего кэша сервер приостанавливает самый новый запрос и позже вычисляет его кэш заново. Если число слотов задано явно, общий кэш включают параметром <code>--kv-unified</code>.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<h3 id="s-6-7"><span class="num">6.7</span>Упражнение: непрерывный батчинг включён и выключен</h3>
+
+<p>Опыт покажет, какую часть рассчитанного выигрыша непрерывный батчинг даёт на вашем сервере. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Для опыта нужен сервер, в котором непрерывный батчинг можно выключить, не меняя ничего другого. У llama-server такой параметр есть. Непрерывный батчинг включён по умолчанию, а <code>-nocb</code> его выключает.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>Выключенный режим близок к статическому батчу. Сервер начинает prefill новых запросов, только когда ни один слот не порождает токены.<a class="src" data-source="llama-server-context" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-context.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-context.cpp</a> От нашего расчёта он отличается в двух отношениях. Законченный ответ сразу отдаётся клиенту, а освободившийся слот не участвует в следующих шагах, поэтому шаги к концу батча становятся короче.</p>
+
+<p>Для опыта достаточно ноутбука. Запустите Qwen3 8B с весами Q4_K_M на четырёх слотах и выключите кэш запросов параметром <code>--no-cache-prompt</code>. Одновременно отправьте 64 разных запроса по 256 токенов. Задайте длины ответов заранее и повторяйте их по кругу: 32, 64, 128 и 256 токенов. Выполните каждый режим несколько раз в случайном порядке, чтобы нагрев ноутбука не исказил сравнение.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Предсказание расчёта</th><th>Выключен</th><th>Включён</th></tr></thead>
+<tbody>
+<tr><th scope="row">Занято мест из четырёх</th><td data-kind="computed" data-ref="naive_static_batching">1,9</td><td data-kind="computed" data-ref="continuous_batching">3,8</td></tr>
+<tr><th scope="row">Токенов в секунду</th><td data-kind="computed" data-ref="naive_static_batching">55 токенов/с</td><td data-kind="computed" data-ref="continuous_batching">110 токенов/с</td></tr>
+<tr><th scope="row">Средняя полная задержка</th><td data-kind="computed" data-ref="naive_static_batching">74,3 с</td><td data-kind="computed" data-ref="continuous_batching">33,3 с</td></tr>
+</tbody></table></div>
+
+<p>Константы расчёта описывают карту L4, поэтому с ноутбуком сравнивают только отношения значений внутри строки. Расчёт предсказывает удвоение пропускной способности, а сервер, вероятно, покажет меньше, так как в выключенном режиме пустые слоты не удлиняют шаг. Число занятых мест от скорости оборудования не зависит. Сервер, запущенный с параметром <code>--metrics</code>, сообщает его в метрике <code>llamacpp:n_busy_slots_per_decode</code>, и её сравнивают с первой строкой.</p>
+
+<p>Результат читают в таком порядке. Сначала проверяют, что повторы одного режима близки друг к другу и что каждый ответ имеет заданную длину. Затем сравнивают число занятых слотов с расчётом. Если оно совпадает, а пропускная способность выросла меньше, причину ищут в длительности шага, которая на ноутбуке зависит от числа слотов иначе, чем в модели. Если занятых слотов в выключенном режиме заметно больше 1,9, сервер формирует батчи не так, как мы предположили.</p>
+
+<h3 id="s-6-8" data-level="3"><span class="num">6.8</span>Вглубь: порядок очереди и голодание</h3>
+
+<h4 data-level="3">Четыре порядка на одной нагрузке</h4>
+<p data-level="3">Порядок очереди важен, только когда очередь есть. В листинге <code>continuous_batching.py</code> у сервера восемь мест, и раз в <data data-kind="computed" data-ref="continuous_batching">1,1 с</data> приходит запрос из нагрузки Orion. Сервер успевает обслужить не все, и за 300 запросов очередь растёт. Время до первого токена в таблице включает ожидание в очереди.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="continuous_batching"><table>
+<thead><tr><th>Порядок</th><th>Среднее</th><th>Массовый рынок</th><th>Эксплуатация сети</th><th>Худшее</th></tr></thead>
+<tbody>
+<tr><th scope="row">по поступлению (FCFS)</th><td>29,0 с</td><td>28,7 с</td><td>30,2 с</td><td>60,4 с</td></tr>
+<tr><th scope="row">приоритет массового рынка</th><td>25,0 с</td><td>1,1 с</td><td>32,0 с</td><td>60,8 с</td></tr>
+<tr><th scope="row">сначала короткие запросы</th><td>20,5 с</td><td>1,1 с</td><td>96,7 с</td><td>169,4 с</td></tr>
+<tr><th scope="row">короткие со старением</th><td>22,7 с</td><td>8,4 с</td><td>58,3 с</td><td>84,8 с</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Порядок поступления распределяет ожидание поровну. Приоритет одной бизнес-единицы почти избавляет её от ожидания, а остальным добавляет около двух секунд, потому что её запросы коротки. Порядок «сначала короткие» даёт наименьшее среднее, но эксплуатация сети ждёт втрое дольше, чем при порядке поступления.</p>
+
+<h4 data-level="3">Голодание</h4>
+<p data-level="3">Голодание (starvation) возникает, когда запрос ждёт неограниченно долго, потому что перед ним постоянно встают новые. При порядке «сначала короткие» длинный журнал аварии получает место, только когда в очереди нет более коротких запросов. Расчёт заканчивается на 300 запросах, поэтому худшее ожидание в таблице конечно. Пока перегрузка продолжается, оно растёт вместе с её продолжительностью. Порядок поступления голодания не допускает.<a class="src" data-source="paged-attention" href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noreferrer">Kwon et al., PagedAttention, 2023</a></p>
+<p data-level="3">Старение (ageing) ограничивает ожидание тем, что место запроса в очереди улучшается со временем. В последней строке каждая секунда ожидания засчитывается как 100 токенов длины. Запрос на 6 000 токенов поэтому опережает запрос на 600 токенов, который пришёл почти на минуту позже. Худшее ожидание сократилось вдвое по сравнению с порядком без старения, а среднее выросло с <data data-kind="computed" data-ref="continuous_batching">20,5 с</data> до <data data-kind="computed" data-ref="continuous_batching">22,7 с</data>.</p>
+
+<h4 data-level="3">Что планировщик знает заранее</h4>
+<p data-level="3">Планировщик знает длину запроса и не знает длину ответа. Поэтому порядок «сначала короткие» сортирует по стоимости prefill, а время, на которое запрос займёт место, определяет в основном ответ. В нашей нагрузке у оптовых услуг запрос короче, чем у эксплуатации сети, а ответ длиннее. Клиент может ограничить ответ параметром <code>max_tokens</code>, но этот предел обычно задают с запасом, и о настоящей длине он говорит мало.</p>
+<p data-level="3">В vLLM 0.36.0 параметр <code>--scheduling-policy</code> принимает значения fcfs и priority. При значении priority каждый запрос содержит целое число <code>priority</code>. Меньшее значение обслуживается раньше, а при равных значениях решает время поступления.<a class="src" data-source="vllm-scheduler-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Старения в этой очереди нет.<a class="src" data-source="vllm-request-queue" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/request_queue.py" target="_blank" rel="noreferrer">vLLM 0.36.0, request_queue.py</a> Поток запросов с высоким приоритетом поэтому может надолго остановить фоновую работу. Приоритет действует и при вытеснении, то есть место уступает последовательность с наибольшим значением <code>priority</code>.</p>
+<p data-level="3">SGLang 1.0.1 предлагает и порядок по длине. Политика shortest-prefill-first выбирает запрос с наименьшим prefill, а старение задаёт <code>--shortest-prefill-aging-factor</code>. По умолчанию он равен нулю, то есть старение выключено.<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Включая такую политику, задают и этот параметр.</p>
+<p data-level="3">Ни один из этих порядков не делит мощность справедливо. Бизнес-единица, которая отправляет больше запросов, получает больше мест. Учёт по арендаторам и их доли рассмотрены в <a href="#ch-15" data-secref="15">главе 15</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Почему непрерывный батчинг почти не помогает, если все ответы одинаковой длины и все запросы приходят вместе?</summary>
+<div class="ans"><p>Выигрыш даёт повторное использование мест, которые освобождаются раньше остальных. При одинаковой длине все места освобождаются в одном шаге, и статический батч тоже не простаивает. Разница появляется, когда длины различаются или запросы приходят в разное время.</p></div>
+</details>
+<details>
+<summary>Клиенты жалуются на остановки текста, а средний ITL в норме. Какой параметр vLLM проверить первым и чем придётся заплатить?</summary>
+<div class="ans"><p>Сначала проверяют счётчик вытеснений. Если он не растёт, остановки вызваны длинными запросами, и уменьшают <code>--max-num-batched-tokens</code>. Шаги становятся короче, но длинный запрос проходит prefill за большее число шагов, поэтому его TTFT растёт. Если вытеснения есть, уменьшают <code>--max-num-seqs</code>.</p></div>
+</details>
+<details>
+<summary>Очередь растёт, а кэш заполнен наполовину. Чем этот случай отличается от очереди при полном кэше?</summary>
+<div class="ans"><p>Свободная память есть, значит, приём, скорее всего, ограничивает число мест или бюджет токенов. Если ITL далёк от своего предела, <code>--max-num-seqs</code> можно увеличить. При полном кэше то же действие вызвало бы вытеснения, и там помогают более короткие запросы, меньший кэш на токен или ещё один сервер.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Статический батч простаивает, пока не закончен самый длинный ответ. Непрерывный батчинг пересматривает состав перед каждым шагом, и на нагрузке Orion расчёт даёт в 1,8 раза больше токенов в секунду.</li>
+<li>Бюджет токенов шага ограничивает паузу, которую длинный запрос вызывает у начатых ответов. Меньший бюджет увеличивает TTFT самого длинного запроса.</li>
+<li>Блоки KV-кэша выдаются по мере роста последовательности. Пустым остаётся только конец последнего блока, поэтому на той же памяти помещается 34 последовательности вместо 10.</li>
+<li>Когда блоки заканчиваются, vLLM вытесняет последнюю принятую последовательность и вычисляет её кэш заново. Предел, который превышает вместимость памяти, почти не добавляет пропускной способности и прерывает ответы на десятки секунд.</li>
+<li>Для диалога предел числа мест выбирают по ITL, а для пакетной обработки — по памяти. Настройку проверяют по длине очереди, заполнению кэша и числу вытеснений.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-1" data-secref="1">Глава 1: границы скорости prefill и decode</a>
+<a href="#ch-2" data-secref="2">Глава 2: память под KV-кэш</a>
+<a href="#ch-3" data-secref="3">Глава 3: показатели и испытания</a>
+<a href="#ch-7" data-secref="7">Глава 7: повторное использование префиксов</a>
+</p>
+</div>
+
+</section>

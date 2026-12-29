@@ -1,0 +1,782 @@
+<!-- ────────────────────────── ГЛАВА 9 ────────────────────────── -->
+<section class="chapter" id="ch-9">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава девятая</p>
+    <span class="strata" role="img" aria-label="Слои B и D: модель, KV-кэш и память">
+      <i></i><i data-s="B"></i><i></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-9"><span class="num">9</span>Квантизация и проверка качества</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>рассчитать, какая модель и в каком формате поместится в карту;</li>
+<li>объяснить, как масштаб, нулевая точка и размер группы определяют ошибку квантизации;</li>
+<li>выбрать формат весов и кэша для своей карты и своего сервера;</li>
+<li>записать рецепт квантизации, по которому файл весов можно получить повторно;</li>
+<li>построить парную проверку качества и определить нужное число задач.</li>
+</ul>
+</div>
+
+<h3 id="s-9-1"><span class="num">9.1</span>Задача: модель для карты на 24 ГиБ</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Досье CF6 · Helix Manufacturing</a></span>
+  <span class="tag">карты L4 на 24 ГиБ</span>
+  <span class="tag">более крупная модель</span>
+  <span class="tag">без внешней сети</span>
+  <span>производитель гидравлических узлов</span>
+</div>
+
+<p>На изолированных заводах Helix карта L4 исполняет Qwen3 8B с весами в FP8 (восьмибитный формат с плавающей точкой). По расчёту <a href="#s-2-5" data-secref="2.5">раздела 2.5</a> она вмещает 24 запроса средней длины. Helix хочет получить от тех же карт больше и рассматривает два пути. Первый путь увеличивает число одновременных запросов, а второй позволяет поставить более крупную модель. Ответ по-прежнему должен начинаться быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data> в 95 % случаев.</p>
+
+<p>Оба пути требуют занять меньше памяти, поэтому мы рассматриваем веса в INT4 (четырёхбитный целочисленный формат). Кроме Qwen3 8B в расчёт входят две модели того же семейства. Qwen3 14B устроена так же и почти вдвое больше.<a class="src" data-source="qwen3-14b-config" href="https://huggingface.co/Qwen/Qwen3-14B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 14B, config.json</a> Qwen3 30B-A3B относится к моделям со смесью экспертов (mixture of experts, MoE). В каждом её слое 128 экспертов, то есть небольших отдельных сетей, и каждый токен обрабатывают восемь из них.<a class="src" data-source="qwen3-30b-config" href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 30B-A3B, config.json</a></p>
+
+<p>Таблицу рассчитал листинг <code>format_memory.py</code> из раздела 9.3. В ней показаны веса, число запросов по 3 500 токенов с 16-битным KV-кэшем (кэш ключей и значений) и время prefill для 3 200 токенов. Последний столбец содержит предел decode в токенах в секунду для одного запроса и для каждого запроса при полной загрузке.</p>
+
+<div class="tw" data-kind="computed" data-ref="format_memory"><table>
+<thead><tr><th>Модель</th><th>Веса</th><th>Запросов</th><th>Prefill</th><th>Decode</th></tr></thead>
+<tbody>
+<tr><th scope="row">Qwen3 8B, FP8</th><td>8,8 ГиБ</td><td>24</td><td>0,20 с</td><td>35 и 15</td></tr>
+<tr><th scope="row">Qwen3 8B, INT4</th><td>5,7 ГиБ</td><td>30</td><td>0,39 с</td><td>56 и 15</td></tr>
+<tr><th scope="row">Qwen3 14B, FP8</th><td>15,2 ГиБ</td><td>10</td><td>0,37 с</td><td>20 и 15</td></tr>
+<tr><th scope="row">Qwen3 14B, INT4</th><td>9,2 ГиБ</td><td>21</td><td>0,73 с</td><td>34 и 15</td></tr>
+<tr><th scope="row">Qwen3 30B-A3B, INT4</th><td>15,5 ГиБ</td><td>15</td><td>0,18 с</td><td>127 и 20</td></tr>
+</tbody></table></div>
+
+<p>Четырёхбитные веса Qwen3 8B добавляют всего шесть запросов и удваивают время prefill. По умолчанию сервер vLLM исполняет такие веса с 16-битными активациями. Ядра Humming умеют квантизовать активации до восьми бит, но это другая схема, W4A8, и её качество проверяют отдельно.<a class="src" data-source="vllm-marlin" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantization</a> В FP16 (шестнадцатибитный формат с плавающей точкой) карта L4 выполняет <data data-kind="cited" data-ref="nvidia-l4-fp16">121 трлн</data> операций в секунду, вдвое меньше, чем в FP8.<a class="src" data-source="nvidia-l4-fp16" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA, Ada GPU Architecture, приложение D</a> По той же причине Qwen3 14B в INT4 успевает за две секунды обработать только два запроса.</p>
+
+<p>Кандидатом мы выбираем Qwen3 30B-A3B в INT4. В FP8 её веса занимают не меньше <data data-kind="computed" data-ref="format_memory">29,0 ГиБ</data> и в карту не помещаются. В INT4 под кэш остаётся <data data-kind="computed" data-ref="format_memory">5,04 ГиБ</data>. Параметров у этой модели почти вчетверо больше, чем у Qwen3 8B, но в вычислении каждого токена участвует лишь десятая их часть, поэтому prefill не замедляется.</p>
+
+<p>Пятнадцати мест заводу хватает. В <a href="#s-4-1" data-secref="4.1">разделе 4.1</a> мы приняли для завода поток <data data-kind="computed" data-ref="ch-4/workload_fit">0,15 запроса/с</data>. Ответ из 300 токенов при полной загрузке занимает <data data-kind="computed" data-ref="format_memory">15 с</data>, значит, одновременно в работе в среднем находятся 2,3 запроса. Мест больше в шесть раз, и этого достаточно, даже если в начале смены поток вырастет в несколько раз.</p>
+
+<p>Скорости в таблице служат верхними границами из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>. Для модели с экспертами мы дополнительно предположили, что запросы выбирают экспертов равновероятно. Реальную скорость покажет нагрузочное испытание из <a href="#ch-3" data-secref="3">главы 3</a>. Остаётся вопрос, на который расчёт памяти не отвечает: сохраняет ли модель в INT4 качество ответов.</p>
+
+<h3 id="s-9-2"><span class="num">9.2</span>Как квантизуются веса</h3>
+
+<p>Квантизация (quantisation) заменяет каждое число целым с малым числом бит и запоминает множитель, который возвращает прежнюю величину. Разница между исходным и восстановленным числом составляет ошибку квантизации. Она зависит от четырёх решений.</p>
+
+<dl class="def">
+<dt>Масштаб <span class="en">(scale)</span></dt>
+<dd>Множитель, на который умножают целое число при восстановлении. Он равен шагу между соседними уровнями. Обычно его выбирают так, чтобы наибольшее по модулю значение попало на крайний уровень.</dd>
+<dt>Нулевая точка <span class="en">(zero point)</span></dt>
+<dd>Целое число, которое обозначает ноль. В симметричной квантизации оно равно нулю. В асимметричной его сдвигают, чтобы уровни покрывали отрезок от наименьшего значения до наибольшего.</dd>
+<dt>Гранулярность <span class="en">(granularity)</span></dt>
+<dd>Число значений с общим масштабом. Масштаб бывает один на весь тензор, на канал, то есть строку матрицы, или на группу соседних весов строки, например из 128.</dd>
+<dt>Округление</dt>
+<dd>Выбор уровня, на который попадает значение. Простейший способ берёт ближайший уровень для каждого веса отдельно. Методы, описанные ниже, учитывают ещё и то, как ошибка веса изменит выход слоя.</dd>
+</dl>
+
+<p>Один масштаб на весь тензор плохо подходит для четырёх бит. Уровней всего шестнадцать, и единственное большое значение растягивает шаг для всех остальных.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы выбрать масштаб">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="0">
+      <figcaption><span class="file">naive_quantisation.py</span></figcaption>
+      <pre><code>"""Наивный подход: один масштаб на весь тензор, четыре бита на вес."""
+import random
+
+
+def quantise(weights: list[float], bits: int = 4) -&gt; tuple[list[int], float]:
+    top = 2 ** (bits - 1) - 1                         # 7 для четырёх бит
+    scale = max(abs(w) for w in weights) / top
+    return [round(w / scale) for w in weights], scale
+
+
+def report(name: str, weights: list[float], ordinary: int) -&gt; int:
+    levels, scale = quantise(weights)
+    zeros = sum(q == 0 for q in levels[:ordinary])
+    print(f"{name}: масштаб {scale:.4f}, нулей {zeros} из {ordinary}, "
+          f"занято уровней {len(set(levels[:ordinary]))}")
+    return zeros
+
+
+if __name__ == "__main__":
+    rng = random.Random(9)
+    tensor = [rng.gauss(0, 0.02) for _ in range(1_024)]
+    report("без выброса", tensor, 1_024)
+    lost = report("один выброс", tensor + [1.2], 1_024)
+    assert lost == 1_024                              # все обычные веса стали нулями</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="26">
+      <figcaption><span class="file">quantise_weights.py</span></figcaption>
+      <pre><code>"""Масштаб, нулевая точка и гранулярность: ошибка квантизации на искусственных весах."""
+import random
+from collections.abc import Iterable
+from math import sqrt
+
+Matrix = list[list[float]]
+
+
+def round_trip(values: list[float], bits: int, symmetric: bool = True) -&gt; list[float]:
+    """Квантизация с одним масштабом и восстановление: этими числами модель и считает."""
+    if symmetric:
+        low, high = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+        scale, zero = max(abs(v) for v in values) / high, 0
+    else:
+        low, high = 0, 2**bits - 1
+        bottom, top = min(0.0, *values), max(0.0, *values)
+        scale = (top - bottom) / high
+        zero = round(-bottom / scale)                 # целое число, которое обозначает 0,0
+    return [(min(high, max(low, round(v / scale) + zero)) - zero) * scale for v in values]
+
+
+def by_group(row: list[float], size: int, bits: int, symmetric: bool = True) -&gt; list[float]:
+    pieces = (round_trip(row[i:i + size], bits, symmetric) for i in range(0, len(row), size))
+    return [v for piece in pieces for v in piece]
+
+
+def error(before: Iterable[float], after: Iterable[float]) -&gt; float:
+    """Среднеквадратичная ошибка в долях среднеквадратичного значения."""
+    pairs = list(zip(before, after, strict=True))
+    return sqrt(sum((a - b) ** 2 for a, b in pairs) / sum(a * a for a, _ in pairs))
+
+
+def flat(matrix: Matrix) -&gt; list[float]:
+    return [v for row in matrix for v in row]
+
+
+def synthetic(rng: random.Random) -&gt; Matrix:
+    """64 выходных канала по 1 024 веса, разброс у каналов разный, один выброс на 1 000 весов."""
+    spread = [0.01 * 4 ** rng.random() for _ in range(64)]
+    return [[rng.gauss(0, s) * (8 if rng.random() &lt; 0.001 else 1) for _ in range(1_024)] for s in spread]
+
+
+if __name__ == "__main__":
+    rng = random.Random(9)
+    w = synthetic(rng)
+    results = {}
+    for bits in (8, 4):
+        size = len(w) * len(w[0])
+        results["тензор", bits] = error(flat(w), round_trip(flat(w), bits)), bits + 16 / size
+        results["канал", bits] = error(flat(w), flat([round_trip(r, bits) for r in w])), bits + 16 / 1_024
+        for group in (128, 32):
+            restored = flat([by_group(r, group, bits) for r in w])
+            results[f"группа {group}", bits] = error(flat(w), restored), bits + 16 / group
+    for (name, bits), (e, cost) in results.items():
+        print(f"{bits} бит, {name}: ошибка {e:.1%}, {cost:.3f} бит на вес")
+
+    skewed = [abs(rng.gauss(0, 1)) for _ in range(4_096)]   # значения одного знака
+    for symmetric in (True, False):
+        loss = error(skewed, round_trip(skewed, 4, symmetric))
+        print(f"один знак, симметричный масштаб {symmetric}: ошибка {loss:.1%}")
+
+    others = [rng.gauss(0, 0.02) for _ in range(127)]
+    for largest in (0.05, 0.1, 0.2, 0.4):             # наибольшее значение группы
+        restored = round_trip([*others, largest], 4)[:127]
+        print(f"наибольшее {largest}: шаг {largest / 7:.4f}, "
+              f"ошибка остальных 127 {error(others, restored):.0%}")
+
+    errors = [results[name, 4][0] for name in ("тензор", "канал", "группа 128", "группа 32")]
+    assert errors == sorted(errors, reverse=True)     # чем меньше группа, тем меньше ошибка</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="scale, zero = max(abs(v)">строка 13</span><p>При симметричной квантизации масштаб задаёт наибольшее по модулю значение, а нулевая точка равна нулю.</p></div>
+        <div><span class="at" data-anchor="zero = round(-bottom / scale)">строка 18</span><p>При асимметричной квантизации уровни покрывают отрезок от наименьшего значения до наибольшего, и для нуля нужно отдельное целое число.</p></div>
+        <div><span class="at" data-anchor="pieces = (round_trip(row[i:i + size]">строка 23</span><p>Каждая группа строки получает свой масштаб, поэтому выброс портит только соседей по группе.</p></div>
+        <div><span class="at" data-anchor="error(flat(w), restored), bits + 16 / group">строка 53</span><p>Масштаб хранится в 16 битах. Чем меньше группа, тем больше бит приходится на вес.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>В наивном варианте выброс увеличил масштаб в 17 раз, и все 1 024 обычных веса превратились в ноль. Без выброса те же веса занимают 14 уровней.</p>
+    <p>Продуманный вариант хранит масштаб для каждой группы. Выброс по-прежнему увеличивает шаг, но действует только на свою группу. Групповые масштабы занимают память: масштаб группы из 128 весов добавляет к каждому весу восьмую часть бита.</p>
+  </div>
+</div>
+
+<p>Листинг <code>quantise_weights.py</code> создаёт матрицу из 64 каналов с разным разбросом и редкими выбросами. Ошибка в таблице выражена в процентах от среднеквадратичной величины веса. Числа относятся к искусственной матрице и показывают только порядок вариантов по величине ошибки.</p>
+
+<div class="tw" data-kind="computed" data-ref="quantise_weights"><table>
+<thead><tr><th>Общий масштаб</th><th>8 бит</th><th>4 бита</th><th>Бит на вес</th></tr></thead>
+<tbody>
+<tr><th scope="row">весь тензор</th><td>5,8 %</td><td>78,3 %</td><td>4,000</td></tr>
+<tr><th scope="row">канал из 1 024 весов</th><td>2,0 %</td><td>36,4 %</td><td>4,016</td></tr>
+<tr><th scope="row">группа из 128 весов</th><td>1,0 %</td><td>17,4 %</td><td>4,125</td></tr>
+<tr><th scope="row">группа из 32 весов</th><td>0,6 %</td><td>11,4 %</td><td>4,500</td></tr>
+</tbody></table></div>
+
+<p>Последний столбец относится к четырём битам. При восьми битах и общем масштабе на канал ошибка меньше, чем при четырёх битах и самой мелкой группе. Поэтому восьмибитным форматам обычно достаточно общего масштаба на канал, а четырёхбитные форматы делят строку на группы. Нулевая точка полезна, когда значения лежат по одну сторону от нуля. Для таких значений она снижает ошибку с <data data-kind="computed" data-ref="quantise_weights">14,8 %</data> до <data data-kind="computed" data-ref="quantise_weights">6,8 %</data>.</p>
+
+<p>Квантизовать можно только веса или веса вместе с активациями. Запись W4A16 означает четырёхбитные веса и 16-битные активации, а W8A8 означает восемь бит и там и там. В первом случае сокращается память, а вычисления остаются 16-битными. Во втором ускоряется и prefill, если карта умеет считать в восьми битах. Масштаб активаций бывает статическим, когда его находят заранее на примерах, и динамическим, когда сервер вычисляет его для каждого токена во время работы.</p>
+
+<p>Три метода уменьшают ошибку сильнее, чем простое округление. Каждому методу нужны примеры текста, на которых записывают активации.</p>
+
+<dl class="def">
+<dt>GPTQ</dt>
+<dd>Метод квантизует веса слоя по очереди и исправляет ещё не обработанные веса так, чтобы выход слоя изменился как можно меньше. Для этого он использует приближённые вторые производные.<a class="src" data-source="gptq" href="https://arxiv.org/abs/2210.17323" target="_blank" rel="noreferrer">Frantar et al., GPTQ, 2022</a></dd>
+<dt>AWQ</dt>
+<dd>Метод находит по активациям каналы, от которых выход зависит сильнее всего, и увеличивает их веса перед округлением. Обратный множитель сохраняет результат слоя.<a class="src" data-source="awq" href="https://arxiv.org/abs/2306.00978" target="_blank" rel="noreferrer">Lin et al., AWQ, 2023</a></dd>
+<dt>SmoothQuant</dt>
+<dd>Метод готовит модель к восьмибитным активациям. Он переносит разброс из активаций в веса равносильным преобразованием, потому что веса квантизуются легче.<a class="src" data-source="smoothquant" href="https://arxiv.org/abs/2211.10438" target="_blank" rel="noreferrer">Xiao et al., SmoothQuant, 2022</a></dd>
+</dl>
+
+<h3 id="s-9-3"><span class="num">9.3</span>Форматы весов и кэша</h3>
+
+<p>Формат определяет, сколько бит занимает вес вместе со своей долей масштаба. Форматы чисел E4M3 и FP4 (четырёхбитный формат с плавающей точкой) описаны в <a href="#s-4-7" data-secref="4.7">разделе 4.7</a>. Здесь мы сравниваем, как они хранятся и сколько памяти оставляют кэшу Qwen3 8B. Число запросов рассчитано для 16-битного кэша.</p>
+
+<div class="tw" data-kind="computed" data-ref="format_memory"><table>
+<thead><tr><th>Формат</th><th>Общий масштаб</th><th>Бит на вес</th><th>Веса</th><th>Запро&shy;сов</th></tr></thead>
+<tbody>
+<tr><th scope="row">FP8</th><td>у канала</td><td>8</td><td>8,79 ГиБ</td><td>24</td></tr>
+<tr><th scope="row">INT8</th><td>у канала</td><td>8</td><td>8,79 ГиБ</td><td>24</td></tr>
+<tr><th scope="row">INT4</th><td>у 128 весов, 16 бит</td><td>4,125</td><td>5,65 ГиБ</td><td>30</td></tr>
+<tr><th scope="row">NVFP4</th><td>у 16 весов, 8 бит</td><td>4,5</td><td>5,96 ГиБ</td><td>30</td></tr>
+<tr><th scope="row">MXFP4</th><td>у 32 весов, 8 бит</td><td>4,25</td><td>5,76 ГиБ</td><td>30</td></tr>
+<tr><th scope="row">Q8_0</th><td>у 32 весов, 16 бит</td><td>8,5</td><td>8,11 ГиБ</td><td>25</td></tr>
+<tr><th scope="row">Q4_K_M</th><td>двух&shy;уровневый</td><td>4,91</td><td>4,68 ГиБ</td><td>32</td></tr>
+</tbody></table></div>
+
+<p>INT8 (восьмибитный целочисленный формат) занимает столько же, сколько FP8. Группы по 128 весов в INT4 соответствуют схеме W4A16 библиотеки compressed-tensors, которой пользуется llm-compressor.<a class="src" data-source="compressed-tensors-schemes" href="https://github.com/vllm-project/compressed-tensors/blob/0.21.0/src/compressed_tensors/quantization/quant_scheme.py" target="_blank" rel="noreferrer">compressed-tensors 0.21.0, quant_scheme.py</a> В первых пяти строках матрица эмбеддингов и выходная матрица остаются в 16 битах. В файлах GGUF квантизованы и они, поэтому Q8_0 занимает меньше, чем FP8, хотя тратит на вес больше бит.</p>
+
+<p>Файлы GGUF состоят из блоков, устройство которых задано в исходном коде llama.cpp. Блок Q8_0 содержит 32 восьмибитных числа и один 16-битный масштаб. Блок Q4_K содержит 256 четырёхбитных чисел, поделённых на восемь частей. У каждой части есть шестибитный масштаб и шестибитный минимум, а у всего блока есть два 16-битных множителя для них.<a class="src" data-source="ggml-blocks" href="https://github.com/ggml-org/llama.cpp/blob/b13793/ggml/src/ggml-common.h" target="_blank" rel="noreferrer">llama.cpp b13793, ggml-common.h</a> Название Q4_K_M обозначает смесь. Большая часть матриц хранится в Q4_K, а матрицы значений внимания и выходные матрицы полносвязных сетей примерно в половине слоёв хранятся в шестибитном Q6_K.<a class="src" data-source="llama-quant" href="https://github.com/ggml-org/llama.cpp/blob/b13793/src/llama-quant.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, llama-quant.cpp</a> Поэтому на параметр в среднем приходится 4,91 бита.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="format_memory">
+<svg viewBox="0 0 880 304" role="img" aria-label="Полосы для Qwen3 8B в пяти сочетаниях форматов: веса занимают от 15,26 ГиБ в BF16 до 4,68 ГиБ в Q4_K_M, кэш одного запроса уменьшается только при восьмибитном кэше, чтение за шаг следует за весами" xmlns="http://www.w3.org/2000/svg">
+  <text x="210" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Веса в памяти</text>
+  <text x="450" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Кэш одного запроса</text>
+  <text x="640" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Чтение за шаг</text>
+  <text x="210" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">8,19 млрд параметров</text>
+  <text x="450" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">3 500 токенов</text>
+  <text x="640" y="41" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">веса и кэш, один запрос</text>
+  <text x="196" y="71" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">BF16</text>
+  <text x="196" y="86" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш 16 бит</text>
+  <rect x="210" y="58" width="146.5" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="362.5" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">15,26 ГиБ</text>
+  <rect x="450" y="58" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0,48 ГиБ</text>
+  <rect x="640" y="58" width="145.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="785.3" y="58" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="796" y="76" font-family="Inter,sans-serif" font-size="12" fill="currentColor">15,63 ГБ</text>
+  <text x="196" y="115" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">FP8</text>
+  <text x="196" y="130" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш 16 бит</text>
+  <rect x="210" y="102" width="84.4" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="300.4" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8,79 ГиБ</text>
+  <rect x="450" y="102" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0,48 ГиБ</text>
+  <rect x="640" y="102" width="78.6" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="718.6" y="102" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="729.4" y="120" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8,68 ГБ</text>
+  <text x="196" y="159" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">FP8</text>
+  <text x="196" y="174" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш 8 бит</text>
+  <rect x="210" y="146" width="84.4" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="300.4" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8,79 ГиБ</text>
+  <rect x="450" y="146" width="41.1" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="497.1" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0,24 ГиБ</text>
+  <rect x="640" y="146" width="78.6" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="718.6" y="146" width="2.4" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="727" y="164" font-family="Inter,sans-serif" font-size="12" fill="currentColor">8,44 ГБ</text>
+  <text x="196" y="203" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">INT4</text>
+  <text x="196" y="218" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш 16 бит</text>
+  <rect x="210" y="190" width="54.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="270.3" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5,65 ГиБ</text>
+  <rect x="450" y="190" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0,48 ГиБ</text>
+  <rect x="640" y="190" width="46.3" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="686.3" y="190" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="697.1" y="208" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5,32 ГБ</text>
+  <text x="196" y="247" text-anchor="end" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Q4_K_M</text>
+  <text x="196" y="262" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">кэш 16 бит</text>
+  <rect x="210" y="234" width="45.0" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <text x="261" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">4,68 ГиБ</text>
+  <rect x="450" y="234" width="82.2" height="28" rx="3" fill="var(--sD)" opacity=".85"/>
+  <text x="538.2" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">0,48 ГиБ</text>
+  <rect x="640" y="234" width="44.8" height="28" rx="3" fill="var(--sB)" opacity=".85"/>
+  <rect x="684.8" y="234" width="4.7" height="28" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="695.6" y="252" font-family="Inter,sans-serif" font-size="12" fill="currentColor">5,17 ГБ</text>
+  <rect x="210" y="282" width="12" height="12" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="228" y="292" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">веса</text>
+  <rect x="290" y="282" width="12" height="12" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="308" y="292" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">KV-кэш</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Формат весов уменьшает занятую память и чтение за шаг decode, но не меняет кэш запроса. Восьмибитный кэш вдвое сокращает память запроса, а чтение одиночного запроса почти не меняет.</figcaption>
+</figure>
+
+<p>Верхняя строка диаграммы соответствует BF16 (шестнадцатибитный формат с широким диапазоном), в котором опубликованы исходные веса. Формат весов сокращает занятую память и число байт, которые decode читает на каждом шаге. Кэш от него не зависит. Время prefill определяют вычисления, и оно зависит от того, в каком формате карта считает. На поколении Ada четырёхбитные веса с 16-битными активациями не ускоряют prefill, а по сравнению с FP8 замедляют его вдвое. Из карт NVIDIA вычислять в NVFP4 и MXFP4 умеют поколения Blackwell и Rubin, поэтому для L4 эти форматы дают только экономию памяти.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Запустить файл весов W4A4 на карте без вычислений в FP4 и ждать обещанной скорости. По умолчанию vLLM оставит четырёхбитные веса, а активации возьмёт 16-битные и сообщит об этом предупреждением в журнале. Переменная <code>VLLM_STRICT_QUANT_SCHEME=1</code> запрещает такую замену.<a class="src" data-source="vllm-marlin" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantization</a></div>
+
+<h4>Квантизация кэша</h4>
+
+<p>Если нужны дополнительные места для запросов, квантизуют кэш. С кэшем в FP8 карта вмещает 48 запросов к Qwen3 8B, тогда как переход весов на INT4 даёт только 30. Все три сервера хранят кэш в 16 битах, пока им не указано другое. Исключение составляют модели, для которых меньшую точность задал сам сервер или файл весов.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Сервер</th><th>Параметр</th><th>Значения</th><th>Ограничения</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td><code>--kv-cache-dtype</code></td><td>fp8_e4m3 (он же fp8), fp8_e5m2, nvfp4 и другие</td><td>nvfp4 требует поколения Blackwell</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td><code>--kv-cache-dtype</code></td><td>fp8_e4m3, fp8_e5m2, mxfp8, nvfp4, fp4_mx_block16</td><td>четырёх&shy;битные варианты экспери&shy;ментальные</td></tr>
+<tr><th scope="row">llama.cpp b13793</th><td><code>--cache-type-k</code>, <code>--cache-type-v</code></td><td>f16, bf16, f8_e4m3, q8_0, q4_0 и другие</td><td>для значений (V) нужен Flash Attention</td></tr>
+</tbody></table></div>
+
+<p>Кэшу в FP8 нужен масштаб. Если его не задать, vLLM и SGLang берут единицу. vLLM рекомендует находить масштабы на примерах с помощью llm-compressor, а чувствительные слои оставлять в исходной точности параметром <code>--kv-cache-dtype-skip-layers</code>.<a class="src" data-source="vllm-quantized-kv" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/quantized_kvcache/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantized KV Cache</a> В SGLang файл масштабов передают параметром <code>--quantization-param-path</code>, и без него документация предупреждает о возможной потере точности.<a class="src" data-source="sglang-kv-dtype" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> SGLang также предупреждает, что выигрыш в памяти может обернуться резким замедлением, если внимание не умеет читать сжатый кэш напрямую.<a class="src" data-source="sglang-quantized-kv" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/quantized_kv_cache.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Quantized KV Cache</a> В llama.cpp типы ключей и значений задают отдельно.<a class="src" data-source="llama-cache-type" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>Для Helix мы оставляем кэш кандидата 16-битным. Пятнадцати мест хватает, а восьмибитный кэш был бы вторым изменением, которое способно ухудшить ответы. Если мест станет мало, он увеличит их число до 31, и эту конфигурацию проверят отдельно.</p>
+
+<figure class="code" data-fold="26">
+  <figcaption><span class="file">format_memory.py</span></figcaption>
+  <pre><code>"""Сколько занимает каждый формат на карте 24 ГиБ: веса, кэш, чтение за шаг, последовательности."""
+from dataclasses import dataclass
+from math import ceil
+
+GIB = 2**30
+ROOM = (24 * 0.92 - 1.5) * GIB                        # глава 2: доля 0,92, буферы 1,5 ГиБ
+REQUEST = ceil(3_500 / 64) * 64                       # токены запроса Helix в целых блоках
+BANDWIDTH, FP8_RATE, FP16_RATE = 300e9, 242e12, 121e12        # NVIDIA L4
+ARRIVING = 48_000 / 11 / (8 * 3_600)                  # запросов в секунду на заводе, глава 4
+
+
+def bits_with_scale(bits: int, scale_bits: int, group: int) -&gt; float:
+    return bits + scale_bits / group
+
+
+GROUP = 128                                           # веса с общим масштабом в схеме W4A16
+INT4 = bits_with_scale(4, 16, GROUP)
+FORMATS = {"BF16": 16.0, "FP8": 8.0, "INT8": 8.0, "INT4": INT4,
+           "NVFP4": bits_with_scale(4, 8, 16), "MXFP4": bits_with_scale(4, 8, 32)}
+BLOCKS = {"Q8_0": (32 * 8 + 16) / 32, "Q4_K": (256 * 4 + 12 * 8 + 2 * 16) / 256,
+          "Q6_K": (256 * 6 + 16 * 8 + 16) / 256}
+# Файлы GGUF для Qwen3 8B: байты в памяти и байты без таблицы эмбеддингов (глава 1)
+GGUF: dict[str, tuple[float, float]] = {
+    "Q8_0": (8_709_518_112, 8_042_336_256), "Q4_K_M": (5_027_783_488, 4_671_766_528),
+}
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    converted: int                                    # параметры, переведённые в новый формат
+    kept: int                                         # параметры, оставленные в 16 битах
+    head: int                                         # выходная матрица, читается на каждом шаге
+    cache: int                                        # байты 16-битного кэша на токен
+    attention: int                                    # операции на пару токенов
+    experts: int = 0                                  # параметры экспертов внутри converted
+
+    def weights(self, bits: float) -&gt; float:
+        return self.converted * bits / 8 + self.kept * 2
+
+    def read(self, bits: float, sequences: int = 1) -&gt; float:
+        """Байты весов за шаг; последовательность случайно выбирает 8 экспертов из 128."""
+        touched = 1 - (1 - 8 / 128) ** sequences
+        return (self.converted - self.experts * (1 - touched)) * bits / 8 + self.head * 2
+
+    def prefill(self, tokens: int, rate: float) -&gt; float:
+        active = self.converted - self.experts * (1 - 8 / 128)
+        return (2 * active * tokens + 2 * self.head + self.attention * tokens * (tokens + 1) / 2) / rate
+
+
+QWEN_8B = Model("Qwen3 8B", 6_945_767_424, 1_244_967_936, 4_096 * 151_936, 147_456, 4 * 36 * 32 * 128)
+QWEN_14B = Model("Qwen3 14B", 13_212_057_600, 1_556_249_600, 5_120 * 151_936, 163_840, 4 * 40 * 40 * 128)
+QWEN_30B = Model("Qwen3 30B-A3B", 29_896_998_912, 635_123_712, 2_048 * 151_936, 98_304, 4 * 48 * 32 * 128,
+                 experts=48 * 128 * 3 * 2_048 * 768)
+
+
+def sequences(weights: float, cache: int, bits: int = 16) -&gt; int:
+    return max(0, int((ROOM - weights) // (REQUEST * cache * bits / 16)))
+
+
+def main() -&gt; None:
+    listed = ", ".join(f"{k} {v:g}" for k, v in (FORMATS | BLOCKS).items())
+    print(f"бит на вес: {listed}; группа INT4: {GROUP}")
+    rows = {k: (QWEN_8B.weights(b), QWEN_8B.read(b)) for k, b in FORMATS.items()} | GGUF
+    for name, (weights, read) in rows.items():
+        full, half = (sequences(weights, QWEN_8B.cache, bits) for bits in (16, 8))
+        step, step8 = ((read + 3_350 * QWEN_8B.cache / k) / 1e9 for k in (1, 2))
+        print(f"{name}: веса {weights / GIB:.2f} ГиБ, остаток {(ROOM - weights) / GIB:.2f} ГиБ, "
+              f"последовательностей {full} и {half}, "
+              f"чтение за шаг {step:.2f} и {step8:.2f} ГБ")
+    for bits in (16, 8):
+        print(f"кэш {bits} бит: {REQUEST * QWEN_8B.cache * bits / 16 / GIB:.2f} ГиБ на запрос")
+
+    loads = [(m, label, rate) for m in (QWEN_8B, QWEN_14B, QWEN_30B)
+             for label, rate in (("FP8", FP8_RATE), ("INT4", FP16_RATE))]
+    for model, label, rate in loads:
+        weights = model.weights(FORMATS[label])
+        n = sequences(weights, model.cache)
+        prefill = model.prefill(3_200, rate)
+        line = f"{model.name} {label}: веса {weights / GIB:.1f} ГиБ, последовательностей {n}"
+        if n:
+            alone, shared = (BANDWIDTH / (model.read(FORMATS[label], k) + k * 3_350 * model.cache) for k in (1, n))
+            line += (f", prefill {prefill:.2f} с, {int(2 / prefill)} за 2 с, "
+                     f"decode {alone:.0f} и {shared:.0f} токенов/с")
+        print(line)
+    print(f"Qwen3 30B-A3B: BF16 {QWEN_30B.weights(16) / GIB:.1f} ГиБ, "
+          f"кэш {QWEN_30B.cache / 1024:.0f} КиБ на токен, "
+          f"после INT4 остаётся {(ROOM - QWEN_30B.weights(INT4)) / GIB:.2f} ГиБ, "
+          f"последовательностей с кэшем 8 бит: "
+          f"{sequences(QWEN_30B.weights(INT4), QWEN_30B.cache, 8)}")
+    seconds = (QWEN_30B.read(INT4, 15) + 15 * 3_350 * QWEN_30B.cache) / BANDWIDTH
+    print(f"ответ из 300 токенов при полной загрузке: {300 * seconds:.0f} с, "
+          f"запросов в работе: {ARRIVING * 300 * seconds:.1f}")
+    print("бит на параметр, весь файл: " + ", ".join(
+        f"{k} {size * 8 / (QWEN_8B.converted + QWEN_8B.kept):.2f}" for k, (size, _) in GGUF.items()))
+    q4, q8 = (3_350 * QWEN_8B.cache + GGUF[k][1] for k in ("Q4_K_M", "Q8_0"))
+    print(f"Q4_K_M и Q8_0: отношение файлов {GGUF['Q8_0'][0] / GGUF['Q4_K_M'][0]:.2f}, "
+          f"отношение чтения {q8 / q4:.2f}")
+    assert sequences(QWEN_8B.weights(8), QWEN_8B.cache) == 24          # ответ главы 2
+    assert sequences(QWEN_30B.weights(8), QWEN_30B.cache) == 0         # FP8 не помещается в карту
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="return bits + scale_bits / group">строка 13</span><p>Масштаб хранится рядом с весами, и его биты делятся на всю группу.</p></div>
+    <div><span class="at" data-anchor="return self.converted * bits / 8 + self.kept * 2">строка 39</span><p>Эмбеддинги, выходная матрица, нормировки и маршрутизатор экспертов остаются в 16 битах, то есть занимают по два байта на параметр.</p></div>
+    <div><span class="at" data-anchor="touched = 1 - (1 - 8 / 128)">строка 43</span><p>Один запрос читает веса 8 экспертов из 128. Чем больше запросов в батче, тем больше экспертов нужно прочитать за шаг.</p></div>
+    <div><span class="at" data-anchor="assert sequences(QWEN_8B.weights(8)">строка 99</span><p>Проверка связывает листинг с главой 2: для FP8 он обязан дать те же 24 запроса.</p></div>
+  </div>
+</figure>
+
+<h3 id="s-9-4"><span class="num">9.4</span>Рецепт квантизации</h3>
+
+<p>Рецепт записывает все решения, от которых зависят квантизованные веса. Инструмент llm-compressor читает его из файла YAML, применяет к исходной модели и сохраняет веса, которые загружает vLLM. Рецепт кандидата Helix задаёт метод GPTQ, схему W4A16 с симметричными группами по 128 весов и список исключённых слоёв.</p>
+
+<p>Поля рецепта соответствуют версии 0.16.0.<a class="src" data-source="llmcompressor-gptq" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/src/llmcompressor/modifiers/gptq/base.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, gptq/base.py</a> Симметричную квантизацию мы выбрали из-за сервера. Пример llm-compressor для этой же модели сообщает, что асимметричные веса для моделей с экспертами vLLM не поддерживает.<a class="src" data-source="llmcompressor-qwen3-moe" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/examples/awq/qwen3_moe_example.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, qwen3_moe_example.py</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">recipe.yaml</span></figcaption>
+  <pre><code># Qwen3 30B-A3B для узлов Helix: веса в четырёх битах, активации в 16.
+# llm-compressor 0.16.0
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets: ["Linear"]
+      # выходная матрица и маршрутизатор экспертов остаются в 16 битах
+      ignore: ["lm_head", "re:.*mlp.gate$"]
+      dampening_frac: 0.01
+      actorder: "weight"
+      config_groups:
+        group_0:
+          targets: ["Linear"]
+          weights:
+            num_bits: 4
+            type: "int"
+            symmetric: true
+            strategy: "group"
+            group_size: 128</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="GPTQModifier:">строка 5</span><p>Метод выбирают именем модификатора. GPTQ требует калибровочных примеров.</p></div>
+    <div><span class="at" data-anchor="ignore: [">строка 8</span><p>Префикс <code>re:</code> означает регулярное выражение. Оно находит маршрутизатор экспертов во всех слоях.</p></div>
+    <div><span class="at" data-anchor="actorder:">строка 10</span><p>GPTQ обрабатывает столбцы в порядке их важности. Порядок действует только во время квантизации и не замедляет сервер.</p></div>
+    <div><span class="at" data-anchor="group_size: 128">строка 19</span><p>Один масштаб на 128 весов даёт 4,125 бита на вес из расчёта раздела 9.3.</p></div>
+  </div>
+</figure>
+
+<h4>Какие слои не квантизуют</h4>
+
+<p>Выходная матрица (lm_head) превращает состояние последнего слоя в вероятности токенов. Её ошибка напрямую меняет эти вероятности, поэтому матрицу оставляют в 16 битах. Маршрутизатор экспертов (router, в файле весов он называется gate) решает, какие восемь экспертов обработают токен. Из-за ошибки в нём токен может попасть к другим экспертам, и авторы llm-compressor исключают его как чувствительный к квантизации.<a class="src" data-source="llmcompressor-moe" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/examples/quantizing_moe/qwen_example.py" target="_blank" rel="noreferrer">llm-compressor 0.16.0, quantizing_moe</a> Дополнительная память при этом невелика: во всех слоях маршрутизаторы содержат 12,6 млн параметров из 30,5 млрд.</p>
+
+<h4>Калибровочные данные</h4>
+
+<p>Калибровка (calibration) прогоняет через модель примеры текста и записывает активации, по которым метод выбирает масштабы и округление. Документация llm-compressor советует брать данные, похожие на рабочие запросы, и начинать со 128–256 примеров.<a class="src" data-source="llmcompressor-dataset" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/steps/choosing-dataset.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, choosing-dataset</a> Руководство vLLM предлагает 512 примеров по 2 048 токенов.<a class="src" data-source="vllm-int4" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/llm_compressor/int4/" target="_blank" rel="noreferrer">vLLM 0.36.0, INT4 W4A16</a> У модели с экспертами есть особенность: редкий эксперт может не получить ни одного токена. Поэтому llm-compressor по умолчанию направляет во время калибровки все токены ко всем экспертам.<a class="src" data-source="llmcompressor-oneshot" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/guides/entrypoints/oneshot.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, oneshot</a> Для весов FP8 с динамическими активациями калибровка не нужна.</p>
+
+<h4>Что записывают вместе с весами</h4>
+
+<p>Повторить квантизацию можно, только если известны все её входы. Рядом с весами хранят пять записей: ревизию и хеш исходных весов, файл рецепта, версии llm-compressor и compressed-tensors, набор калибровочных данных с его ревизией и начальным значением генератора, хеш полученных весов. Параметры квантизации llm-compressor сохраняет в config.json, а рецепт кладёт рядом. Остальное записывает тот, кто запускает работу. Как подтвердить происхождение весов подписью, описано в <a href="#s-16-3" data-secref="16.3">разделе 16.3</a>.</p>
+
+<h4>Готовые квантизованные веса</h4>
+
+<p>Квантизованные веса популярных моделей уже опубликованы. Для Qwen3 30B-A3B есть варианты FP8 и GPTQ в INT4 от авторов модели, NVFP4 от NVIDIA и W4A16 от Red Hat. Последний вариант получен с теми же основными параметрами, что в нашем рецепте, и занимает 16,7 ГБ.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a></p>
+
+<p>Готовые веса берут, когда известны исходная ревизия и рецепт, формат подходит карте, а сами исходные веса не дообучались. Собственная квантизация нужна для дообученной модели или когда готовый вариант не прошёл проверку на своих задачах. Helix начинает с готовых весов W4A16, а свой рецепт держит на случай отказа. Условия лицензии производных весов рассмотрены в <a href="#s-16-4" data-secref="16.4">разделе 16.4</a>. Проверка качества обязательна в обоих случаях.</p>
+
+<h3 id="s-9-5"><span class="num">9.5</span>Ворота качества</h3>
+
+<p>Ворота качества (quality gate) выпускают квантизованную модель, только если потеря качества укладывается в заранее заданный допуск. Общие способы оценки моделей описаны в <a href="https://fde.ragworld.org/#s-12-10" target="_blank" rel="noreferrer">разделе 12.10 книги Forward Deployed Engineering</a>. Здесь задача более узкая: выяснить, стала ли та же модель хуже после квантизации.</p>
+
+<h4>Почему одного показателя мало</h4>
+
+<p>Перплексия (perplexity) показывает, насколько уверенно модель предсказывает следующий токен обычного текста. Она может остаться почти прежней, когда способности модели уже пострадали. К такому выводу пришли авторы набора задач для сжатых моделей.<a class="src" data-source="compressed-truth" href="https://arxiv.org/abs/2310.01382" target="_blank" rel="noreferrer">Jaiswal et al., Compressing LLMs, 2023</a></p>
+
+<p>Среднее по публичным испытаниям тоже скрывает потери. Red Hat опубликовала результаты Qwen3 8B до и после перевода в INT4. Среднее по первому набору OpenLLM выросло с <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">64,21</data> до <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">64,64</data>. На более трудном испытании MMLU-Pro результат той же модели упал с <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">34,57</data> до <data data-kind="cited" data-ref="redhat-qwen3-8b-w4a16">25,71</data>.<a class="src" data-source="redhat-qwen3-8b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-8B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-8B-quantized.w4a16</a> У нашего кандидата на MMLU потеря невелика, с <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">77,67</data> до <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">76,11</data>, а на наборе рассуждений BBH результат снизился с <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">34,81</data> до <data data-kind="cited" data-ref="redhat-qwen3-30b-w4a16">28,12</data>.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a> Как эти числа отразятся на объяснениях брака, по ним сказать нельзя. Для этого нужны задачи самого завода.</p>
+
+<h4>Парное сравнение</h4>
+
+<p>Исходная и квантизованная модели решают одни и те же задачи. Для каждой задачи записывают, верен ли ответ каждой модели. О потере говорят только несовпавшие пары: задача проиграна, если исходная модель права, а кандидат ошибся, и выиграна в обратном случае. Точный критерий Макнемара проверяет, могло ли такое соотношение проигранных и выигранных задач возникнуть случайно.<a class="src" data-source="contingencytables" href="https://github.com/cran/contingencytables/blob/master/R/McNemar_exact_cond_test_paired_2x2.R" target="_blank" rel="noreferrer">Fagerland et al., contingencytables, McNemar</a></p>
+
+<p>Для выпуска этого критерия недостаточно. Если он не нашёл разницы, задач могло быть слишком мало. Поэтому мы рассчитываем доверительный интервал потери и сравниваем с допуском его верхнюю границу. В клинических испытаниях так доказывают, что новое лекарство не хуже прежнего (non-inferiority), и допуск там тоже фиксируют до начала испытания.<a class="src" data-source="ich-e9" href="https://www.ema.europa.eu/en/documents/scientific-guideline/ich-e-9-statistical-principles-clinical-trials-step-5_en.pdf" target="_blank" rel="noreferrer">ICH E9, раздел 3.3.2</a></p>
+
+<p>Ворота принимают одно из трёх решений. Кандидат проходит, если верхняя граница потери во всех категориях не выше допуска. Он отклоняется, если потеря доказана или если не подтверждена критичная категория. В остальных случаях добавляют задачи.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 284" role="img" aria-label="Кандидат проходит от рецепта через запуск, парные задачи и проверку хвостов к выпуску; любая проверка может его отклонить, и тогда составляют новый рецепт, а при нехватке данных добавляют задачи" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar9a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="14" y="92" width="148" height="60" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.8"/>
+  <text x="88" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Рецепт</text>
+  <text x="88" y="137" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">recipe.yaml</text>
+  <path d="M163,122 L189,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="190" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="264" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Запуск</text>
+  <text x="264" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">формат и память</text>
+  <path d="M339,122 L365,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="366" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="440" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Парные задачи</text>
+  <text x="440" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">по каждой категории</text>
+  <path d="M515,122 L541,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="542" y="92" width="148" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="616" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Хвосты</text>
+  <text x="616" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">повторы, длина, JSON</text>
+  <path d="M691,122 L717,122" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="718" y="92" width="148" height="60" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/>
+  <text x="792" y="118" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Выпуск</text>
+  <text x="792" y="137" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">части пользователей</text>
+  <path d="M264,153 L264,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <path d="M440,153 L440,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <path d="M616,153 L616,213" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <rect x="190" y="214" width="500" height="56" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.6"/>
+  <text x="440" y="238" text-anchor="middle" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Отклонить</text>
+  <text x="440" y="257" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">записать проверку, категорию и границу потери</text>
+  <path d="M189,242 L88,242 L88,153" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar9a)"/>
+  <text x="96" y="200" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">новый рецепт</text>
+  <path d="M478,91 L478,56 L402,56 L402,91" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ar9a)"/>
+  <text x="440" y="44" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">данных мало: добавить задачи</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Кандидат доходит до выпуска, только если прошёл все три проверки. Отказ любой из них возвращает работу к рецепту вместе с записанной причиной.</figcaption>
+</figure>
+
+<p>При запуске по журналу сервера проверяют, что он принял нужный формат и занял рассчитанную память. Выпуск на часть пользователей описан в <a href="#s-14-4" data-secref="14.4">разделе 14.4</a>.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">quality_gate.py</span></figcaption>
+  <pre><code>"""Ворота качества: парное сравнение исходной и квантизованной модели."""
+from dataclasses import dataclass
+from math import ceil, comb, sqrt
+from statistics import NormalDist
+
+Z95 = NormalDist().inv_cdf(0.95)                      # односторонняя граница 95 %
+
+
+@dataclass(frozen=True)
+class Paired:
+    category: str
+    tasks: int
+    lost: int                                         # исходная права, кандидат ошибся
+    gained: int                                       # кандидат прав, исходная ошиблась
+    margin: float                                     # наибольшая допустимая потеря, доля задач
+    critical: bool = False
+
+
+def loss_bounds(p: Paired) -&gt; tuple[float, float]:
+    """Интервал Вальда для парной разности с поправкой Бонетта и Прайса."""
+    n = p.tasks + 2
+    lost, gained = (p.lost + 1) / n, (p.gained + 1) / n
+    half = Z95 * sqrt((lost + gained - (lost - gained) ** 2) / n)
+    return lost - gained - half, lost - gained + half
+
+
+def mcnemar(lost: int, gained: int) -&gt; float:
+    """Точное двустороннее p: разделила бы так несовпавшие задачи честная монета?"""
+    n = lost + gained
+    return min(1.0, 2 * sum(comb(n, k) for k in range(min(lost, gained) + 1)) / 2**n)
+
+
+def decide(results: list[Paired]) -&gt; tuple[str, list[str]]:
+    verdict, reasons = "выпустить", []
+    for p in results:
+        low, high = loss_bounds(p)
+        if high &lt;= p.margin:
+            continue
+        if low &gt; 0 or p.critical:                     # потеря доказана или критичная категория не подтверждена
+            verdict = "отклонить"
+        elif verdict == "выпустить":
+            verdict = "добавить задачи"
+        reasons.append(f"{p.category}: потеря до {high:.1%}, допустимо {p.margin:.0%}")
+    return verdict, reasons
+
+
+def tasks_for_margin(margin: float, differing: float, power: float = 0.8) -&gt; int:
+    """Сколько задач подтвердят допуск, если настоящей потери нет."""
+    return ceil((Z95 + NormalDist().inv_cdf(power)) ** 2 * differing / margin**2)
+
+
+def power(tasks: int, lost: float, gained: float) -&gt; float:
+    """Вероятность, что критерий Макнемара обнаружит потерю на уровне 5 %."""
+    total, differing = 0.0, lost + gained
+    for n in range(tasks + 1):
+        p_n = comb(tasks, n) * differing**n * (1 - differing) ** (tasks - n)
+        if p_n &lt; 1e-12:
+            continue
+        for k in range(n // 2 + 1):                   # k задач выиграно, n - k проиграно
+            if mcnemar(n - k, k) &gt; 0.05:
+                break
+            total += p_n * comb(n, k) * (gained / differing) ** k * (lost / differing) ** (n - k)
+    return total
+
+
+# Числа придуманы, чтобы показать решение ворот
+EXAMPLE = [Paired("причина брака", 600, 27, 24, 0.03),
+           Paired("длинный журнал контроля", 300, 19, 6, 0.03),
+           Paired("структурированный ответ", 300, 4, 5, 0.03),
+           Paired("безопасность под давлением", 300, 2, 1, 0.02, critical=True)]
+
+if __name__ == "__main__":
+    pooled = Paired("все задачи", sum(p.tasks for p in EXAMPLE), sum(p.lost for p in EXAMPLE),
+                    sum(p.gained for p in EXAMPLE), 0.03)
+    for p in (pooled, *EXAMPLE):
+        low, high = loss_bounds(p)
+        print(f"{p.category}: {p.tasks} задач, {p.lost} / {p.gained}, потеря {(p.lost - p.gained) / p.tasks:.1%}, "
+              f"от {low:.1%} до {high:.1%}, p = {mcnemar(p.lost, p.gained):.3f}")
+    for name, results in (("только среднее", [pooled]), ("по категориям", EXAMPLE)):
+        verdict, reasons = decide(results)
+        print(f"{name}: {verdict}", *reasons, sep="; ")
+    for margin in (0.01, 0.02, 0.03, 0.05):
+        print(f"допуск {margin:.0%}: " + ", ".join(
+            f"{tasks_for_margin(margin, d)} задач ({d:.0%})" for d in (0.05, 0.10, 0.20)))
+    print(f"ни одной несовпавшей задачи из 100: потеря до {loss_bounds(Paired('', 100, 0, 0, 0))[1]:.1%}, "
+          f"из 200: {loss_bounds(Paired('', 200, 0, 0, 0))[1]:.1%}")
+    for loss in (0.03, 0.05, 0.08, 0.10):             # не совпадают 10 % задач
+        found = [f"{power(n, 0.05 + loss / 2, 0.05 - loss / 2):.0%}" for n in (200, 600)]
+        print(f"настоящая потеря {loss:.0%}: обнаружат 200 задач в {found[0]}, "
+              f"обнаружат 600 задач в {found[1]} случаев")
+    even = loss_bounds(Paired("", 200, 10, 10, 0))
+    print(f"200 задач, 10 проиграно и 10 выиграно: {even[0]:.1%} … {even[1]:.1%}")
+    assert decide([pooled])[0] == "выпустить" and decide(EXAMPLE)[0] == "отклонить"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="lost, gained = (p.lost + 1) / n">строка 22</span><p>Поправка добавляет по одной проигранной и выигранной задаче. Без этой поправки интервал при полном совпадении ответов имел бы нулевую ширину.</p></div>
+    <div><span class="at" data-anchor="return min(1.0, 2 * sum(comb">строка 30</span><p>Критерий Макнемара смотрит только на несовпавшие задачи и сравнивает их деление с бросками честной монеты.</p></div>
+    <div><span class="at" data-anchor="if low &gt; 0 or p.critical:">строка 39</span><p>Критичная категория отклоняет кандидата, даже если потеря не доказана: здесь нужно подтверждение, что её нет.</p></div>
+    <div><span class="at" data-anchor="assert decide([pooled])[0]">строка 93</span><p>Одни и те же ответы проходят проверку по среднему и не проходят по категориям.</p></div>
+  </div>
+</figure>
+
+<p>Интервал рассчитан по формуле Вальда с поправкой Бонетта и Прайса. Мы берём одностороннюю границу с доверием 95 %, потому что проверяем только ухудшение.<a class="src" data-source="contingencytables-bp" href="https://github.com/cran/contingencytables/blob/master/R/Wald_CI_BonettPrice_paired_2x2.R" target="_blank" rel="noreferrer">Fagerland et al., contingencytables, Bonett–Price</a> Категории, числа задач и допуски в примере придуманы, чтобы показать работу ворот. Рядом с категорией указан её размер. Второй столбец содержит проигранные и выигранные задачи, третий содержит верхнюю границу потери.</p>
+
+<div class="tw" data-kind="computed" data-ref="quality_gate"><table>
+<thead><tr><th>Категория</th><th>Задачи</th><th>Граница</th><th>Допуск</th><th>Решение</th></tr></thead>
+<tbody>
+<tr><th scope="row">все 1 500 задач вместе</th><td>52 / 36</td><td>2,1 %</td><td>3 %</td><td>проходит</td></tr>
+<tr><th scope="row">причина брака, 600</th><td>27 / 24</td><td>2,5 %</td><td>3 %</td><td>проходит</td></tr>
+<tr><th scope="row">длинный журнал контроля, 300</th><td>19 / 6</td><td>7,1 %</td><td>3 %</td><td>откло&shy;нить</td></tr>
+<tr><th scope="row">структурированный ответ, 300</th><td>4 / 5</td><td>1,5 %</td><td>3 %</td><td>проходит</td></tr>
+<tr><th scope="row">безопасность под давлением, 300</th><td>2 / 1</td><td>1,5 %</td><td>2 %</td><td>проходит</td></tr>
+</tbody></table></div>
+
+<p>Среднее пропустило бы кандидата. По категориям видно, что на длинных журналах модель проиграла 19 задач и выиграла 6, и потеря доказана. Для безопасности допуск строже, потому что неверный совет о работе с узлом под давлением опасен для оператора. Допуски выбирает заказчик вместе с технологами завода до запуска проверки.</p>
+
+<h4>Сколько задач нужно</h4>
+
+<p>Число задач зависит от допуска и от доли несовпавших ответов. Таблица показывает, сколько задач подтвердят допуск с вероятностью 80 %, если на самом деле потери нет. Столбцы соответствуют доле несовпавших ответов.</p>
+
+<div class="tw" data-kind="computed" data-ref="quality_gate"><table>
+<thead><tr><th>Допуск</th><th>5 %</th><th>10 %</th><th>20 %</th></tr></thead>
+<tbody>
+<tr><th scope="row">1 %</th><td>3 092</td><td>6 183</td><td>12 366</td></tr>
+<tr><th scope="row">2 %</th><td>773</td><td>1 546</td><td>3 092</td></tr>
+<tr><th scope="row">3 %</th><td>344</td><td>687</td><td>1 374</td></tr>
+<tr><th scope="row">5 %</th><td>124</td><td>248</td><td>495</td></tr>
+</tbody></table></div>
+
+<p>Вдвое более строгий допуск требует вчетверо больше задач. Поэтому строгий допуск назначают немногим категориям, а долю несовпадений оценивают на пробных 100 задачах. Даже полное совпадение ответов на <data data-kind="computed" data-ref="quality_gate">100</data> задачах доказывает лишь, что потеря не превышает <data data-kind="computed" data-ref="quality_gate">2,3 %</data>.</p>
+
+<h4>Условия сравнения</h4>
+
+<p>Обе модели получают одинаковый шаблон запроса, одинаковые параметры выбора токена и одинаковый предел длины ответа на одной версии сервера. Мы задаём температуру 0, чтобы случайный выбор токенов не добавлял несовпадений. Затем исходную модель прогоняют второй раз и сравнивают саму с собой. Доля несовпадений в этом прогоне показывает, какая часть разницы возникает без квантизации. Исходная Qwen3 30B-A3B занимает <data data-kind="computed" data-ref="format_memory">56,9 ГиБ</data>, поэтому сравнение проводят в центральном парке: на заводской узел эта модель не помещается.</p>
+
+<h4>Проверка редких ошибок в ответах</h4>
+
+<p>Редкие сбои не видны в доле верных ответов, поэтому их проверяют отдельно.</p>
+
+<ul>
+<li><b>Повторы.</b> Авторы QaRL обучали модель с подкреплением и порождали для этого длинные ответы квантизованной моделью. В таких ответах часто появлялись повторяющиеся бессвязные токены.<a class="src" data-source="qarl" href="https://arxiv.org/abs/2604.07853" target="_blank" rel="noreferrer">QaRL, 2026</a> Считают ответы, которые достигли предела длины, и ответы с повторяющимися фрагментами.</li>
+<li><b>Длинный контекст.</b> На задачах с длинным входом и длинным ответом восьмибитная квантизация в среднем снижала результат на <data data-kind="cited" data-ref="quant-long-context">0,8 %</data>, а у одного из четырёхбитных методов потеря доходила до <data data-kind="cited" data-ref="quant-long-context">59 %</data>.<a class="src" data-source="quant-long-context" href="https://arxiv.org/abs/2505.20276" target="_blank" rel="noreferrer">Does quantization affect long-context tasks, 2025</a> Поэтому самые длинные запросы завода выделяют в свою категорию.</li>
+<li><b>Структурированный ответ.</b> Проверяют, что ответ разбирается как JSON и содержит все поля. В испытании агентов четырёхбитные модели потеряли на вызове инструментов <data data-kind="cited" data-ref="acbench">1–3 %</data>, а на прикладных задачах <data data-kind="cited" data-ref="acbench">10–15 %</data>.<a class="src" data-source="acbench" href="https://arxiv.org/abs/2505.19433" target="_blank" rel="noreferrer">ACBench, 2025</a></li>
+</ul>
+
+<h4>Рецепт, который проходит ворота</h4>
+
+<p>Решение ворот относится к одному кандидату, то есть к одному рецепту и одной ревизии исходных весов. Если рецепт изменился, все проверки повторяют. Поэтому рядом с файлом <code>recipe.yaml</code> хранят результаты по каждой задаче, допуски и решение.</p>
+
+<h3 id="s-9-6"><span class="num">9.6</span>Упражнение: Q4_K_M и Q8_0</h3>
+
+<p>Опыт покажет, сколько скорости и памяти даёт переход с Q8_0 на Q4_K_M и видна ли при этом потеря качества на 200 задачах. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Для опыта достаточно ноутбука, модели Qwen3 8B и программы llama.cpp, мы описываем сборку b13793.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, сборка b13793</a> Размеры файлов равны 5,03 и 8,71 ГБ, это те же файлы, что в <a href="#s-2-6" data-secref="2.6">разделе 2.6</a>. Оставьте кэш в обоих случаях 16-битным.</p>
+
+<p>Измерьте скорость decode программой llama-bench при трёх длинах контекста, по нескольку повторов в случайном порядке. Память возьмите из журнала загрузки. Для проверки качества напишите программу, которая создаёт 200 протоколов контроля с известной причиной брака. Модель должна назвать код причины и вернуть его в JSON. Установите температуру 0, а эталоном в парном сравнении возьмите Q8_0.</p>
+
+<p>Скорость предсказывает объём чтения. Предел decode для ноутбука с Apple M3 Max равен <data data-kind="cited" data-ref="apple-m3-max">400 ГБ/с</data>, делённым на байты весов и кэша, которые читаются за шаг. Расчёт выполнен в <a href="#s-1-4" data-secref="1.4">разделе 1.4</a>.</p>
+
+<div class="tw" data-kind="computed" data-ref="ch-1/decode_bound"><table>
+<thead><tr><th>Токенов в кэше</th><th>Q8_0</th><th>Q4_K_M</th></tr></thead>
+<tbody>
+<tr><th scope="row">1 024</th><td>48,8 токенов/с</td><td>82,9 токенов/с</td></tr>
+<tr><th scope="row">8 192</th><td>43,2 токенов/с</td><td>68,0 токенов/с</td></tr>
+<tr><th scope="row">32 000</th><td>31,3 токенов/с</td><td>42,6 токенов/с</td></tr>
+</tbody></table></div>
+
+<p>С ростом кэша преимущество Q4_K_M сокращается с 1,7 до 1,4 раза, потому что одинаковый 16-битный кэш занимает всё большую часть чтения. С результатом опыта сравнивают именно эти отношения. Сами скорости окажутся ниже пределов.</p>
+
+<p>Двухсот задач достаточно, чтобы заметить большую потерю, и недостаточно, чтобы исключить небольшую. Предположим, что не совпадают 10 % ответов. Тогда критерий Макнемара обнаружит потерю в 8 % с вероятностью <data data-kind="computed" data-ref="quality_gate">96 %</data>, потерю в 5 % с вероятностью <data data-kind="computed" data-ref="quality_gate">54 %</data>, а потерю в 3 % с вероятностью <data data-kind="computed" data-ref="quality_gate">20 %</data>. Если проигранных и выигранных задач окажется по десять, интервал потери составит от −3,8 до <data data-kind="computed" data-ref="quality_gate">3,8 %</data>.</p>
+
+<p>Результат читают в три шага. Сначала сравнивают занятую память с размерами файлов. Затем проверяют отношения скоростей. Если на длинном контексте преимущество Q4_K_M не сократилось, время шага определяет не чтение памяти, и причину ищут в вычислениях. После этого смотрят на интервал потери. Если он целиком выше нуля, потеря есть. Если он включает ноль, опыт показывает лишь, какую потерю можно исключить. О потерях самого Q8_0 опыт не говорит, потому что исходная 16-битная модель в нём не участвует.</p>
+
+<h3 id="s-9-7" data-level="3"><span class="num">9.7</span>Вглубь: выбросы, группы и калибровка</h3>
+
+<h4 data-level="3">Ошибка группы зависит от её наибольшего значения</h4>
+<p data-level="3">Четырёхбитная симметричная квантизация делит наибольшее значение группы на семь шагов. Каждый вес округляется до ближайшего уровня, поэтому его ошибка не превышает половины шага. От величины самого веса этот предел не зависит, и мелкие веса теряют большую долю своего значения.</p>
+<p data-level="3">Таблица показывает группу, в которой 127 обычных весов имеют стандартное отклонение 0,02, а последний задаёт масштаб.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="quantise_weights"><table>
+<thead><tr><th>Наибольшее значение</th><th>Шаг</th><th>Ошибка остальных</th></tr></thead>
+<tbody>
+<tr><th scope="row">0,05</th><td>0,0071</td><td>10 %</td></tr>
+<tr><th scope="row">0,1</th><td>0,0143</td><td>18 %</td></tr>
+<tr><th scope="row">0,2</th><td>0,0286</td><td>37 %</td></tr>
+<tr><th scope="row">0,4</th><td>0,0571</td><td>70 %</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Ошибка соседей растёт почти пропорционально выбросу. Уменьшить её можно тремя способами: взять группу меньше, обрезать выброс или увеличить число бит. Обрезка искажает само большое значение, поэтому модули MSE (mean squared error, средний квадрат ошибки) в llm-compressor перебирают несколько масштабов и берут тот, при котором общая ошибка меньше. Модули MinMax ничего не обрезают и определяют масштаб по наименьшему и наибольшему значениям. Для весов в FP8 по умолчанию работает модуль MinMax.<a class="src" data-source="llmcompressor-observers" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/guides/observers.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, observers</a></p>
+
+<h4 data-level="3">Выбросы в активациях</h4>
+<p data-level="3">Веса распределены сравнительно ровно, а в активациях больших моделей встречаются каналы, значения которых примерно в <data data-kind="cited" data-ref="smoothquant">100</data> раз больше остальных.<a class="src" data-source="smoothquant" href="https://arxiv.org/abs/2211.10438" target="_blank" rel="noreferrer">Xiao et al., SmoothQuant, 2022</a> При одном масштабе на тензор обычным каналам достаётся несколько уровней. Метод LLM.int8() выделяет такие каналы и считает их в 16 битах, а более <data data-kind="cited" data-ref="llm-int8">99,9 %</data> значений умножает в восьми.<a class="src" data-source="llm-int8" href="https://arxiv.org/abs/2208.07339" target="_blank" rel="noreferrer">Dettmers et al., LLM.int8(), 2022</a> SmoothQuant вместо этого сглаживает активации заранее.</p>
+<p data-level="3">Схема W4A16 обходит эту трудность, потому что активации в ней не квантизуются. Восьмибитный кэш возвращает её: ключи и значения тоже вычисляются во время работы, и один масштаб на тензор страдает от выбросов так же. Поэтому для кэша нужна калибровка.</p>
+
+<h4 data-level="3">Какими должны быть калибровочные данные</h4>
+<p data-level="3">Калибровочные примеры должны вызывать те же активации, что и рабочие запросы. Для Helix это журналы контроля и вопросы операторов на их рабочих языках, оформленные тем же шаблоном диалога, вместе с ответами модели. Длина примеров должна доходить до рабочей. Задачи из ворот качества в калибровку не включают, иначе проверка окажется завышенной.</p>
+<p data-level="3">Влияние выбора калибровочных данных обычно невелико. На моделях Llama 2, Llama 3, Command-R и Mistral выбор калибровочного набора менял результат мало, а старая модель OPT реагировала на него сильно.<a class="src" data-source="outliers-calibration" href="https://arxiv.org/abs/2405.20835" target="_blank" rel="noreferrer">Outliers and Calibration Sets, 2024</a> В опыте с Qwen3 8B в репозитории llm-compressor смена английских примеров на арабские сдвинула точность на арабском испытании не больше чем на <data data-kind="cited" data-ref="llmcompressor-arabic">0,37</data> пункта. Другая случайная выборка тех же английских данных сдвинула её на <data data-kind="cited" data-ref="llmcompressor-arabic">0,94</data> пункта.<a class="src" data-source="llmcompressor-arabic" href="https://github.com/vllm-project/llm-compressor/blob/0.16.0/docs/research/w4a16-nvfp4-arabic-calibration-qwen3-mahmoudzahran01.md" target="_blank" rel="noreferrer">llm-compressor 0.16.0, Arabic calibration</a> Отсюда следует практическое правило: два рецепта сравнивают не менее чем на двух калибровочных выборках каждый, а решение о выпуске оставляют за воротами качества.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Почему на карте L4 четырёхбитные веса ускоряют decode одного запроса, но замедляют prefill по сравнению с FP8?</summary>
+<div class="ans"><p>Скорость decode ограничена чтением памяти, а четырёхбитные веса занимают меньше байт. Скорость prefill ограничена вычислениями. С такими весами vLLM по умолчанию использует 16-битные активации, а в FP16 карта L4 выполняет вдвое меньше операций в секунду, чем в FP8.</p></div>
+</details>
+<details>
+<summary>Критерий Макнемара дал p = 0,4 на 150 задачах. Можно ли выпускать модель?</summary>
+<div class="ans"><p>По одному этому числу нельзя. Критерий не нашёл разницы, но задач могло быть слишком мало, чтобы её заметить. Нужно рассчитать верхнюю границу потери и сравнить её с допуском. Если граница выше допуска, добавляют задачи.</p></div>
+</details>
+<details>
+<summary>Нужно вдвое больше одновременных запросов к Qwen3 8B на той же карте. Что изменить в первую очередь?</summary>
+<div class="ans"><p>Сначала меняют формат кэша. Восьмибитный кэш увеличивает число запросов с 24 до 48, а перевод весов в INT4 только до 30. Перед выпуском новую конфигурацию проверяют воротами качества, и отдельной категорией в них входят длинные запросы.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Ошибка квантизации определяется наибольшим значением среди весов с общим масштабом. Поэтому четырёхбитные форматы делят веса на группы.</li>
+<li>Формат весов сокращает память и чтение за шаг decode. Кэш он не меняет, а prefill на поколении Ada четырёхбитные веса не ускоряют.</li>
+<li>Для карты Helix кандидатом стала Qwen3 30B-A3B в INT4: по расчёту она оставляет место для 15 запросов средней длины.</li>
+<li>Рецепт хранят вместе с ревизией исходных весов, версиями инструментов и калибровочным набором. Выходную матрицу и маршрутизатор экспертов оставляют в 16 битах.</li>
+<li>Модель выпускают, когда верхняя граница потери укладывается в допуск в каждой категории. Среднее скрывает потерю в отдельной категории.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-2-5" data-secref="2.5">Раздел 2.5: сколько последовательностей помещается в карту</a>
+<a href="#s-4-7" data-secref="4.7">Раздел 4.7: форматы чисел и поколения карт</a>
+<a href="#s-14-4" data-secref="14.4">Раздел 14.4: выпуск на часть пользователей</a>
+<a href="#s-16-3" data-secref="16.3">Раздел 16.3: происхождение весов и подписи</a>
+</p>
+</div>
+</section>

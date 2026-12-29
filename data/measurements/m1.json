@@ -1,0 +1,614 @@
+{
+ "id": "m1",
+ "date": "2026-12-29",
+ "accelerator": "Apple M3 Max, 40 GPU cores, 48 GiB unified memory",
+ "os": "macOS 26.7.2",
+ "title": {
+  "ru": "Память модели и KV-кэша при пяти длинах контекста",
+  "en": "Memory of the model and of the KV cache at five context lengths"
+ },
+ "model": [
+  {
+   "name": "Qwen3 8B",
+   "file": "Qwen3-8B-Q4_K_M.gguf",
+   "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+  },
+  {
+   "name": "Qwen3 8B",
+   "file": "Qwen3-8B-Q8_0.gguf",
+   "sha256": "408b955510e196121c1c375201744783b5c9a43c7956d73fc78df54c66e883d6"
+  }
+ ],
+ "server": {
+  "name": "llama.cpp",
+  "version": "b13793"
+ },
+ "config": "llama-bench -m <model> -p 0 -n 64 -d <tokens in the cache> -r 3 -ngl -1 -fa auto -ctk f16 -ctv f16 -b 2048 -ub 512; prefill: -p 2048 -n 0 -d 0",
+ "load_profile": {
+  "ru": "одна последовательность, 64 порождаемых токена после заполнения кэша, три повтора; prefill 2048 токенов в пустой кэш",
+  "en": "one sequence, 64 generated tokens after the cache is filled, three repetitions; prefill of 2,048 tokens into an empty cache"
+ },
+ "script": "tools/measure/m1_memory.py",
+ "raw": {
+  "q4": [
+   {
+    "prompt": 2048,
+    "generated": 0,
+    "depth": 0,
+    "n_ctx": 2048,
+    "tokens_per_second": [
+     715.579,
+     725.723,
+     697.873
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      288.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      42.02
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:01:12Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 1024,
+    "n_ctx": 1280,
+    "tokens_per_second": [
+     61.865,
+     59.5546,
+     58.8546
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      180.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      41.27
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:01:25Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 4096,
+    "n_ctx": 4352,
+    "tokens_per_second": [
+     56.738,
+     56.8395,
+     57.5717
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      612.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      44.27
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:01:30Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 8192,
+    "n_ctx": 8448,
+    "tokens_per_second": [
+     52.5983,
+     52.7214,
+     51.9319
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      1188.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      48.27
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:01:41Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 16384,
+    "n_ctx": 16640,
+    "tokens_per_second": [
+     20.8215,
+     19.8336,
+     20.4014
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      2340.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      56.27
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:02:03Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 32000,
+    "n_ctx": 32256,
+    "tokens_per_second": [
+     16.8901,
+     16.5209,
+     15.874
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      333.84
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      486.87
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      3968.47
+     ],
+     [
+      "MTL0",
+      "KV",
+      4536.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      71.52
+     ]
+    ],
+    "model_bytes": 5021827072,
+    "started": "2026-12-29T10:03:03Z"
+   }
+  ],
+  "q8": [
+   {
+    "prompt": 2048,
+    "generated": 0,
+    "depth": 0,
+    "n_ctx": 2048,
+    "tokens_per_second": [
+     416.377,
+     416.413,
+     425.383
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      288.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      42.02
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:06:58Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 1024,
+    "n_ctx": 1280,
+    "tokens_per_second": [
+     26.5459,
+     26.4035,
+     26.7605
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      180.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      41.27
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:07:19Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 4096,
+    "n_ctx": 4352,
+    "tokens_per_second": [
+     26.6536,
+     26.4892,
+     26.7579
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      612.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      44.27
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:07:29Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 8192,
+    "n_ctx": 8448,
+    "tokens_per_second": [
+     24.2922,
+     23.5542,
+     24.0587
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      1188.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      48.27
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:07:46Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 16384,
+    "n_ctx": 16640,
+    "tokens_per_second": [
+     20.7559,
+     20.814,
+     20.2566
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      2340.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      56.27
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:08:14Z"
+   },
+   {
+    "prompt": 0,
+    "generated": 64,
+    "depth": 32000,
+    "n_ctx": 32256,
+    "tokens_per_second": [
+     14.1187,
+     13.8446,
+     14.7294
+    ],
+    "buffers_mib": [
+     [
+      "CPU_Mapped",
+      "model",
+      630.59
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      630.61
+     ],
+     [
+      "MTL0_Mapped",
+      "model",
+      7039.16
+     ],
+     [
+      "MTL0",
+      "KV",
+      4536.0
+     ],
+     [
+      "MTL0",
+      "compute",
+      304.75
+     ],
+     [
+      "CPU",
+      "compute",
+      71.52
+     ]
+    ],
+    "model_bytes": 8703561728,
+    "started": "2026-12-29T10:09:16Z"
+   }
+  ]
+ },
+ "results": {
+  "q4-1024-n-ctx": 1280,
+  "q4-1024-kv-mib": 180.0,
+  "q4-1024-compute-mib": 346.0,
+  "q4-weights-mib": 4789.2,
+  "q4-model-gb": 5.02,
+  "q4-4096-n-ctx": 4352,
+  "q4-4096-kv-mib": 612.0,
+  "q4-4096-compute-mib": 349.0,
+  "q4-8192-n-ctx": 8448,
+  "q4-8192-kv-mib": 1188.0,
+  "q4-8192-compute-mib": 353.0,
+  "q4-16384-n-ctx": 16640,
+  "q4-16384-kv-mib": 2340.0,
+  "q4-16384-compute-mib": 361.0,
+  "q4-32000-n-ctx": 32256,
+  "q4-32000-kv-mib": 4536.0,
+  "q4-32000-compute-mib": 376.3,
+  "q8-1024-n-ctx": 1280,
+  "q8-1024-kv-mib": 180.0,
+  "q8-1024-compute-mib": 346.0,
+  "q8-weights-mib": 8300.4,
+  "q8-model-gb": 8.7,
+  "q8-4096-n-ctx": 4352,
+  "q8-4096-kv-mib": 612.0,
+  "q8-4096-compute-mib": 349.0,
+  "q8-8192-n-ctx": 8448,
+  "q8-8192-kv-mib": 1188.0,
+  "q8-8192-compute-mib": 353.0,
+  "q8-16384-n-ctx": 16640,
+  "q8-16384-kv-mib": 2340.0,
+  "q8-16384-compute-mib": 361.0,
+  "q8-32000-n-ctx": 32256,
+  "q8-32000-kv-mib": 4536.0,
+  "q8-32000-compute-mib": 376.3
+ }
+}

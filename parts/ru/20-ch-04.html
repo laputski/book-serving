@@ -1,0 +1,640 @@
+<!-- ────────────────────────── ГЛАВА 4 ────────────────────────── -->
+<section class="chapter" id="ch-4">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава четвёртая</p>
+    <span class="strata" role="img" aria-label="Слои E и G: ускорители и сеть, стоимость">
+      <i></i><i></i><i></i><i></i><i data-s="E"></i><i></i><i data-s="G"></i>
+    </span>
+  </div>
+  <h2 id="s-4"><span class="num">4</span>Ускорители и их подбор под нагрузку</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>прочитать описание ускорителя и привести числа разных производителей к одному виду;</li>
+<li>определить, что ограничивает карту при заданной нагрузке: вычисления, скорость памяти или её объём;</li>
+<li>рассчитать, сколько карт нужно для известного потока запросов;</li>
+<li>составить бюджет мощности шкафа с учётом узла, потерь и запаса;</li>
+<li>проверить по документации, поддерживает ли сервер модели выбранную карту и формат весов.</li>
+</ul>
+</div>
+
+<h3 id="s-4-1"><span class="num">4.1</span>Задача: шкаф на 1,5 кВт</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Досье CF6 · Helix Manufacturing</a></span>
+  <span class="tag">2 карты по 24 ГиБ</span>
+  <span class="tag">шкаф на 1,5 кВт</span>
+  <span class="tag">48 000 обращений в сутки</span>
+  <span>производитель гидравлических узлов</span>
+</div>
+
+<p>Компании Helix нужны карты для двух мест. На трёх изолированных заводах узел с двумя картами по 24 ГиБ стоит в шкафу, которому отведено <data data-kind="required" data-ref="CF6">1,5 кВт</data>. Остальные одиннадцать заводов отправляют <data data-kind="required" data-ref="CF6">48 000 обращений в сутки</data> в центральный парк моделей. В обоих местах работает Qwen3 8B с весами FP8 (восьмибитный формат с плавающей точкой), средний запрос содержит 3 200 токенов, а ответ — 300 токенов. Первый токен должен появиться быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data> в 95 % случаев.</p>
+
+<p>Для расчёта суточное число обращений нужно перевести в частоту запросов. Мы принимаем, что все обращения приходят за восемь рабочих часов. Тогда центральный парк получает <data data-kind="computed" data-ref="workload_fit">1,67 запроса/с</data>, то есть <data data-kind="computed" data-ref="workload_fit">0,15 запроса/с</data> на один завод. Для изолированного завода мы берём ту же частоту. Это допущение проверяют по журналу обращений, потому что в начале смены запросов может быть в несколько раз больше.</p>
+
+<p>Карта подходит, если она проходит пять проверок. Модель и кэш помещаются в память. Скорости вычислений хватает для prefill, а пропускной способности памяти — для decode. Мощность и охлаждение соответствуют шкафу. Сервер модели поддерживает карту вместе с форматом весов. Первые три проверки используют формулы <a href="#s-1-4" data-secref="1.4">раздела 1.4</a> и <a href="#s-2-5" data-secref="2.5">раздела 2.5</a>.</p>
+
+<h3 id="s-4-2"><span class="num">4.2</span>Устройство ускорителя: вычисления, память, каналы</h3>
+
+<dl class="def">
+<dt>Вычислительные блоки <span class="en">(compute units)</span></dt>
+<dd>Части кристалла, которые перемножают матрицы. Их общую скорость производитель указывает в операциях в секунду отдельно для каждого числового формата.</dd>
+<dt>Кэш на кристалле <span class="en">(on-chip cache)</span></dt>
+<dd>Небольшая память рядом с вычислительными блоками. Она вмещает десятки или сотни мегабайт, поэтому веса модели приходится читать из памяти карты на каждом шаге.</dd>
+<dt>Память карты <span class="en">(device memory)</span></dt>
+<dd>Память, в которой находятся веса и KV-кэш (ключи и значения прежних токенов). Ускорители используют два её вида. HBM (high-bandwidth memory, память с высокой пропускной способностью) размещена в одном корпусе с кристаллом. GDDR (graphics double data rate, видеопамять с удвоенной скоростью передачи) состоит из отдельных микросхем на плате и обычно работает медленнее.</dd>
+<dt>Каналы <span class="en">(links)</span></dt>
+<dd>Соединения карты с другими картами, с памятью узла и с сетью. Через шину PCIe карта получает веса при запуске, а быстрые соединения между картами нужны, когда одна модель занимает несколько карт.</dd>
+</dl>
+
+<p>Чем дальше данные от вычислительных блоков, тем медленнее они поступают. Диаграмма построена для узла с восемью картами AMD MI300X, процессором EPYC 9455 и сетевым адаптером ConnectX-7. Такой набор составили мы, а числа взяты из документов производителей.<a class="src" data-source="amd-cdna3" href="https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/white-papers/amd-cdna-3-white-paper.pdf" target="_blank" rel="noreferrer">AMD CDNA 3, описание архитектуры</a><a class="src" data-source="amd-epyc-9455" href="https://www.amd.com/en/products/processors/server/epyc/9005-series/amd-epyc-9455.html" target="_blank" rel="noreferrer">AMD EPYC 9455</a><a class="src" data-source="nvidia-connectx7" href="https://docs.nvidia.com/networking/display/connectx7vpi/introduction" target="_blank" rel="noreferrer">NVIDIA ConnectX-7</a> Для этой карты AMD публикует и пропускную способность кэша на кристалле, которую NVIDIA для L4 не приводит. Для соединения карт и шины PCIe указана сумма обоих направлений, для сетевого адаптера одно направление.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="cited" data-ref="amd-cdna3 amd-epyc-9455 nvidia-h200 nvidia-connectx7 nvidia-l4 nvidia-l4-page">
+<svg viewBox="0 0 880 368" role="img" aria-label="Шесть уровней памяти и каналов узла с картами MI300X от быстрого к медленному: кэш на кристалле 17,2 ТБ/с, память карты 5,3 ТБ/с, связь между картами 896 ГБ/с, память узла 614 ГБ/с, шина PCIe 128 ГБ/с, сетевой адаптер 50 ГБ/с; справа те же уровни у NVIDIA L4" xmlns="http://www.w3.org/2000/svg">
+  <text x="330" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">узел с AMD MI300X, полосы в масштабе</text>
+  <text x="730" y="30" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">NVIDIA L4</text>
+  <rect x="24" y="52" width="826" height="96" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="38" y="104" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">в карте</text>
+  <rect x="24" y="156" width="826" height="148" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="38" y="234" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">в узле</text>
+  <rect x="24" y="312" width="826" height="44" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="38" y="338" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">сеть</text>
+  <text x="140" y="73" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Кэш на кристалле</text>
+  <text x="140" y="89" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">256 МБ</text>
+  <rect x="330" y="64" width="300.0" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="638" y="80" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">17,2 ТБ/с</text>
+  <text x="730" y="80" font-family="Inter,sans-serif" font-size="11" fill="currentColor">48 МиБ, не указана</text>
+  <text x="140" y="125" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Память карты HBM3</text>
+  <text x="140" y="141" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">192 ГБ</text>
+  <rect x="330" y="116" width="92.4" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="430.442" y="132" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">5,3 ТБ/с</text>
+  <text x="730" y="132" font-family="Inter,sans-serif" font-size="11" fill="currentColor">300 ГБ/с</text>
+  <text x="140" y="177" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Связь между картами</text>
+  <text x="140" y="193" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">8 карт в узле</text>
+  <rect x="330" y="168" width="15.6" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="353.628" y="184" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">896 ГБ/с</text>
+  <text x="730" y="184" font-family="Inter,sans-serif" font-size="11" fill="currentColor">нет</text>
+  <text x="140" y="229" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Память узла DDR5</text>
+  <text x="140" y="245" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">на процессор</text>
+  <rect x="330" y="220" width="10.7" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="348.709" y="236" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">614 ГБ/с</text>
+  <text x="730" y="236" font-family="Inter,sans-serif" font-size="11" fill="currentColor">зависит от узла</text>
+  <text x="140" y="281" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Шина PCIe 5.0 x16</text>
+  <text x="140" y="297" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">карта и узел</text>
+  <rect x="330" y="272" width="2.2" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="340.233" y="288" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">128 ГБ/с</text>
+  <text x="730" y="288" font-family="Inter,sans-serif" font-size="11" fill="currentColor">64 ГБ/с</text>
+  <text x="140" y="333" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Сетевой адаптер</text>
+  <text x="140" y="349" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">между узлами</text>
+  <rect x="330" y="324" width="1.0" height="22" rx="2" fill="var(--sE)" opacity="0.85"/>
+  <text x="339" y="340" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">50 ГБ/с</text>
+  <text x="730" y="340" font-family="Inter,sans-serif" font-size="11" fill="currentColor">зависит от узла</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Память карты читается в шесть раз быстрее, чем передают данные соединения с соседними картами, и в сорок раз быстрее, чем передаёт шина PCIe. Поэтому всё, что шаг читает целиком, должно находиться в памяти карты.</figcaption>
+</figure>
+
+<p>Разницу между уровнями удобно оценить на весах Qwen3 8B, которых шаг читает 8,19 ГБ. Из памяти MI300X они поступают за <data data-kind="computed" data-ref="accelerator_table">1,5 мс</data>, по шине PCIe в одном направлении за <data data-kind="computed" data-ref="accelerator_table">128,0 мс</data>, а по сети за <data data-kind="computed" data-ref="accelerator_table">163,8 мс</data>. Если бы все веса оставались в памяти узла, шаг длился бы не меньше <data data-kind="computed" data-ref="accelerator_table">128 мс</data>, и ни один запрос не получал бы больше восьми токенов в секунду. Соединения между картами и сеть рассмотрены в <a href="#ch-10" data-secref="10">главе 10</a>.</p>
+
+<p>Для выбора карты важны четыре числа. Объём памяти определяет, какая модель помещается и сколько запросов обслуживается одновременно. Пропускная способность памяти ограничивает decode, то есть скорость появления текста. Скорость вычислений ограничивает prefill и время до первого токена. Мощность определяет, сколько карт выдержит шкаф.</p>
+
+<h3 id="s-4-3"><span class="num">4.3</span>Характеристики текущих ускорителей</h3>
+
+<p>В таблице собраны серверные карты с шиной PCIe, которые можно поставить в обычный узел. Числа приведены так, как их печатает производитель. Столбец FP8 содержит триллионы операций в секунду. Столбец «Разреженность» показывает, учтено ли в этом числе ускорение, которое достижимо только для модели с обнулёнными весами.</p>
+
+<div class="tw" data-kind="cited" data-ref="nvidia-l4 nvidia-rtx-pro-4500-se nvidia-l40s nvidia-rtx-pro-6000-se nvidia-h200 amd-mi350p">
+<table>
+<thead><tr><th>Карта</th><th>Память</th><th>Скорость памяти</th><th>FP8</th><th>Разрежен&shy;ность</th><th>Мощность</th></tr></thead>
+<tbody>
+<tr><th scope="row">NVIDIA L4<a class="src" data-source="nvidia-l4" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">архитектура Ada</a></th><td>24 ГБ</td><td>300 ГБ/с</td><td>242</td><td>не учтена</td><td>72 Вт</td></tr>
+<tr><th scope="row">RTX PRO 4500 SE<a class="src" data-source="nvidia-rtx-pro-4500-se" href="https://www.nvidia.com/en-us/data-center/rtx-pro-4500-blackwell-server-edition/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>32 ГБ</td><td>800 ГБ/с</td><td>811</td><td>не указано</td><td>165 Вт</td></tr>
+<tr><th scope="row">L40S<a class="src" data-source="nvidia-l40s" href="https://www.nvidia.com/en-us/data-center/l40s/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>48 ГБ</td><td>864 ГБ/с</td><td>733</td><td>не учтена</td><td>350 Вт</td></tr>
+<tr><th scope="row">RTX PRO 6000 SE<a class="src" data-source="nvidia-rtx-pro-6000-se" href="https://www.nvidia.com/en-us/data-center/rtx-pro-6000-blackwell-server-edition/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>96 ГБ</td><td>1 597 ГБ/с</td><td>2 000</td><td>не указано</td><td>600 Вт</td></tr>
+<tr><th scope="row">H200 NVL<a class="src" data-source="nvidia-h200" href="https://www.nvidia.com/en-us/data-center/h200/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>141 ГБ</td><td>4 800 ГБ/с</td><td>3 341</td><td>учтена</td><td>600 Вт</td></tr>
+<tr><th scope="row">AMD MI350P<a class="src" data-source="amd-mi350p" href="https://www.amd.com/content/dam/amd/en/documents/epyc-business-docs/other/amd-instinct-mi350p-product-brochure.pdf" target="_blank" rel="noreferrer">AMD</a></th><td>144 ГБ</td><td>4 000 ГБ/с</td><td>2 300</td><td>не учтена</td><td>600 Вт</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>RTX PRO здесь означает поколение Blackwell в серверном исполнении (Server Edition, SE). Карты для рабочих станций с похожими названиями имеют другую память, мощность и охлаждение. Мощность трёх карт по 600 Вт можно уменьшить настройкой, и в таблице указано её наибольшее значение.</p>
+
+<p>Столбец FP8 нельзя сравнивать построчно. По нему H200 NVL почти в полтора раза быстрее MI350P, а без учёта разреженности быстрее оказывается MI350P. Для карт RTX PRO на странице товара нет пояснения. В описании архитектуры того же поколения версия RTX PRO 6000 для рабочих станций имеет <data data-kind="cited" data-ref="nvidia-rtx-blackwell-arch">1 007,6</data> трлн операций без разреженности и <data data-kind="cited" data-ref="nvidia-rtx-blackwell-arch">2 015,2</data> трлн с ней.<a class="src" data-source="nvidia-rtx-blackwell-arch" href="https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/quadro-product-literature/pdf/NVIDIA-RTX-Blackwell-PRO-GPU-Architecture-v1_1.pdf" target="_blank" rel="noreferrer">RTX Blackwell PRO, версия 1.1, таблица 4</a> Отсюда мы заключаем, что числа серверных версий включают разреженность, и делим их пополам. Это наш вывод, прямого подтверждения NVIDIA мы не нашли.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы сравнить карты">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="13">
+      <figcaption><span class="file">naive_gpu_choice.py</span></figcaption>
+      <pre><code>"""Наивный выбор: побеждает карта с наибольшим числом операций в секунду."""
+CARDS = {                        # трлн операций FP8 в секунду со страницы товара, ГБ/с памяти, Вт
+    "MI350P": (4_600, 4_000, 600),
+    "H200 NVL": (3_341, 4_800, 600),
+    "RTX PRO 6000 SE": (2_000, 1_597, 600),
+    "L40S": (1_466, 864, 350),
+    "RTX PRO 4500 SE": (811, 800, 165),
+    "L4": (485, 300, 72),
+}
+STEP_GB = 8.68                   # шаг decode читает веса и кэш одного запроса Helix
+
+if __name__ == "__main__":
+    ranking = sorted(CARDS, key=lambda name: CARDS[name][0], reverse=True)
+    print("порядок по операциям:", " &gt; ".join(ranking))
+    for name in ranking:
+        rate, gb_per_s, watts = CARDS[name]
+        print(f"{name}: {rate:,} трлн, {gb_per_s / STEP_GB:.0f} токенов/с одному читателю, {watts} Вт")
+    by_reader = sorted(CARDS, key=lambda name: CARDS[name][1], reverse=True)
+    print("порядок по скорости ответа:", " &gt; ".join(by_reader))
+    a, b = CARDS["L40S"], CARDS["RTX PRO 4500 SE"]
+    print(f"L40S против RTX PRO 4500 SE: операций x{a[0] / b[0]:.1f}, память +{a[1] / b[1] - 1:.0%}, мощность x{a[2] / b[2]:.1f}")
+    assert ranking[0] == "MI350P" and by_reader[0] == "H200 NVL"</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="26">
+      <figcaption><span class="file">accelerator_table.py</span></figcaption>
+      <pre><code>"""Характеристики ускорителей из документов производителей и производные от них величины."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Card:
+    name: str
+    memory: int                  # ГБ, как в документе
+    gb_per_s: int                # пропускная способность памяти
+    quoted: float                # трлн операций в секунду, как в документе
+    divisor: int                 # во сколько раз заявлено больше плотной скорости FP8
+    source: str                  # идентификатор источника в data/anchors.json
+
+    @property
+    def dense(self) -&gt; float:
+        return self.quoted / self.divisor
+
+    def sequences(self, unit: int = 2**30) -&gt; int:
+        """Запросы по 3 500 токенов рядом с Qwen3 8B в FP8 (раздел 2.5)."""
+        free = self.memory * unit * 0.92 - 1.5 * 2**30 - (6_945_767_424 + 2 * 1_244_967_936)
+        return int(free // (55 * 64 * 147_456))
+
+
+CARDS = (
+    Card("L4", 24, 300, 242, 1, "nvidia-l4"),
+    Card("RTX PRO 4500 SE", 32, 800, 811, 2, "nvidia-rtx-pro-4500-se"),
+    Card("L40S", 48, 864, 733, 1, "nvidia-l40s"),
+    Card("RTX PRO 6000 SE", 96, 1_597, 2_000, 2, "nvidia-rtx-pro-6000-se"),
+    Card("H200 NVL", 141, 4_800, 3_341, 2, "nvidia-h200"),
+    Card("MI350P", 144, 4_000, 2_300, 1, "amd-mi350p"),
+    Card("B200", 180, 7_700, 9_000, 2, "nvidia-blackwell-datasheet"),
+    Card("TPU7x", 192, 7_380, 4_614, 1, "google-tpu7x"),
+    Card("MI355X", 288, 8_000, 5_000, 1, "amd-mi355x"),
+    Card("Rubin", 288, 19_200, 17_500, 1, "nvidia-vera-rubin"),
+    Card("MI455X", 432, 23_300, 20_100, 1, "amd-mi455x"),
+)
+
+if __name__ == "__main__":
+    for c in CARDS:
+        print(f"{c.name}: {c.dense:,.1f} трлн, {c.dense * 1000 / c.gb_per_s:.0f} операций на байт, "
+              f"{c.gb_per_s / c.memory:.1f} чтений всей памяти в секунду, {c.sequences()} запросов")
+    l4 = CARDS[0]
+    print(f"L4, если ГБ равен 10^9 байт: {l4.sequences(10**9)} запросов")
+    paths = {"HBM": 5_300, "PCIe": 64, "сеть": 50}     # MI300X, ГБ/с в одном направлении
+    print("8,19 ГБ весов:", ", ".join(f"{k} {8.19 / v * 1000:.1f} мс" for k, v in paths.items()))
+    print(f"MLPerf, RTX PRO 6000 SE к RTX PRO 4500: {50_453.7 / 18_800.9:.1f}, "
+          f"FP8 {2_000 / 811:.1f}, память {1_597 / 800:.1f}, мощность {600 / 165:.1f}")
+    assert l4.sequences() == 24</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="divisor: int">строка 11</span><p>Делитель хранится рядом с заявленным числом. По нему видно, какие значения пересчитаны, и ошибку в пересчёте легко исправить.</p></div>
+        <div><span class="at" data-anchor="free = self.memory">строка 20</span><p>Расчёт памяти взят из главы 2: доля 0,92, буферы 1,5 ГиБ и веса, часть которых оставлена в BF16 (шестнадцатибитный формат bfloat16).</p></div>
+        <div><span class="at" data-anchor="assert l4.sequences()">строка 48</span><p>Проверка сохраняет согласие с главой 2, где карта на 24 ГиБ вмещает 24 запроса.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивный выбор ставит первой MI350P с числом 4 600 трлн, которое включает разреженность. При одном запросе пользователь получил бы на ней не больше <data data-kind="computed" data-ref="naive_gpu_choice">461 токенов/с</data>, а на H200 NVL до <data data-kind="computed" data-ref="naive_gpu_choice">553 токенов/с</data>, хотя H200 NVL стоит в списке ниже.</p>
+    <p>Для завода порядок ещё менее полезен. L40S выполняет в <data data-kind="computed" data-ref="naive_gpu_choice">1,8</data> раза больше операций, чем RTX PRO 4500 SE, и потребляет в <data data-kind="computed" data-ref="naive_gpu_choice">2,1</data> раза больше мощности. Текст при этом появляется быстрее только на <data data-kind="computed" data-ref="naive_gpu_choice">8 %</data>, потому что decode ограничен памятью. Продуманное сравнение приводит скорости к одному формату без разреженности и ставит рядом с ними пропускную способность памяти.</p>
+  </div>
+</div>
+
+<p>После пересчёта карты можно сравнить по трём производным величинам. Первая равна числу операций FP8 на байт, прочитанный из памяти. Вторая показывает, сколько раз в секунду карта прочитает всю свою память, и поэтому ограничивает скорость одного ответа, когда память заполнена. Третья равна числу запросов по 3 500 токенов, которые помещаются рядом с весами Qwen3 8B.</p>
+
+<div class="tw" data-kind="computed" data-ref="accelerator_table">
+<table>
+<thead><tr><th>Ускоритель</th><th>FP8, трлн</th><th>Операций на байт</th><th>Чтений в секунду</th><th>Запросов</th></tr></thead>
+<tbody>
+<tr><th scope="row">L4</th><td>242,0</td><td>807</td><td>12,5</td><td>24</td></tr>
+<tr><th scope="row">RTX PRO 4500 SE</th><td>405,5</td><td>507</td><td>25,0</td><td>39</td></tr>
+<tr><th scope="row">L40S</th><td>733,0</td><td>848</td><td>18,0</td><td>70</td></tr>
+<tr><th scope="row">RTX PRO 6000 SE</th><td>1 000,0</td><td>626</td><td>16,6</td><td>161</td></tr>
+<tr><th scope="row">H200 NVL</th><td>1 670,5</td><td>348</td><td>34,0</td><td>247</td></tr>
+<tr><th scope="row">MI350P</th><td>2 300,0</td><td>575</td><td>27,8</td><td>252</td></tr>
+<tr><th scope="row">B200</th><td>4 500,0</td><td>584</td><td>42,8</td><td>321</td></tr>
+<tr><th scope="row">MI355X</th><td>5 000,0</td><td>625</td><td>27,8</td><td>526</td></tr>
+<tr><th scope="row">Rubin</th><td>17 500,0</td><td>911</td><td>66,7</td><td>526</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Число операций на байт показывает, для какой фазы карта сильнее. У H200 NVL оно наименьшее, поэтому она лучше подходит для длинных ответов. У L4, L40S и Rubin оно в два с лишним раза больше, поэтому их преимущество заметнее на длинных запросах с короткими ответами. Число запросов в последнем столбце ограничено только памятью. Скорость при таком числе запросов рассчитана в следующем разделе.</p>
+
+<p>Последние три строки относятся к модулям, которые продаются в составе готовых систем. Их характеристики приведены ниже. У B200 число FP8 включает разреженность. У остальных ускорителей оно её не включает, или производитель о разреженности не упоминает.</p>
+
+<div class="tw" data-kind="cited" data-ref="nvidia-blackwell-datasheet google-tpu7x amd-mi355x nvidia-vera-rubin amd-mi455x">
+<table>
+<thead><tr><th>Ускоритель</th><th>Память</th><th>Скорость памяти</th><th>FP8</th><th>Мощность</th></tr></thead>
+<tbody>
+<tr><th scope="row">NVIDIA B200<a class="src" data-source="nvidia-blackwell-datasheet" href="https://dam-cdn.nvd.orangelogic.com/AssetLink/y441155802qub41q118b2852i557jem5.pdf" target="_blank" rel="noreferrer">Blackwell, октябрь 2025</a></th><td>180 ГБ</td><td>7 700 ГБ/с</td><td>9 000</td><td>1 000 Вт</td></tr>
+<tr><th scope="row">Google TPU7x<a class="src" data-source="google-tpu7x" href="https://docs.cloud.google.com/tpu/docs/tpu7x" target="_blank" rel="noreferrer">Google Cloud</a></th><td>192 ГиБ</td><td>7 380 ГБ/с</td><td>4 614</td><td>не указана</td></tr>
+<tr><th scope="row">AMD MI355X<a class="src" data-source="amd-mi355x" href="https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html" target="_blank" rel="noreferrer">AMD</a></th><td>288 ГБ</td><td>8 000 ГБ/с</td><td>5 000</td><td>1 400 Вт</td></tr>
+<tr><th scope="row">NVIDIA Rubin (NVL72)<a class="src" data-source="nvidia-vera-rubin" href="https://dam-cdn.nvd.orangelogic.com/AssetLink/v5rf2icnf86o26e464tf6djn23r8ibhe.pdf" target="_blank" rel="noreferrer">Vera Rubin, октябрь 2026</a></th><td>288 ГБ</td><td>19 200 ГБ/с</td><td>17 500</td><td>не указана</td></tr>
+<tr><th scope="row">AMD MI455X<a class="src" data-source="amd-mi455x" href="https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html" target="_blank" rel="noreferrer">AMD</a></th><td>432 ГБ</td><td>23 300 ГБ/с</td><td>20 100</td><td>не указана</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Характеристики новых ускорителей меняются до выпуска и после него. По описанию Vera Rubin за октябрь 2026 года на один GPU стойки NVL72 приходится <data data-kind="cited" data-ref="nvidia-vera-rubin">19,2 ТБ/с</data>, а для сервера HGX Rubin NVL8 тот же документ даёт <data data-kind="cited" data-ref="nvidia-vera-rubin">16,25 ТБ/с</data>. Копия страницы стойки NVL72 с пометкой о предварительных данных в день проверки ещё содержала <data data-kind="cited" data-ref="nvidia-vera-rubin-md">22 ТБ/с</data>.<a class="src" data-source="nvidia-vera-rubin-md" href="https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72.md" target="_blank" rel="noreferrer">NVIDIA, страница Vera Rubin NVL72</a> Предел decode для стойки по этому числу получился бы завышенным на 15 %. Поэтому рядом с каждым числом в расчёте записывают документ и дату.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Считать, что надпись «24 ГБ» всегда означает 24 ГиБ. В десятичных единицах карта была бы на 1,6 ГиБ меньше и вместила бы 21 запрос средней длины вместо 24. До закупки уточните у поставщика объём, который видит драйвер, а после установки сверьте его с журналом запуска сервера.</div>
+
+<h3 id="s-4-4"><span class="num">4.4</span>Подбор по профилю нагрузки</h3>
+
+<p>Профиль нагрузки описывает длину запроса, длину ответа и частоту запросов. По первым двум числам можно найти время, которое карта тратит на один запрос. Оно складывается из трёх частей, и каждая связана с одной характеристикой карты.</p>
+
+<ul>
+<li>Prefill занимает карту на время, обратно пропорциональное скорости вычислений.</li>
+<li>Чтение собственного кэша запроса на каждом шаге decode зависит от пропускной способности памяти.</li>
+<li>Чтение весов делят все запросы в батче. Чем больше объём памяти, тем больше запросов в батче и тем меньше эта доля.</li>
+</ul>
+
+<p>Наибольшая часть показывает, какая характеристика ограничивает карту. Сумма трёх частей даёт предел частоты запросов.</p>
+
+<figure class="code" data-fold="28">
+  <figcaption><span class="file">workload_fit.py</span></figcaption>
+  <pre><code>"""Подбор карты: память, предел prefill, предел decode и профиль нагрузки."""
+from dataclasses import dataclass
+from math import ceil
+
+LAYERS, OUTPUT = 6_945_767_424, 4_096 * 151_936       # Qwen3 8B, глава 1
+READ = LAYERS + 2 * OUTPUT                            # байты весов за шаг
+FILE = LAYERS + 2 * 1_244_967_936                     # байты весов в памяти, глава 2
+CACHE, ATTENTION = 147_456, 4 * 36 * 32 * 128         # байты и операции на токен кэша
+
+
+@dataclass(frozen=True)
+class Card:
+    name: str
+    gib: int
+    gb_per_s: float
+    rate: float                                       # трлн операций в секунду
+    watts: int
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    prompt: int
+    answer: int
+
+
+@dataclass(frozen=True)
+class Fit:
+    sequences: int
+    reader: float                                     # токенов/с одному читателю при полной загрузке
+    parts: dict[str, float]                           # с работы карты на один запрос
+
+    @property
+    def per_second(self) -&gt; float:
+        return 1 / sum(self.parts.values())
+
+
+def fit(card: Card, p: Profile) -&gt; Fit | None:
+    free = (card.gib * 0.92 - 1.5) * 2**30 - FILE
+    sequences = int(free // (ceil((p.prompt + p.answer) / 64) * 64 * CACHE))
+    if sequences &lt; 1:
+        return None
+    bandwidth, cached = card.gb_per_s * 1e9, p.prompt + p.answer // 2
+    operations = 2 * LAYERS * p.prompt + 2 * OUTPUT + ATTENTION * p.prompt * (p.prompt + 1) / 2
+    prefill = max(operations / (card.rate * 1e12), READ / bandwidth)
+    step = (READ + sequences * cached * CACHE) / bandwidth
+    return Fit(sequences, 1 / step, {
+        "вычисления": prefill,
+        "скорость памяти": (p.answer - 1) * cached * CACHE / bandwidth,
+        "объём памяти": (p.answer - 1) * READ / bandwidth / sequences,  # веса читаются один раз на всех
+    })
+
+
+HELIX = Profile("Helix", 3_200, 300)
+OTHERS = (Profile("диалог", 1_000, 600), Profile("документ", 16_000, 200))
+PLANT = (Card("L4", 24, 300, 242, 72), Card("RTX PRO 4000 SFF", 24, 432, 192.5, 70),
+         Card("RTX PRO 4000", 24, 672, 322.5, 145), Card("A10", 24, 600, 125, 150), Card("Arc Pro B60", 24, 456, 197, 200))
+POOL = (PLANT[0], Card("RTX PRO 4500 SE", 32, 800, 405.5, 165), Card("L40S", 48, 864, 733, 350),
+        Card("RTX PRO 6000 SE", 96, 1_597, 1_000, 600), Card("H200 NVL", 141, 4_800, 1_670.5, 600),
+        Card("MI350P", 144, 4_000, 2_300, 600))
+ARRIVING = 48_000 / (8 * 3_600)                       # допущение: суточный поток приходит за 8 часов
+SHARE = 0.5                                           # допущение: сервер достигает половины предела
+
+if __name__ == "__main__":
+    print(f"на завод {ARRIVING / 11:.2f} запросов/с, всего {ARRIVING:.2f} запросов/с")
+    for card in PLANT:
+        f = fit(card, HELIX)
+        assert f is not None
+        first = f.parts["вычисления"]
+        alone = card.gb_per_s * 1e9 / (READ + 3_350 * CACHE)
+        print(f"{card.name}: {first * 1000:.0f} мс, {int(2 / first)} за 2 с, {alone:.0f} и {f.reader:.0f} токенов/с, "
+              f"{f.per_second:.2f} запросов/с, {card.watts} Вт")
+        assert int(2 / first) &gt;= 5 and SHARE * f.per_second &gt; ARRIVING / 11
+    for profile in (HELIX, *OTHERS):
+        print(profile.name)
+        for card in POOL:
+            f = fit(card, profile)
+            if f is None:
+                print(f"  {card.name}: не помещается")
+                continue
+            cards = ceil(ARRIVING / (SHARE * f.per_second)) + 1       # одна карта на случай отказа
+            shares = ", ".join(f"{name} {part * f.per_second:.0%}" for name, part in f.parts.items())
+            print(f"  {card.name}: {f.sequences} запросов сразу, {f.reader:.0f} токенов/с, {f.per_second:.2f} запросов/с, "
+                  f"{cards} карт, {cards * card.watts} Вт; {shares}")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="sequences = int(free">строка 40</span><p>Кэш выделяется блоками по 64 токена, как в главе 2, поэтому длина запроса округляется вверх.</p></div>
+    <div><span class="at" data-anchor="prefill = max(">строка 45</span><p>Prefill ограничен тем, что дольше: вычислениями или чтением весов. У всех карт таблицы дольше длятся вычисления.</p></div>
+    <div><span class="at" data-anchor="step = (READ">строка 46</span><p>Шаг decode при полном батче читает веса один раз и кэш каждого запроса. Вычисления шага здесь не учтены, потому что у всех карт таблицы они длятся меньше, чем чтение памяти.</p></div>
+    <div><span class="at" data-anchor="cards = ceil(">строка 81</span><p>К числу карт для потока добавлена одна на случай отказа.</p></div>
+  </div>
+</figure>
+
+<p>Для центрального парка мы сделали два допущения. Работающий сервер достигает половины рассчитанного предела, и одна карта сверх необходимых остаётся на случай отказа. Первое допущение заменяют результатом испытания из <a href="#ch-3" data-secref="3">главы 3</a>. В таблице приведены число одновременных запросов на карту, скорость появления текста у одного пользователя при полном батче, предел частоты запросов, число карт и их общая мощность.</p>
+
+<div class="tw" data-kind="computed" data-ref="workload_fit">
+<table>
+<thead><tr><th>Карта</th><th>Запросов сразу</th><th>Токенов/с</th><th>Запросов/с</th><th>Карт</th><th>Мощность</th></tr></thead>
+<tbody>
+<tr><th scope="row">L4</th><td>24</td><td>15</td><td>0,97</td><td>5</td><td>360 Вт</td></tr>
+<tr><th scope="row">RTX PRO 4500 SE</th><td>39</td><td>29</td><td>2,63</td><td>3</td><td>495 Вт</td></tr>
+<tr><th scope="row">L40S</th><td>70</td><td>20</td><td>3,62</td><td>2</td><td>700 Вт</td></tr>
+<tr><th scope="row">RTX PRO 6000 SE</th><td>161</td><td>18</td><td>6,69</td><td>2</td><td>1 200 Вт</td></tr>
+<tr><th scope="row">H200 NVL</th><td>247</td><td>37</td><td>16,32</td><td>2</td><td>1 200 Вт</td></tr>
+<tr><th scope="row">MI350P</th><td>252</td><td>30</td><td>16,67</td><td>2</td><td>1 200 Вт</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Для центрального парка мы выбираем три карты RTX PRO 4500 SE. Две из них обслуживают поток <data data-kind="computed" data-ref="workload_fit">1,67 запроса/с</data>, даже если достигают лишь половины предела, а третья заменяет отказавшую. Каждый пользователь получает текст почти вдвое быстрее, чем на L4. Две карты по 600 Вт использовали бы не больше восьмой части своего предела. Они становятся оправданными, когда парк переходит на модель, которая не помещается в 32 ГБ, или когда поток вырастает в несколько раз. Денежное сравнение вариантов описано в <a href="#ch-17" data-secref="17">главе 17</a>.</p>
+
+<p>Профиль нагрузки меняет порядок карт. Для сравнения мы рассчитали диалог с запросом в 1 000 токенов и ответом в 600, а также разбор документа с запросом в 16 000 токенов и ответом в 200. В диалоге H200 NVL достигает <data data-kind="computed" data-ref="workload_fit">29,16 запроса/с</data> против <data data-kind="computed" data-ref="workload_fit">26,97 запроса/с</data> у MI350P. При разборе документов впереди MI350P с <data data-kind="computed" data-ref="workload_fit">3,92 запроса/с</data> против <data data-kind="computed" data-ref="workload_fit">3,53 запроса/с</data>. У H200 NVL доля prefill растёт с <data data-kind="computed" data-ref="workload_fit">25 %</data> времени карты в диалоге до <data data-kind="computed" data-ref="workload_fit">63 %</data> на документах, и при разборе документов выигрывает карта с большей скоростью вычислений.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 418" role="img" aria-label="Дерево решений из пяти вопросов сверху вниз: память, скорость вычислений, пропускная способность памяти, мощность и охлаждение, поддержка сервером; отрицательный ответ ведёт вправо к изменению выбора, пять положительных ответов ведут к испытанию под нагрузкой" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar4b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="40" y="14" width="360" height="48" rx="6" fill="none" stroke="var(--sD)" stroke-width="1.8"/>
+  <text x="56" y="34" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Веса и кэш всех одновременных запросов</text>
+  <text x="56" y="51" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">помещаются в память карты?</text>
+  <line x1="400" y1="38" x2="518" y2="38" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="459" y="31" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">нет</text>
+  <rect x="520" y="14" width="320" height="48" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="536" y="34" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Больше памяти, меньше бит на вес</text>
+  <text x="536" y="51" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">или несколько карт (главы 9 и 10)</text>
+  <line x1="220" y1="62" x2="220" y2="80" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="232" y="75" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">да</text>
+  <rect x="40" y="82" width="360" height="48" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="56" y="102" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Очередь запросов получает первый токен</text>
+  <text x="56" y="119" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">в срок при этой скорости вычислений?</text>
+  <line x1="400" y1="106" x2="518" y2="106" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="459" y="99" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">нет</text>
+  <rect x="520" y="82" width="320" height="48" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="536" y="102" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Карта с большей скоростью вычислений</text>
+  <text x="536" y="119" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">в формате весов модели</text>
+  <line x1="220" y1="130" x2="220" y2="148" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="232" y="143" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">да</text>
+  <rect x="40" y="150" width="360" height="48" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="56" y="170" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Скорость чтения памяти даёт нужные</text>
+  <text x="56" y="187" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">токены в секунду и запросы в секунду?</text>
+  <line x1="400" y1="174" x2="518" y2="174" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="459" y="167" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">нет</text>
+  <rect x="520" y="150" width="320" height="48" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="536" y="170" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Карта с более быстрой памятью</text>
+  <text x="536" y="187" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">или больше карт</text>
+  <line x1="220" y1="198" x2="220" y2="216" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="232" y="211" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">да</text>
+  <rect x="40" y="218" width="360" height="48" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.8"/>
+  <text x="56" y="238" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Карты, узел и потери укладываются</text>
+  <text x="56" y="255" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">в мощность и охлаждение с запасом?</text>
+  <line x1="400" y1="242" x2="518" y2="242" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="459" y="235" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">нет</text>
+  <rect x="520" y="218" width="320" height="48" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="536" y="238" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Карта меньшей мощности или предел</text>
+  <text x="536" y="255" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">мощности и новый расчёт</text>
+  <line x1="220" y1="266" x2="220" y2="284" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="232" y="279" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">да</text>
+  <rect x="40" y="286" width="360" height="48" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/>
+  <text x="56" y="306" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Сервер модели поддерживает эту карту</text>
+  <text x="56" y="323" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">вместе с форматом весов?</text>
+  <line x1="400" y1="310" x2="518" y2="310" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="459" y="303" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">нет</text>
+  <rect x="520" y="286" width="320" height="48" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="536" y="306" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">Другой сервер, формат весов</text>
+  <text x="536" y="323" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">или другая карта</text>
+  <line x1="220" y1="334" x2="220" y2="352" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar4b)"/>
+  <text x="232" y="347" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">да</text>
+  <rect x="40" y="354" width="360" height="48" rx="6" fill="none" stroke="var(--sA)" stroke-width="1.8"/>
+  <text x="56" y="374" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Карта подходит по расчёту</text>
+  <text x="56" y="391" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor">испытание под нагрузкой (глава 3)</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Карта подходит, только если выдерживает все пять проверок. После любого отрицательного ответа расчёт повторяют с первого вопроса, потому что новая карта меняет и память, и мощность.</figcaption>
+</figure>
+
+<p>Для завода требование задаёт объём памяти, но не модель карты, поэтому мы сравнили пять карт на 24 ГБ. В таблице указаны длительность prefill, число таких фаз подряд за <data data-kind="required" data-ref="CF6">2 с</data>, скорость текста при одном запросе и при 24 запросах, а также мощность.</p>
+
+<div class="tw" data-kind="computed" data-ref="workload_fit">
+<table>
+<thead><tr><th>Карта</th><th>Prefill</th><th>За 2 с</th><th>При 1 запросе</th><th>При 24 запросах</th><th>Мощность</th></tr></thead>
+<tbody>
+<tr><th scope="row">NVIDIA L4</th><td>196 мс</td><td>10</td><td>35 токенов/с</td><td>15 токенов/с</td><td>72 Вт</td></tr>
+<tr><th scope="row">RTX PRO 4000 SFF<a class="src" data-source="nvidia-rtx-pro-4000-sff" href="https://www.nvidia.com/en-us/products/workstations/professional-desktop-gpus/rtx-pro-4000-sff/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>247 мс</td><td>8</td><td>50 токенов/с</td><td>22 токенов/с</td><td>70 Вт</td></tr>
+<tr><th scope="row">RTX PRO 4000<a class="src" data-source="nvidia-rtx-pro-4000" href="https://www.nvidia.com/en-us/products/workstations/professional-desktop-gpus/rtx-pro-4000/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>147 мс</td><td>13</td><td>77 токенов/с</td><td>34 токенов/с</td><td>145 Вт</td></tr>
+<tr><th scope="row">NVIDIA A10<a class="src" data-source="nvidia-a10" href="https://www.nvidia.com/en-us/data-center/products/a10-gpu/" target="_blank" rel="noreferrer">NVIDIA</a></th><td>380 мс</td><td>5</td><td>69 токенов/с</td><td>30 токенов/с</td><td>150 Вт</td></tr>
+<tr><th scope="row">Intel Arc Pro B60<a class="src" data-source="intel-arc-b60" href="https://www.intel.com/content/www/us/en/products/sku/243916/intel-arc-pro-b60-graphics/specifications.html" target="_blank" rel="noreferrer">Intel</a></th><td>241 мс</td><td>8</td><td>53 токенов/с</td><td>23 токенов/с</td><td>200 Вт</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>По скорости требованию отвечают все пять карт, если одновременно приходит не больше пяти запросов. Различаются условия их применения.</p>
+
+<ul>
+<li>RTX PRO 4000 SFF и RTX PRO 4000 читают память быстрее L4 и ускоряют появление текста. Это карты для рабочих станций с собственным вентилятором, и узел для них выбирают другой. Их скорость FP8 мы вывели из заявленных чисел FP4 (четырёхбитный формат с плавающей точкой) с разреженностью, разделив их на четыре.</li>
+<li>A10 относится к поколению Ampere без вычислений в FP8. vLLM загружает на неё веса FP8, но считает в 16 битах, поэтому в расчёте использована скорость FP16 (шестнадцатибитный формат с плавающей точкой).<a class="src" data-source="vllm-fp8" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/fp8/" target="_blank" rel="noreferrer">vLLM 0.36.0, FP8 W8A8</a></li>
+<li>Arc Pro B60 потребовала бы других весов, потому что таблица vLLM не включает FP8 для карт Intel.<a class="src" data-source="vllm-quantization" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/" target="_blank" rel="noreferrer">vLLM 0.36.0, Quantization</a> Её скорость указана для INT8 (восьмибитный целочисленный формат), и качество ответов пришлось бы проверить заново.</li>
+</ul>
+
+<p>Для завода мы оставляем две карты L4. Одна карта принимает десять одновременных запросов в срок, а поток завода занимает меньше шестой части её предела, поэтому при отказе соседней карты она справится одна. L4 не имеет вентилятора, помещается в низкий слот и работает с весами FP8, выбранными в главе 2. Недостаток этого выбора — низкая скорость появления текста: при 24 одновременных запросах каждый оператор получает не больше <data data-kind="computed" data-ref="workload_fit">15 токенов/с</data>.</p>
+
+<h3 id="s-4-5"><span class="num">4.5</span>Питание и охлаждение</h3>
+
+<dl class="def">
+<dt>Расчётная тепловая мощность <span class="en">(thermal design power, TDP)</span></dt>
+<dd>Наибольшая мощность, на которую рассчитано охлаждение карты. Производители называют её также мощностью платы. Процессор, память и вентиляторы узла в неё не входят.</dd>
+<dt>Мощность узла <span class="en">(system power)</span></dt>
+<dd>Мощность, которую узел берёт из сети вместе с потерями блока питания. Бюджет шкафа сравнивают с ней.</dd>
+</dl>
+
+<p>Узел потребляет заметно больше, чем сумма его карт. NVIDIA указывает для DGX B200 до <data data-kind="cited" data-ref="nvidia-dgx-b200">14,3 кВт</data>, а восемь его карт рассчитаны на <data data-kind="cited" data-ref="nvidia-blackwell-datasheet">1 кВт</data> каждая.<a class="src" data-source="nvidia-dgx-b200" href="https://www.nvidia.com/en-us/data-center/dgx-b200/" target="_blank" rel="noreferrer">NVIDIA DGX B200</a> Мощность узла больше в <data data-kind="computed" data-ref="power_budget">1,8</data> раза. Остальное расходуют процессоры, память, сеть, вентиляторы и блоки питания.</p>
+
+<p>Для шкафа Helix мы составили такой же бюджет. Процессоры, память, накопители и вентиляторы узла получают 300 Вт, коммутатор и терминальный шлюз 100 Вт. Блок питания отдаёт узлу 90 % полученной мощности, а 20 % бюджета остаются свободными. Эти четыре числа являются допущениями, и до закупки их заменяют данными выбранного узла.</p>
+
+<figure class="code" data-fold="16">
+  <figcaption><span class="file">power_budget.py</span></figcaption>
+  <pre><code>"""Бюджет мощности шкафа на 1,5 кВт с двумя картами."""
+BUDGET = 1_500                   # Вт, требование Helix
+HOST = 300                       # допущение: процессоры, память, накопители, вентиляторы
+OTHER = 100                      # допущение: коммутатор и терминальный шлюз
+EFFICIENCY = 0.90                # допущение: доля мощности, которую блок питания отдаёт узлу
+RESERVE = 0.20                   # допущение: незанятая часть бюджета
+CARDS = {"L4": 72, "RTX PRO 4500 SE": 165, "L40S": 350, "MI350P, 450 Вт": 450, "RTX PRO 6000 SE": 600}
+
+
+def cabinet(card_watts: float, cards: int = 2) -&gt; float:
+    """Мощность на вводе шкафа, Вт."""
+    return (cards * card_watts + HOST) / EFFICIENCY + OTHER
+
+
+if __name__ == "__main__":
+    usable = BUDGET * (1 - RESERVE)
+    print(f"доступно {usable:.0f} Вт")
+    for name, watts in CARDS.items():
+        total = cabinet(watts)
+        verdict = "проходит" if total &lt;= usable else "без запаса" if total &lt;= BUDGET else "не проходит"
+        print(f"{name}: карты {2 * watts} Вт, шкаф {total:.0f} Вт, {total / BUDGET:.0%}, {verdict}")
+    most = ((usable - OTHER) * EFFICIENCY - HOST) / 2
+    print(f"наибольшая мощность карты {most:.0f} Вт")
+    print(f"узел из восьми B200: {14_300 / 8_000:.1f}")
+    assert cabinet(72) &lt; usable &lt; cabinet(350)</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="RESERVE = 0.20">строка 6</span><p>Запас покрывает кратковременные скачки мощности, нагрев шкафа и оборудование, которое добавят позже.</p></div>
+    <div><span class="at" data-anchor="return (cards * card_watts">строка 12</span><p>На коэффициент блока питания делится только мощность узла. Для остального оборудования указана мощность на входе.</p></div>
+    <div><span class="at" data-anchor="most = ((usable">строка 22</span><p>Обратный расчёт показывает, какую карту допускает шкаф. С него удобно начинать подбор.</p></div>
+  </div>
+</figure>
+
+<div class="tw" data-kind="computed" data-ref="power_budget">
+<table>
+<thead><tr><th>Две карты</th><th>Карты</th><th>Шкаф</th><th>Доля</th><th>Вывод</th></tr></thead>
+<tbody>
+<tr><th scope="row">L4</th><td>144 Вт</td><td>593 Вт</td><td>40 %</td><td>проходит</td></tr>
+<tr><th scope="row">RTX PRO 4500 SE</th><td>330 Вт</td><td>800 Вт</td><td>53 %</td><td>проходит</td></tr>
+<tr><th scope="row">L40S</th><td>700 Вт</td><td>1 211 Вт</td><td>81 %</td><td>занимает запас</td></tr>
+<tr><th scope="row">MI350P, предел 450 Вт</th><td>900 Вт</td><td>1 433 Вт</td><td>96 %</td><td>занимает запас</td></tr>
+<tr><th scope="row">RTX PRO 6000 SE</th><td>1 200 Вт</td><td>1 767 Вт</td><td>118 %</td><td>не проходит</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Две карты L4 вместе с узлом занимают <data data-kind="computed" data-ref="power_budget">40 %</data> бюджета шкафа. Больше всего мощности при этом расходует сам узел, а карты берут из неё 144 Вт. С принятым запасом шкаф допускает карты мощностью не больше <data data-kind="computed" data-ref="power_budget">345 Вт</data>. Если поток завода вырастет, бюджет шкафа допускает замену L4 на RTX PRO 4500 SE. Эта карта длиннее и выше, поэтому заранее проверяют, есть ли в узле место для неё.</p>
+
+<p>Мощность карты можно ограничить программно. Программа <code>nvidia-smi</code> задаёт предел мощности в диапазоне, который сообщает сама карта.<a class="src" data-source="nvidia-smi" href="https://docs.nvidia.com/deploy/nvidia-smi/index.html" target="_blank" rel="noreferrer">NVIDIA, документация nvidia-smi</a> Для L4 это от <data data-kind="cited" data-ref="nvidia-l4-brief">40 Вт</data> до <data data-kind="cited" data-ref="nvidia-l4-brief">72 Вт</data>, а мощность MI350P можно снизить с <data data-kind="cited" data-ref="amd-mi350p">600 Вт</data> до <data data-kind="cited" data-ref="amd-mi350p">450 Вт</data>.<a class="src" data-source="nvidia-l4-brief" href="https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/l4/PB-11316-001_v01.pdf" target="_blank" rel="noreferrer">NVIDIA L4, краткое описание</a><a class="src" data-source="amd-mi350p" href="https://www.amd.com/content/dam/amd/en/documents/epyc-business-docs/other/amd-instinct-mi350p-product-brochure.pdf" target="_blank" rel="noreferrer">AMD MI350P</a> Когда карта достигает предела, драйвер снижает частоту вычислительных блоков.</p>
+
+<p>На карте H200 такой предел слабо влияет на decode. В измерениях с vLLM без записанных графов фаза decode потребляла меньше половины из <data data-kind="cited" data-ref="power-capping-decode">700 Вт</data>, а пропускная способность сервера менялась на несколько процентов при любом заданном пределе.<a class="src" data-source="power-capping-decode" href="https://arxiv.org/abs/2605.11999" target="_blank" rel="noreferrer">Ma et al., 2026</a> Причина в том, что вычислительные блоки ждут памяти. Для карты малой мощности, такой как L4, это влияние нужно измерить. Prefill ограничен вычислениями и зависит от их частоты, поэтому после снижения предела заново проверяют время до первого токена.</p>
+
+<p>Почти вся потреблённая энергия превращается в тепло, и шкаф должен его отвести. В варианте с L4 это <data data-kind="computed" data-ref="power_budget">593 Вт</data>. L4 не имеет вентилятора, её охлаждает поток воздуха от вентиляторов узла, а температура воздуха вокруг карты не должна превышать 50 °C. RTX PRO 4500 SE устроена так же. В шкафу у производственной линии температуру воздуха измеряют внутри шкафа, при закрытой двери и под нагрузкой.</p>
+
+<p>Ускорители наибольшей мощности требуют жидкостного охлаждения. AMD указывает его для MI455X, а стойка Vera Rubin NVL72 охлаждается жидкостью полностью и потребляет до <data data-kind="cited" data-ref="nvidia-vera-rubin">227 кВт</data>, примерно в 150 раз больше, чем отведено шкафу Helix. Такие системы размещают в подготовленном машинном зале, и для завода они не рассматриваются.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Сравнивать бюджет шкафа с суммой мощностей карт. Две карты по 600 Вт дают 1,2 кВт и без учёта узла помещаются в 1,5 кВт. Вместе с узлом и потерями блока питания шкаф потреблял бы 1 767 Вт.</div>
+
+<h3 id="s-4-6"><span class="num">4.6</span>Поддержка ускорителей в серверах моделей</h3>
+
+<p>Карту с подходящими характеристиками можно использовать, только если сервер модели содержит для неё готовые программы вычислений. В таблице указано, что называет документация четырёх серверов в описываемых версиях.<a class="src" data-source="vllm-hardware" href="https://docs.vllm.ai/en/v0.36.0/getting_started/installation/gpu/" target="_blank" rel="noreferrer">vLLM 0.36.0, GPU</a><a class="src" data-source="sglang-hardware" href="https://github.com/sgl-project/sglang/tree/v1.0.1/docs/docs/hardware-platforms" target="_blank" rel="noreferrer">SGLang 1.0.1, платформы</a><a class="src" data-source="trtllm-hardware" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/supported-hardware.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, оборудование</a><a class="src" data-source="llama-cpp-build" href="https://github.com/ggml-org/llama.cpp/blob/b13793/docs/build.md" target="_blank" rel="noreferrer">llama.cpp b13793, сборка</a> Сами серверы сравниваются в <a href="#ch-5" data-secref="5">главе 5</a>.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>Сервер</th><th>NVIDIA</th><th>AMD</th><th>Intel</th><th>Другие</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td>от поколения Turing, L4 названа</td><td>серии MI200, MI300, MI350</td><td>базовая поддержка GPU</td><td>процессоры, TPU отдельным проектом</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td>да</td><td>руководство для MI300X</td><td>Arc Pro серии B, сборка из исходного кода</td><td>TPU, Ascend, процессоры</td></tr>
+<tr><th scope="row">TensorRT LLM 1.3.0</th><td>по списку, L4 не названа</td><td>нет</td><td>нет</td><td>нет</td></tr>
+<tr><th scope="row">llama.cpp b13793</th><td>CUDA, Vulkan</td><td>HIP, Vulkan</td><td>SYCL, Vulkan</td><td>Metal, процессоры</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Поддержка карты и поддержка формата весов проверяются отдельно. vLLM работает с картами NVIDIA, начиная с версии архитектуры (compute capability) 7.5, а вычисления в FP8 выполняет начиная с 8.9.<a class="src" data-source="vllm-fp8" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/fp8/" target="_blank" rel="noreferrer">vLLM 0.36.0, FP8 W8A8</a> L4 имеет версию 8.9 и проходит обе проверки.<a class="src" data-source="nvidia-compute-capability" href="https://developer.nvidia.com/cuda-gpus" target="_blank" rel="noreferrer">NVIDIA, compute capability</a> A10 проходит только первую.</p>
+
+<p>Документация TensorRT LLM называет из поколения Ada карты L20, L40 и L40S. L4 и карт RTX PRO в списке нет. Отсутствие в списке не доказывает, что карта не работает, но разработчики не заявляют, что проверяли её. Для узла без внешней сети, где исправление нельзя получить за день, мы выбираем сервер, документация которого называет карту, и для L4 это vLLM.</p>
+
+<p>Новые ускорители появляются в серверах с задержкой. AMD указывает для MI455X дату выпуска 23 июля 2026 года, но документация vLLM 0.36.0 серию MI400 ещё не упоминает. До закупки проверьте три вещи: карта названа в документации нужной версии, формат весов поддерживается на этой карте и модель запускается на пробном экземпляре.</p>
+
+<h3 id="s-4-7" data-level="3"><span class="num">4.7</span>Вглубь: числовые форматы и заявленная производительность</h3>
+
+<h4 data-level="3">Что хранят восемь и четыре бита</h4>
+
+<p data-level="3">Число с плавающей точкой делит биты между порядком, который задаёт диапазон, и мантиссой, которая задаёт точность. У FP8 есть два варианта. E4M3 отводит четыре бита порядку и три мантиссе и хранит значения до 448. E5M2 хранит значения до 57 344, но с меньшей точностью.<a class="src" data-source="vllm-fp8" href="https://docs.vllm.ai/en/v0.36.0/features/quantization/fp8/" target="_blank" rel="noreferrer">vLLM 0.36.0, FP8 W8A8</a> Веса Qwen3 8B FP8 записаны в E4M3.</p>
+
+<p data-level="3">В FP4 помещаются только восемь величин каждого знака: 0, 0,5, 1, 1,5, 2, 3, 4 и 6. Поэтому небольшие группы весов получают общий множитель. В формате MXFP4 один множитель, равный степени двойки, приходится на 32 значения. В NVFP4 множитель записан в FP8 и приходится на 16 значений.<a class="src" data-source="nvidia-nvfp4" href="https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/" target="_blank" rel="noreferrer">NVIDIA, NVFP4</a> Восьмибитный множитель на 16 значений добавляет по полбита, и вес занимает 4,5 бита.</p>
+
+<p data-level="3">Четырёхбитные веса уменьшают число прочитанных байт и ускоряют decode на любой карте. Ускорение вычислений зависит от поколения. По таблице TensorRT LLM форматы NVFP4 и MXFP4 работают на Blackwell и Rubin, но не на Ada.<a class="src" data-source="trtllm-quantization" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.3.0/docs/source/features/quantization.md" target="_blank" rel="noreferrer">TensorRT LLM 1.3.0, Quantization</a> L4 относится к поколению Ada, поэтому для неё мы остаёмся на FP8. Потеря качества при четырёх битах и её проверка описаны в <a href="#s-9-3" data-secref="9.3">разделе 9.3</a> и <a href="#s-9-5" data-secref="9.5">разделе 9.5</a>.</p>
+
+<h4 data-level="3">Сноска о разреженности</h4>
+
+<p data-level="3">Разреженность (sparsity) удваивает заявленную скорость при условии, что в каждой четвёрке соседних весов два равны нулю.<a class="src" data-source="nvidia-sparsity" href="https://developer.nvidia.com/blog/accelerating-inference-with-sparsity-using-ampere-and-tensorrt/" target="_blank" rel="noreferrer">NVIDIA, разреженность в поколении Ampere</a> Для этого модель нужно специально сократить и проверить заново. Опубликованный файл Qwen3 8B FP8 такой подготовки не проходил, поэтому во всех расчётах книги используется скорость без разреженности. Для карт рабочих станций NVIDIA печатает одно число AI TOPS и поясняет, что это FP4 с разреженностью. Скорость FP8 без разреженности тогда в четыре раза меньше.</p>
+
+<h4 data-level="3">Почему пиковые скорости несравнимы</h4>
+
+<p data-level="3">Пиковая скорость равна числу операций, которое блоки выполнили бы на повышенной частоте при непрерывной подаче данных. Она ничего не сообщает о памяти и о пределе мощности. Сравнение двух таких чисел имеет смысл только при одинаковых условиях.</p>
+
+<ul data-level="3">
+<li>Формат должен совпадать. У MI455X для FP8 указано <data data-kind="cited" data-ref="amd-mi455x">20 100</data> трлн операций, а для INT8 без разреженности <data data-kind="cited" data-ref="amd-mi455x">5 000</data> трлн, то есть в четыре раза меньше.</li>
+<li>Разреженность должна быть учтена у обеих карт или ни у одной.</li>
+<li>Исполнение карты должно совпадать. H200 в виде модуля и H200 NVL с шиной PCIe имеют разные скорости FP8 и разную мощность.</li>
+<li>Документ должен быть одной даты, и отметку о предварительных данных нужно сохранить рядом с числом.</li>
+</ul>
+
+<h4 data-level="3">Внешняя проверка: MLPerf Inference</h4>
+
+<p data-level="3">Результаты MLPerf® Inference позволяют проверить расчёт на чужих измерениях, потому что модель, набор запросов и требования к точности заданы правилами. В выпуске 6.1 компания Cisco представила сервер UCS C845A M8 с двумя наборами карт.<a class="src" data-source="mlperf-inference-v61" href="https://github.com/mlcommons/inference_results_v6.1/blob/main/summary.csv" target="_blank" rel="noreferrer">MLPerf Inference v6.1, сводная таблица</a> На модели Llama 3.1 8B с весами FP4, в закрытом разделе и сценарии Offline, восемь карт RTX PRO 4500 дали <data data-kind="cited" data-ref="mlperf-inference-v61">18 800,9 токенов/с</data>, а восемь RTX PRO 6000 SE дали <data data-kind="cited" data-ref="mlperf-inference-v61">50 453,7 токенов/с</data>.</p>
+
+<p data-level="3">Отношение результатов равно <data data-kind="computed" data-ref="accelerator_table">2,7</data>. Заявленные скорости FP8 серверных версий этих карт отличаются в <data data-kind="computed" data-ref="accelerator_table">2,5</data> раза, а пропускная способность памяти в <data data-kind="computed" data-ref="accelerator_table">2,0</data> раза. Результат ближе к отношению вычислений, и это согласуется с профилем испытания: модель сокращает газетные статьи, и ответ содержит не больше 128 токенов.<a class="src" data-source="mlperf-llama31-rules" href="https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc" target="_blank" rel="noreferrer">Правила MLPerf Inference</a> Мощность карт отличается сильнее, в <data data-kind="computed" data-ref="accelerator_table">3,6</data> раза.</p>
+
+<p data-level="3">Из этих чисел нельзя вывести скорость на нагрузке Helix. Процессоры двух серверов различаются, исполнение RTX PRO 4500 в заявке не указано, а сценарий Offline отправляет все запросы сразу и не ограничивает задержку. Для своей нагрузки проводят испытание из <a href="#ch-3" data-secref="3">главы 3</a>. MLPerf является товарным знаком MLCommons Association. Данные получены из репозитория MLCommons 29 декабря 2026 года, отношения чисел рассчитаны нами.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>У карты A в 1,8 раза больше операций FP8, чем у карты B, а пропускная способность памяти больше на 8 %. Кому станет заметно лучше после перехода с B на A?</summary>
+<div class="ans"><p>Выиграют пользователи с длинными запросами и короткими ответами, потому что prefill сократится почти вдвое. В диалоге с длинными ответами текст будет появляться быстрее только на несколько процентов. Перед сравнением нужно убедиться, что оба числа FP8 приведены без разреженности.</p></div>
+</details>
+<details>
+<summary>Почему две карты по 600 Вт не помещаются в шкаф на 1,5 кВт, хотя их сумма равна 1,2 кВт?</summary>
+<div class="ans"><p>Бюджет относится ко всему шкафу. К мощности карт добавляются процессоры, память, вентиляторы, потери блока питания и остальное оборудование. При допущениях раздела 4.5 получается 1 767 Вт. Кроме того, часть бюджета должна оставаться свободной.</p></div>
+</details>
+<details>
+<summary>Завод предлагает заменить L4 картой другого производителя на 24 ГБ с более быстрой памятью. Что проверить, кроме скорости?</summary>
+<div class="ans"><p>Сначала проверяют, называет ли документация сервера эту карту и поддерживает ли он на ней веса FP8. Если нужен другой формат весов, качество ответов оценивают заново. Затем проверяют охлаждение и размеры карты в узле, мощность шкафа и время до первого токена при нескольких одновременных запросах, потому что скорость вычислений у новой карты может быть ниже.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Объём памяти определяет число запросов, её пропускная способность ограничивает decode, скорость вычислений ограничивает prefill, а мощность определяет, сколько карт выдержит шкаф.</li>
+<li>Заявленные скорости сравнивают только в одном формате и без разреженности. Рядом с числом записывают документ и дату.</li>
+<li>Время карты на один запрос складывается из prefill, чтения кэша и доли чтения весов. Наибольшая часть показывает, какая характеристика ограничивает карту.</li>
+<li>Для завода Helix подходят две карты L4, а для центрального парка — три карты RTX PRO 4500 SE. Оба вывода получены расчётом и требуют испытания под нагрузкой.</li>
+<li>Бюджет шкафа сравнивают с мощностью всего узла и оставляют запас. Поддержку карты и формата весов проверяют в документации нужной версии сервера.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#s-1-4" data-secref="1.4">Раздел 1.4: пределы prefill и decode</a>
+<a href="#s-2-5" data-secref="2.5">Раздел 2.5: сколько последовательностей помещается</a>
+<a href="#ch-5" data-secref="5">Глава 5: выбор сервера модели</a>
+<a href="#ch-10" data-secref="10">Глава 10: одна модель на нескольких картах</a>
+<a href="#ch-17" data-secref="17">Глава 17: стоимость</a>
+</p>
+</div>
+</section>

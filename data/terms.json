@@ -1,0 +1,1369 @@
+{
+ "_comment": "The vocabulary of the book; tools/check_terms.py enforces forbidden variants and the expansion of abbreviations.",
+ "glossary": [
+  {
+   "en": "serving",
+   "ru": "обслуживание модели"
+  },
+  {
+   "en": "model server",
+   "ru": "сервер модели"
+  },
+  {
+   "en": "inference",
+   "ru": "исполнение модели"
+  },
+  {
+   "en": "prefill phase",
+   "ru": "фаза prefill"
+  },
+  {
+   "en": "decode phase",
+   "ru": "фаза decode"
+  },
+  {
+   "en": "KV cache",
+   "ru": "KV-кэш"
+  },
+  {
+   "en": "continuous batching",
+   "ru": "непрерывный батчинг"
+  },
+  {
+   "en": "batch",
+   "ru": "батч"
+  },
+  {
+   "en": "batch processing",
+   "ru": "пакетная обработка"
+  },
+  {
+   "en": "throughput",
+   "ru": "пропускная способность сервера"
+  },
+  {
+   "en": "memory bandwidth",
+   "ru": "пропускная способность памяти"
+  },
+  {
+   "en": "goodput",
+   "ru": "goodput (несклоняемое)"
+  },
+  {
+   "en": "time to first token, TTFT",
+   "ru": "время до первого токена (TTFT)"
+  },
+  {
+   "en": "inter-token latency, ITL",
+   "ru": "время между токенами (ITL)"
+  },
+  {
+   "en": "time per output token, TPOT",
+   "ru": "среднее время на токен (TPOT)"
+  },
+  {
+   "en": "service level objective, SLO",
+   "ru": "целевой уровень обслуживания (SLO)"
+  },
+  {
+   "en": "preemption",
+   "ru": "вытеснение последовательности"
+  },
+  {
+   "en": "eviction",
+   "ru": "удаление блока из кэша"
+  },
+  {
+   "en": "offloading",
+   "ru": "выгрузка кэша"
+  },
+  {
+   "en": "speculative decoding",
+   "ru": "спекулятивное декодирование"
+  },
+  {
+   "en": "draft model",
+   "ru": "черновая модель"
+  },
+  {
+   "en": "quantisation",
+   "ru": "квантизация"
+  },
+  {
+   "en": "chunked prefill",
+   "ru": "prefill по частям"
+  },
+  {
+   "en": "prefix cache",
+   "ru": "кэш префиксов"
+  },
+  {
+   "en": "disaggregation",
+   "ru": "разделение prefill и decode"
+  },
+  {
+   "en": "interconnect",
+   "ru": "межсоединение"
+  },
+  {
+   "en": "tenant",
+   "ru": "арендатор"
+  },
+  {
+   "en": "fair sharing",
+   "ru": "справедливое распределение"
+  },
+  {
+   "en": "router",
+   "ru": "маршрутизатор"
+  },
+  {
+   "en": "admission control",
+   "ru": "контроль допуска"
+  },
+  {
+   "en": "cold start",
+   "ru": "холодный старт"
+  },
+  {
+   "en": "rollout",
+   "ru": "выпуск"
+  },
+  {
+   "en": "canary rollout",
+   "ru": "пробный выпуск"
+  },
+  {
+   "en": "rollback",
+   "ru": "откат"
+  },
+  {
+   "en": "drain",
+   "ru": "вывод из обслуживания"
+  },
+  {
+   "en": "utilisation",
+   "ru": "загрузка"
+  },
+  {
+   "en": "headroom",
+   "ru": "запас"
+  },
+  {
+   "en": "weights",
+   "ru": "веса"
+  },
+  {
+   "en": "checkpoint",
+   "ru": "файл весов"
+  },
+  {
+   "en": "open-weights model",
+   "ru": "модель с открытыми весами"
+  },
+  {
+   "en": "air-gapped site",
+   "ru": "изолированная площадка"
+  },
+  {
+   "en": "sequence",
+   "ru": "последовательность"
+  },
+  {
+   "en": "block (page) of the KV cache",
+   "ru": "блок KV-кэша"
+  },
+  {
+   "en": "attention head",
+   "ru": "голова внимания"
+  },
+  {
+   "en": "sliding window",
+   "ru": "скользящее окно"
+  },
+  {
+   "en": "accelerator",
+   "ru": "ускоритель"
+  },
+  {
+   "en": "reserve",
+   "ru": "резерв памяти"
+  },
+  {
+   "en": "generation",
+   "ru": "порождение"
+  },
+  {
+   "en": "request rate",
+   "ru": "частота запросов"
+  },
+  {
+   "en": "token",
+   "ru": "токен"
+  },
+  {
+   "en": "step",
+   "ru": "шаг"
+  },
+  {
+   "en": "scheduler",
+   "ru": "планировщик"
+  },
+  {
+   "en": "arithmetic intensity",
+   "ru": "арифметическая интенсивность"
+  },
+  {
+   "en": "roofline model",
+   "ru": "модель roofline"
+  },
+  {
+   "en": "server-sent events",
+   "ru": "события, отправляемые сервером (server-sent events)"
+  },
+  {
+   "en": "compute rate",
+   "ru": "скорость вычислений"
+  },
+  {
+   "en": "embedding table",
+   "ru": "таблица векторов токенов"
+  },
+  {
+   "en": "open loop",
+   "ru": "открытый цикл нагрузки"
+  },
+  {
+   "en": "closed loop",
+   "ru": "закрытый цикл нагрузки"
+  },
+  {
+   "en": "coordinated omission",
+   "ru": "согласованный пропуск"
+  },
+  {
+   "en": "arrival process",
+   "ru": "поток поступления запросов"
+  },
+  {
+   "en": "coefficient of variation, CV",
+   "ru": "коэффициент вариации (CV)"
+  },
+  {
+   "en": "burstiness",
+   "ru": "неравномерность потока"
+  },
+  {
+   "en": "saturation curve",
+   "ru": "кривая насыщения"
+  },
+  {
+   "en": "percentile",
+   "ru": "процентиль"
+  },
+  {
+   "en": "warm-up",
+   "ru": "прогрев"
+  },
+  {
+   "en": "confidence interval",
+   "ru": "доверительный интервал"
+  },
+  {
+   "en": "end-to-end latency",
+   "ru": "полная задержка"
+  },
+  {
+   "en": "static batch",
+   "ru": "статический батч"
+  },
+  {
+   "en": "padding",
+   "ru": "дополнение"
+  },
+  {
+   "en": "iteration-level scheduling",
+   "ru": "планирование на уровне шага"
+  },
+  {
+   "en": "token budget",
+   "ru": "бюджет токенов шага"
+  },
+  {
+   "en": "block table",
+   "ru": "таблица блоков"
+  },
+  {
+   "en": "internal fragmentation",
+   "ru": "внутренняя фрагментация"
+  },
+  {
+   "en": "slot",
+   "ru": "слот"
+  },
+  {
+   "en": "starvation",
+   "ru": "голодание"
+  },
+  {
+   "en": "ageing",
+   "ru": "старение"
+  },
+  {
+   "en": "compute units",
+   "ru": "вычислительные блоки"
+  },
+  {
+   "en": "on-chip cache",
+   "ru": "кэш на кристалле"
+  },
+  {
+   "en": "device memory",
+   "ru": "память карты"
+  },
+  {
+   "en": "links",
+   "ru": "каналы"
+  },
+  {
+   "en": "load profile",
+   "ru": "профиль нагрузки"
+  },
+  {
+   "en": "thermal design power, TDP",
+   "ru": "расчётная тепловая мощность (TDP)"
+  },
+  {
+   "en": "system power",
+   "ru": "мощность узла"
+  },
+  {
+   "en": "sparsity",
+   "ru": "разреженность"
+  },
+  {
+   "en": "power limit",
+   "ru": "предел мощности"
+  },
+  {
+   "en": "liveness check",
+   "ru": "проверка живости"
+  },
+  {
+   "en": "readiness check",
+   "ru": "проверка готовности"
+  },
+  {
+   "en": "hard requirement",
+   "ru": "обязательное требование"
+  },
+  {
+   "en": "weighted criterion",
+   "ru": "взвешенный критерий"
+  },
+  {
+   "en": "worker",
+   "ru": "исполнитель"
+  },
+  {
+   "en": "chat template",
+   "ru": "шаблон диалога"
+  },
+  {
+   "en": "CUDA graph",
+   "ru": "граф CUDA"
+  },
+  {
+   "en": "compilation",
+   "ru": "компиляция"
+  },
+  {
+   "en": "image hash",
+   "ru": "хеш образа"
+  },
+  {
+   "en": "scale",
+   "ru": "масштаб"
+  },
+  {
+   "en": "zero point",
+   "ru": "нулевая точка"
+  },
+  {
+   "en": "granularity",
+   "ru": "гранулярность"
+  },
+  {
+   "en": "calibration",
+   "ru": "калибровка"
+  },
+  {
+   "en": "outlier",
+   "ru": "выброс"
+  },
+  {
+   "en": "quality gate",
+   "ru": "ворота качества"
+  },
+  {
+   "en": "non-inferiority margin",
+   "ru": "допуск"
+  },
+  {
+   "en": "paired comparison",
+   "ru": "парное сравнение"
+  },
+  {
+   "en": "expert router",
+   "ru": "маршрутизатор экспертов"
+  },
+  {
+   "en": "perplexity",
+   "ru": "перплексия"
+  },
+  {
+   "en": "quantisation recipe",
+   "ru": "рецепт квантизации"
+  },
+  {
+   "en": "prefix",
+   "ru": "префикс"
+  },
+  {
+   "en": "hit rate",
+   "ru": "доля попаданий"
+  },
+  {
+   "en": "block hash",
+   "ru": "хеш блока"
+  },
+  {
+   "en": "reference count",
+   "ru": "счётчик ссылок"
+  },
+  {
+   "en": "prefix tree (radix tree)",
+   "ru": "дерево префиксов"
+  },
+  {
+   "en": "working set",
+   "ru": "рабочий набор"
+  },
+  {
+   "en": "break-even",
+   "ru": "точка безубыточности"
+  },
+  {
+   "en": "cache salt",
+   "ru": "соль хеша"
+  },
+  {
+   "en": "timing side channel",
+   "ru": "побочный канал по времени"
+  },
+  {
+   "en": "cache-aware scheduling",
+   "ru": "планирование с учётом кэша"
+  },
+  {
+   "en": "draft token",
+   "ru": "черновой токен"
+  },
+  {
+   "en": "target model",
+   "ru": "основная модель"
+  },
+  {
+   "en": "speculation depth",
+   "ru": "глубина черновика"
+  },
+  {
+   "en": "round",
+   "ru": "раунд"
+  },
+  {
+   "en": "acceptance rate",
+   "ru": "вероятность приёма"
+  },
+  {
+   "en": "n-gram",
+   "ru": "n-грамма"
+  },
+  {
+   "en": "multi-token prediction, MTP",
+   "ru": "многотокенное предсказание (MTP)"
+  },
+  {
+   "en": "trust boundary",
+   "ru": "граница доверия"
+  },
+  {
+   "en": "manifest",
+   "ru": "манифест"
+  },
+  {
+   "en": "signature",
+   "ru": "подпись"
+  },
+  {
+   "en": "transparency log",
+   "ru": "журнал прозрачности"
+  },
+  {
+   "en": "bundle",
+   "ru": "пакет"
+  },
+  {
+   "en": "advisory",
+   "ru": "бюллетень безопасности"
+  },
+  {
+   "en": "licence register",
+   "ru": "реестр лицензий"
+  },
+  {
+   "en": "derivative weights",
+   "ru": "производные веса"
+  },
+  {
+   "en": "tensor parallelism",
+   "ru": "тензорный параллелизм"
+  },
+  {
+   "en": "pipeline parallelism",
+   "ru": "конвейерный параллелизм"
+  },
+  {
+   "en": "data parallelism",
+   "ru": "параллелизм по данным"
+  },
+  {
+   "en": "expert parallelism",
+   "ru": "параллелизм по экспертам"
+  },
+  {
+   "en": "stage",
+   "ru": "ступень конвейера"
+  },
+  {
+   "en": "bubble",
+   "ru": "простой ступени"
+  },
+  {
+   "en": "micro-batch",
+   "ru": "микропакет"
+  },
+  {
+   "en": "collective operation",
+   "ru": "коллективная операция"
+  },
+  {
+   "en": "all-reduce",
+   "ru": "суммирование с раздачей"
+  },
+  {
+   "en": "all-gather",
+   "ru": "сбор с раздачей"
+  },
+  {
+   "en": "reduce-scatter",
+   "ru": "суммирование с распределением"
+  },
+  {
+   "en": "all-to-all",
+   "ru": "обмен каждого с каждым"
+  },
+  {
+   "en": "expert",
+   "ru": "эксперт"
+  },
+  {
+   "en": "shared expert",
+   "ru": "общий эксперт"
+  },
+  {
+   "en": "redundant expert",
+   "ru": "избыточная копия эксперта"
+  },
+  {
+   "en": "rank",
+   "ru": "номер участника"
+  },
+  {
+   "en": "head node",
+   "ru": "головной узел"
+  },
+  {
+   "en": "balancedness",
+   "ru": "сбалансированность"
+  },
+  {
+   "en": "routing policy",
+   "ru": "правило маршрутизации"
+  },
+  {
+   "en": "round robin",
+   "ru": "раздача по кругу"
+  },
+  {
+   "en": "least load",
+   "ru": "наименьшая нагрузка"
+  },
+  {
+   "en": "session affinity",
+   "ru": "привязка сеанса"
+  },
+  {
+   "en": "consistent hashing",
+   "ru": "согласованное хеширование"
+  },
+  {
+   "en": "prefix-aware routing",
+   "ru": "маршрутизация по префиксу"
+  },
+  {
+   "en": "hot spot",
+   "ru": "горячая точка"
+  },
+  {
+   "en": "Endpoint Picker, EPP",
+   "ru": "Endpoint Picker (EPP), служба выбора реплики"
+  },
+  {
+   "en": "InferencePool",
+   "ru": "InferencePool, пул реплик"
+  },
+  {
+   "en": "prefill/decode disaggregation",
+   "ru": "разделение prefill и decode"
+  },
+  {
+   "en": "prefill pool",
+   "ru": "пул prefill"
+  },
+  {
+   "en": "decode pool",
+   "ru": "пул decode"
+  },
+  {
+   "en": "connector",
+   "ru": "соединитель"
+  },
+  {
+   "en": "layer-wise transfer",
+   "ru": "передача по слоям"
+  },
+  {
+   "en": "sidecar",
+   "ru": "вспомогательный контейнер"
+  },
+  {
+   "en": "device plugin",
+   "ru": "плагин устройств"
+  },
+  {
+   "en": "extended resource",
+   "ru": "расширенный ресурс"
+  },
+  {
+   "en": "taint",
+   "ru": "ограничение узла"
+  },
+  {
+   "en": "toleration",
+   "ru": "допуск"
+  },
+  {
+   "en": "grace period",
+   "ru": "срок завершения"
+  },
+  {
+   "en": "dynamic resource allocation, DRA",
+   "ru": "динамическое выделение ресурсов (DRA)"
+  },
+  {
+   "en": "gang scheduling",
+   "ru": "групповое планирование"
+  },
+  {
+   "en": "leader pod",
+   "ru": "ведущий под"
+  },
+  {
+   "en": "worker pod",
+   "ru": "ведомый под"
+  },
+  {
+   "en": "time-slicing",
+   "ru": "разделение времени"
+  },
+  {
+   "en": "startup probe",
+   "ru": "проверка запуска"
+  },
+  {
+   "en": "replica",
+   "ru": "реплика"
+  },
+  {
+   "en": "scaling signal",
+   "ru": "сигнал масштабирования"
+  },
+  {
+   "en": "stabilisation window",
+   "ru": "окно стабилизации"
+  },
+  {
+   "en": "image volume",
+   "ru": "том из образа"
+  },
+  {
+   "en": "scaling to zero",
+   "ru": "масштабирование до нуля"
+  },
+  {
+   "en": "replica-hour",
+   "ru": "реплико-час"
+  },
+  {
+   "en": "sleep mode",
+   "ru": "режим сна"
+  },
+  {
+   "en": "lazy pulling",
+   "ru": "отложенная загрузка образа"
+  },
+  {
+   "en": "graph capture",
+   "ru": "запись графов"
+  },
+  {
+   "en": "observability",
+   "ru": "наблюдаемость"
+  },
+  {
+   "en": "counter",
+   "ru": "счётчик"
+  },
+  {
+   "en": "histogram",
+   "ru": "гистограмма"
+  },
+  {
+   "en": "error budget",
+   "ru": "бюджет ошибок"
+  },
+  {
+   "en": "burn rate",
+   "ru": "скорость расхода бюджета"
+  },
+  {
+   "en": "alert",
+   "ru": "оповещение"
+  },
+  {
+   "en": "page (alert)",
+   "ru": "вызов дежурного"
+  },
+  {
+   "en": "false alarm",
+   "ru": "ложная тревога"
+  },
+  {
+   "en": "tracing",
+   "ru": "трассировка"
+  },
+  {
+   "en": "row remapping",
+   "ru": "замена строк памяти"
+  },
+  {
+   "en": "card reset",
+   "ru": "сброс карты"
+  },
+  {
+   "en": "disruption budget",
+   "ru": "бюджет прерываний"
+  },
+  {
+   "en": "batch invariance",
+   "ru": "независимость от батча"
+  },
+  {
+   "en": "synthetic request",
+   "ru": "искусственный запрос"
+  },
+  {
+   "en": "noisy tenant",
+   "ru": "шумный арендатор"
+  },
+  {
+   "en": "virtual token counter, VTC",
+   "ru": "виртуальный счётчик токенов (VTC)"
+  },
+  {
+   "en": "token bucket",
+   "ru": "корзина токенов"
+  },
+  {
+   "en": "quota",
+   "ru": "квота"
+  },
+  {
+   "en": "adapter",
+   "ru": "адаптер"
+  },
+  {
+   "en": "adapter slot",
+   "ru": "слот адаптера"
+  },
+  {
+   "en": "work-conserving",
+   "ru": "без простоя при наличии очереди"
+  },
+  {
+   "en": "chargeback",
+   "ru": "внутренний перерасчёт затрат"
+  },
+  {
+   "en": "cardinality",
+   "ru": "кардинальность"
+  },
+  {
+   "en": "reservation",
+   "ru": "резерв квоты"
+  },
+  {
+   "en": "depreciation",
+   "ru": "амортизация"
+  },
+  {
+   "en": "managed service",
+   "ru": "управляемый сервис"
+  },
+  {
+   "en": "sizing report",
+   "ru": "отчёт о мощности"
+  },
+  {
+   "en": "spare card",
+   "ru": "запасная карта"
+  },
+  {
+   "en": "price list",
+   "ru": "прайс-лист"
+  }
+ ],
+ "forbidden": {
+  "ru": [
+   {
+    "pattern": "сервинг\\w*",
+    "use": "обслуживание модели"
+   },
+   {
+    "pattern": "инференс\\w*",
+    "use": "исполнение модели"
+   },
+   {
+    "pattern": "пре-?филл\\w*|префил\\w*",
+    "use": "prefill"
+   },
+   {
+    "pattern": "декод(?:а|у|ом|е)?",
+    "use": "decode"
+   },
+   {
+    "pattern": "кеш\\w*",
+    "use": "кэш"
+   },
+   {
+    "pattern": "оффлоад\\w*|офлоад\\w*",
+    "use": "выгрузка"
+   },
+   {
+    "pattern": "квантовани\\w*",
+    "use": "квантизация"
+   },
+   {
+    "pattern": "дезагрегац\\w*",
+    "use": "разделение prefill и decode"
+   },
+   {
+    "pattern": "интерконнект\\w*",
+    "use": "межсоединение"
+   },
+   {
+    "pattern": "тенант\\w*",
+    "use": "арендатор"
+   },
+   {
+    "pattern": "роутер\\w*|роутинг\\w*",
+    "use": "маршрутизатор, маршрутизация"
+   },
+   {
+    "pattern": "раскатк\\w*|раскатыва\\w*",
+    "use": "выпуск"
+   },
+   {
+    "pattern": "дрейн\\w*",
+    "use": "вывод из обслуживания"
+   },
+   {
+    "pattern": "утилизац\\w*",
+    "use": "загрузка"
+   },
+   {
+    "pattern": "чекп[ои]йнт\\w*|чекпоинт\\w*",
+    "use": "файл весов"
+   },
+   {
+    "pattern": "гудпут\\w*",
+    "use": "goodput"
+   },
+   {
+    "pattern": "латентност\\w*",
+    "use": "задержка"
+   },
+   {
+    "pattern": "перформанс\\w*",
+    "use": "производительность"
+   },
+   {
+    "pattern": "бенчмарк\\w*",
+    "use": "испытание"
+   },
+   {
+    "pattern": "промпт-кэш\\w*",
+    "use": "кэш префиксов"
+   },
+   {
+    "pattern": "деплой\\w*",
+    "use": "развёртывание"
+   },
+   {
+    "pattern": "эндпо[ий]нт\\w*",
+    "use": "конечная точка"
+   },
+   {
+    "pattern": "токенов/сек\\w*",
+    "use": "токенов/с"
+   },
+   {
+    "pattern": "генераци\\w*",
+    "use": "порождение"
+   },
+   {
+    "pattern": "железо|железа|железе|железом",
+    "use": "ускоритель, узел, оборудование"
+   },
+   {
+    "pattern": "карточк\\w*",
+    "use": "карта, ускоритель"
+   },
+   {
+    "pattern": "задеплоить|фича\\w*|фичи",
+    "use": ""
+   }
+  ],
+  "en": [
+   {
+    "pattern": "KV-cache",
+    "use": "KV cache"
+   },
+   {
+    "pattern": "GPU utili[sz]ation as headroom",
+    "use": "headroom"
+   },
+   {
+    "pattern": "tokens/sec\\w*|tok/s",
+    "use": "tokens/s"
+   },
+   {
+    "pattern": "leverag\\w*",
+    "use": "use"
+   },
+   {
+    "pattern": "utilis(?:e|es|ed|ing)",
+    "use": "use"
+   },
+   {
+    "pattern": "blazing\\w*|seamless\\w*",
+    "use": ""
+   }
+  ]
+ },
+ "abbreviations": {
+  "CRD": {
+   "ru": "определение пользовательского ресурса",
+   "en": "custom resource definition"
+  },
+  "DP": {
+   "ru": "параллелизм по данным",
+   "en": "data parallelism"
+  },
+  "DRA": {
+   "ru": "динамическое выделение ресурсов",
+   "en": "dynamic resource allocation"
+  },
+  "DSA": {
+   "ru": "разреженное внимание DeepSeek",
+   "en": "DeepSeek Sparse Attention"
+  },
+  "MSE": {
+   "ru": "средний квадрат ошибки",
+   "en": "mean squared error"
+  },
+  "NFS": {
+   "ru": "сетевая файловая система",
+   "en": "network file system"
+  },
+  "ECC": {
+   "ru": "код коррекции ошибок",
+   "en": "error-correcting code"
+  },
+  "EP": {
+   "ru": "параллелизм по экспертам",
+   "en": "expert parallelism"
+  },
+  "FLOPS": {
+   "ru": "операции с плавающей точкой в секунду",
+   "en": "floating-point operations per second"
+  },
+  "FP8": {
+   "ru": "восьмибитный формат с плавающей точкой",
+   "en": "eight-bit floating point"
+  },
+  "GQA": {
+   "ru": "групповое внимание",
+   "en": "grouped-query attention"
+  },
+  "HBM": {
+   "ru": "память с высокой пропускной способностью",
+   "en": "high-bandwidth memory"
+  },
+  "HPA": {
+   "ru": "горизонтальное автомасштабирование подов",
+   "en": "Horizontal Pod Autoscaler"
+  },
+  "INT4": {
+   "ru": "четырёхбитный целочисленный формат",
+   "en": "four-bit integer"
+  },
+  "INT8": {
+   "ru": "восьмибитный целочисленный формат",
+   "en": "eight-bit integer"
+  },
+  "ITL": {
+   "ru": "время между токенами",
+   "en": "inter-token latency"
+  },
+  "KEDA": {
+   "ru": "Kubernetes Event-driven Autoscaling",
+   "en": "Kubernetes Event-driven Autoscaling"
+  },
+  "KV": {
+   "ru": "ключи и значения",
+   "en": "key and value"
+  },
+  "LWS": {
+   "ru": "LeaderWorkerSet",
+   "en": "LeaderWorkerSet"
+  },
+  "LoRA": {
+   "ru": "низкоранговая адаптация",
+   "en": "low-rank adaptation"
+  },
+  "MES": {
+   "ru": "система управления производством",
+   "en": "manufacturing execution system"
+  },
+  "MHA": {
+   "ru": "многоголовое внимание",
+   "en": "multi-head attention"
+  },
+  "MLA": {
+   "ru": "внимание с латентными векторами",
+   "en": "multi-head latent attention"
+  },
+  "MQA": {
+   "ru": "внимание с общими ключами и значениями",
+   "en": "multi-query attention"
+  },
+  "MTP": {
+   "ru": "предсказание нескольких токенов",
+   "en": "multi-token prediction"
+  },
+  "MoE": {
+   "ru": "смесь экспертов",
+   "en": "mixture of experts"
+  },
+  "NUMA": {
+   "ru": "неоднородный доступ к памяти",
+   "en": "non-uniform memory access"
+  },
+  "OOM": {
+   "ru": "нехватка памяти",
+   "en": "out of memory"
+  },
+  "OT": {
+   "ru": "промышленные системы управления",
+   "en": "operational technology"
+  },
+  "PHI": {
+   "ru": "персональные медицинские данные",
+   "en": "protected health information"
+  },
+  "PP": {
+   "ru": "конвейерный параллелизм",
+   "en": "pipeline parallelism"
+  },
+  "RDMA": {
+   "ru": "удалённый прямой доступ к памяти",
+   "en": "remote direct memory access"
+  },
+  "SBOM": {
+   "ru": "перечень состава программного обеспечения",
+   "en": "software bill of materials"
+  },
+  "SLA": {
+   "ru": "соглашение об уровне обслуживания",
+   "en": "service level agreement"
+  },
+  "SLO": {
+   "ru": "целевой уровень обслуживания",
+   "en": "service level objective"
+  },
+  "TCO": {
+   "ru": "совокупная стоимость владения",
+   "en": "total cost of ownership"
+  },
+  "TP": {
+   "ru": "тензорный параллелизм",
+   "en": "tensor parallelism"
+  },
+  "TPOT": {
+   "ru": "среднее время на токен",
+   "en": "time per output token"
+  },
+  "TPU": {
+   "ru": "тензорный процессор",
+   "en": "tensor processing unit"
+  },
+  "TTFT": {
+   "ru": "время до первого токена",
+   "en": "time to first token"
+  },
+  "BF16": {
+   "ru": "шестнадцатибитный формат bfloat16",
+   "en": "16-bit bfloat16 format"
+  },
+  "CV": {
+   "ru": "коэффициент вариации",
+   "en": "coefficient of variation"
+  },
+  "FCFS": {
+   "ru": "в порядке поступления",
+   "en": "first-come, first-served"
+  },
+  "GDDR": {
+   "ru": "видеопамять с удвоенной скоростью передачи",
+   "en": "graphics double data rate memory"
+  },
+  "TDP": {
+   "ru": "расчётная тепловая мощность",
+   "en": "thermal design power"
+  },
+  "FP4": {
+   "ru": "четырёхбитный формат с плавающей точкой",
+   "en": "four-bit floating point"
+  },
+  "FP16": {
+   "ru": "шестнадцатибитный формат с плавающей точкой",
+   "en": "16-bit floating point"
+  },
+  "LRU": {
+   "ru": "давно не использованный удаляется первым",
+   "en": "least recently used"
+  },
+  "CVE": {
+   "ru": "общий перечень уязвимостей",
+   "en": "common vulnerabilities and exposures"
+  },
+  "HMAC": {
+   "ru": "код подлинности на общем ключе",
+   "en": "hash-based message authentication code"
+  },
+  "NCCL": {
+   "ru": "библиотека коллективных обменов NVIDIA",
+   "en": "NVIDIA Collective Communications Library"
+  },
+  "RoCE": {
+   "ru": "RDMA поверх Ethernet",
+   "en": "RDMA over Converged Ethernet"
+  },
+  "EPLB": {
+   "ru": "балансировщик параллелизма по экспертам",
+   "en": "expert parallelism load balancer"
+  },
+  "EPP": {
+   "ru": "служба выбора реплики (Endpoint Picker)",
+   "en": "Endpoint Picker"
+  },
+  "UCX": {
+   "ru": "библиотека обмена Unified Communication X",
+   "en": "Unified Communication X"
+  },
+  "CEL": {
+   "ru": "язык выражений Common Expression Language",
+   "en": "Common Expression Language"
+  },
+  "MIG": {
+   "ru": "аппаратное разделение карты на экземпляры",
+   "en": "multi-instance GPU"
+  },
+  "MPS": {
+   "ru": "служба одновременной работы процессов на карте",
+   "en": "multi-process service"
+  },
+  "DCGM": {
+   "ru": "диспетчер карт NVIDIA для центров обработки данных",
+   "en": "NVIDIA Data Center GPU Manager"
+  },
+  "OCI": {
+   "ru": "открытый формат образов контейнеров",
+   "en": "Open Container Initiative"
+  },
+  "SRE": {
+   "ru": "обеспечение надёжности сервисов",
+   "en": "Site Reliability Engineering"
+  },
+  "GSP": {
+   "ru": "системный процессор карты",
+   "en": "GPU System Processor"
+  },
+  "VTC": {
+   "ru": "виртуальный счётчик токенов",
+   "en": "virtual token counter"
+  },
+  "FIFO": {
+   "ru": "первым пришёл — первым обслужен",
+   "en": "first in, first out"
+  },
+  "PUE": {
+   "ru": "коэффициент эффективности использования энергии",
+   "en": "power usage effectiveness"
+  }
+ },
+ "common": [
+  "AMD",
+  "API",
+  "AWQ",
+  "AWS",
+  "BY",
+  "CC",
+  "CF2",
+  "CF3",
+  "CF4",
+  "CF6",
+  "CI",
+  "CLI",
+  "CPU",
+  "CSS",
+  "CSV",
+  "CUDA",
+  "DGX",
+  "DNS",
+  "EAGLE",
+  "EU",
+  "GB",
+  "GGUF",
+  "GIL",
+  "GPTQ",
+  "GPU",
+  "HTML",
+  "HTTP",
+  "HTTPS",
+  "IBM",
+  "ID",
+  "II",
+  "III",
+  "ISO",
+  "IV",
+  "JSON",
+  "KB",
+  "MB",
+  "MI",
+  "MIT",
+  "NVIDIA",
+  "NVL",
+  "OS",
+  "PCI",
+  "PDF",
+  "RAM",
+  "README",
+  "REST",
+  "SDK",
+  "SGLANG",
+  "SHA",
+  "SQL",
+  "SSD",
+  "SSH",
+  "SVG",
+  "TB",
+  "TLS",
+  "TSV",
+  "TV",
+  "UK",
+  "URL",
+  "US",
+  "USD",
+  "UTF",
+  "VI",
+  "YAML",
+  "AI",
+  "C845A",
+  "E4M3",
+  "E5M2",
+  "EPYC",
+  "L40S",
+  "LLM",
+  "MI300X",
+  "MI350P",
+  "MI400",
+  "MI455X",
+  "MXFP4",
+  "NVFP4",
+  "NVL72", "NVL8", "W4A8", "HGX", "GB10",
+  "PRO",
+  "RTX",
+  "SE",
+  "SFF",
+  "TOPS",
+  "UCS",
+  "LMSYS",
+  "BBH",
+  "ICH",
+  "MMLU",
+  "W4A16",
+  "W4A4",
+  "W8A8",
+  "VLLM",
+  "OPT",
+  "NIXL",
+  "PM9A3",
+  "GHSA",
+  "LICENSE",
+  "NOTICE",
+  "PKCS",
+  "TCP",
+  "UDP",
+  "GLM",
+  "H200",
+  "IP",
+  "NDR400",
+  "IB",
+  "NET",
+  "GB300",
+  "RFC"
+ ]
+}

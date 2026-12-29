@@ -1,0 +1,19 @@
+# Qwen3 30B-A3B для узлов Helix: веса в четырёх битах, активации в 16.
+# llm-compressor 0.16.0
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets: ["Linear"]
+      # выходная матрица и маршрутизатор экспертов остаются в 16 битах
+      ignore: ["lm_head", "re:.*mlp.gate$"]
+      dampening_frac: 0.01
+      actorder: "weight"
+      config_groups:
+        group_0:
+          targets: ["Linear"]
+          weights:
+            num_bits: 4
+            type: "int"
+            symmetric: true
+            strategy: "group"
+            group_size: 128

@@ -1,0 +1,936 @@
+<!-- ────────────────────────── CHAPTER 12 ────────────────────────── -->
+<section class="chapter" id="ch-12">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter twelve</p>
+    <span class="strata" role="img" aria-label="Layers E and F: accelerators and network, platform and operations">
+      <i></i><i></i><i></i><i></i><i data-s="E"></i><i data-s="F"></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-12"><span class="num">12</span>Kubernetes: placing models on accelerators</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>explain how a pod receives a card through a device plugin and through dynamic resource allocation;</li>
+<li>write a manifest for one replica that survives a slow start, an update and a shutdown;</li>
+<li>request cards by model with a DeviceClass and a ResourceClaimTemplate;</li>
+<li>run a model on two nodes as one unit with a LeaderWorkerSet;</li>
+<li>decide when a cluster needs gang scheduling and what it costs.</li>
+</ul>
+</div>
+
+<h3 id="s-12-1"><span class="num">12.1</span>The task: the Orion cluster</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Case CF4 · Orion Telecom</a></span>
+  <span class="tag">five business units</span>
+  <span class="tag">one fleet of models</span>
+  <span class="tag">L4 and H200 NVL cards</span>
+  <span>a telecom operator</span>
+</div>
+
+<p>Orion moves two models into one Kubernetes cluster. The shared assistant is Qwen3 8B in FP8 (eight-bit floating point). It runs as eight replicas, each on its own NVIDIA L4 card, with the settings of <a href="#s-6-6" data-secref="6.6">Section 6.6</a>. The model of the network operations unit is DeepSeek V3.2. It takes eight H200 NVL cards on two nodes, and <a href="#s-10-6" data-secref="10.6">Section 10.6</a> chose the layout of four cards by two pipeline stages.</p>
+
+<p>The case file does not describe the nodes, so we make an assumption. The cluster has two nodes with four L4 cards each and two nodes with four H200 NVL cards each. The two models occupy all sixteen cards, and nothing is left in reserve.</p>
+
+<p>Kubernetes was designed for programs that start quickly and can run on any node. These two models differ from such programs in four ways.</p>
+
+<ul>
+<li><b>The card has a model.</b> A replica of Qwen3 8B must not land on an H200 NVL, because DeepSeek V3.2 needs all of those cards.</li>
+<li><b>The start is slow.</b> The server first loads the weights and compiles, and until then it does not answer.</li>
+<li><b>There is no spare card.</b> An update cannot start a new replica beside an old one.</li>
+<li><b>Two nodes make one replica.</b> The pods of DeepSeek V3.2 are useful only together, and they fail together.</li>
+</ul>
+
+<p>The first three points concern the manifest of a single replica and the request for a card. The fourth needs a separate object that manages a group of pods. Changing the number of replicas under load belongs to <a href="#ch-13" data-secref="13">Chapter 13</a>, and choosing a replica for each request belongs to <a href="#ch-11" data-secref="11">Chapter 11</a>.</p>
+
+<h3 id="s-12-2"><span class="num">12.2</span>How a pod obtains an accelerator</h3>
+
+<dl class="def">
+<dt>Pod</dt>
+<dd>The smallest unit that Kubernetes places. It holds one or several containers that share a network address and always run on one node.</dd>
+<dt>Kubelet</dt>
+<dd>The Kubernetes agent on every node. It starts containers, runs health checks and stops containers.</dd>
+<dt>Device plugin</dt>
+<dd>A vendor's program on a node that tells the kubelet how many devices the node has and prepares them for containers.</dd>
+<dt>Extended resource</dt>
+<dd>A countable resource that Kubernetes does not know by itself, such as <code>nvidia.com/gpu</code>. A container requests it by number.</dd>
+<dt>Taint and toleration</dt>
+<dd>A taint on a node keeps pods away from it. A pod with a matching toleration may still be placed there.</dd>
+</dl>
+
+<p>Kubernetes itself knows nothing about cards. The device plugin reports their number, and the node then shows a resource such as <code>nvidia.com/gpu: 4</code>. The scheduler places a pod on a node where enough units are free. After that the kubelet picks the particular cards and passes them to the container.</p>
+
+<p>This path has fixed rules. The number is an integer and cannot be exceeded, and containers do not share a device.<a class="src" data-source="k8s-device-plugins" href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/" target="_blank" rel="noreferrer">Kubernetes, device plugins</a> The request is written in the <code>limits</code> section, and if <code>requests</code> is present as well, both values must be equal.<a class="src" data-source="k8s-gpu" href="https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/" target="_blank" rel="noreferrer">Kubernetes, scheduling GPUs</a> Unless the administrator has set up sharing, a container therefore receives a whole card, however little of it the container uses.</p>
+
+<p>The resource name says nothing about the model of the card. In the Orion cluster an L4 and an H200 NVL are both one unit of <code>nvidia.com/gpu</code>. Node labels fill this gap. The program GPU Feature Discovery from NVIDIA reads the properties of the cards and sets labels such as <code>nvidia.com/gpu.product</code> and <code>nvidia.com/gpu.memory</code>.<a class="src" data-source="gfd-labels" href="https://github.com/NVIDIA/k8s-device-plugin/blob/v0.20.2/docs/gpu-feature-discovery/README.md" target="_blank" rel="noreferrer">GPU Feature Discovery</a> The field <code>nodeSelector</code> of a pod then admits only nodes with the required label.</p>
+
+<p>A label directs our pods to the right nodes but does not keep other pods away. That is what a taint is for. A taint on every node with cards ensures that a web server does not take the processor and memory that the model needs.<a class="src" data-source="k8s-taints" href="https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/" target="_blank" rel="noreferrer">Kubernetes, taints and tolerations</a></p>
+
+<div class="warn"><b>Common mistake</b>Requesting <code>nvidia.com/gpu: 1</code> in a cluster with several card models and adding no condition on the model. The scheduler may give the small model one H200 NVL card. It will work there, and DeepSeek V3.2 will not start, because it needs all four cards of the node.</div>
+
+<h3 id="s-12-3"><span class="num">12.3</span>The manifest of one replica</h3>
+
+<dl class="def">
+<dt>Deployment</dt>
+<dd>A Kubernetes object that keeps the given number of identical pods running and replaces them step by step during an update.</dd>
+<dt>Probe</dt>
+<dd>A periodic check of a container by the kubelet. The startup probe waits for the start, the liveness probe decides on a restart, and the readiness probe decides whether the pod receives requests.</dd>
+<dt>Grace period</dt>
+<dd>The time between the request to stop a pod and its forced termination.</dd>
+</dl>
+
+<p>A manifest for a model server has to state things that an ordinary web service can leave at their defaults. Both variants below describe the same eight replicas.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Manifests of the shared assistant">
+    <button role="tab" aria-selected="false" data-level="2">Naive</button>
+    <button role="tab" aria-selected="true">Considered</button>
+    <button role="tab" aria-selected="false" data-level="2">The difference</button>
+  </div>
+
+  <div role="tabpanel" data-title="Naive" data-level="2">
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">naive_deployment.yaml</span></figcaption>
+  <pre><code># The manifest passes the schema check and fails on the cluster of Orion.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: orion-assistant
+  template:
+    metadata:
+      labels:
+        app: orion-assistant
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          command: ["vllm", "serve"]
+          args: ["Qwen/Qwen3-8B-FP8", "--max-model-len", "8192"]
+          env:
+            - name: VLLM_API_KEY
+              value: "orion-key"
+          ports:
+            - containerPort: 8000
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+          resources:
+            limits:
+              nvidia.com/gpu: 1</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="vllm/vllm-openai:latest">line 19</span><p>The tag moves. After a node failure a new pod may start with another version of the server.</p></div>
+    <div><span class="at" data-anchor='value: "orion-key"'>line 24</span><p>The key is visible to everyone who may read the manifest.</p></div>
+    <div><span class="at" data-anchor="initialDelaySeconds: 30">line 31</span><p>After this delay the kubelet needs three failures at an interval of ten seconds. If the server does not answer about a minute after the start, the container is restarted, and loading begins again.</p></div>
+    <div><span class="at" data-anchor="nvidia.com/gpu: 1">line 34</span><p>One card of any model, including an H200 NVL.</p></div>
+  </div>
+</figure>
+  </div>
+
+  <div role="tabpanel" data-title="Considered">
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">deployment.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38, vLLM 0.36.0. Eight replicas, one L4 card each, no spare card.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  replicas: 8
+  progressDeadlineSeconds: 1800
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: orion-assistant
+  template:
+    metadata:
+      labels:
+        app: orion-assistant
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-L4
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000                 # the user vllm of the image
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+          command: ["vllm", "serve"]
+          args:
+            - Qwen/Qwen3-8B-FP8
+            - --revision=220b46e3b2180893580a4454f21f22d3ebb187d3
+            - --served-model-name=orion-assistant
+            - --load-format=safetensors
+            - --max-model-len=8192
+            - --max-num-seqs=24         # the settings of Section 6.6
+            - --max-num-batched-tokens=2048
+            - --long-prefill-token-threshold=1024
+            - --default-chat-template-kwargs={"enable_thinking":false}
+            - --disable-fastapi-docs
+            - --shutdown-timeout=60
+            - --host=0.0.0.0
+            - --port=8000
+          env:
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: orion-assistant
+                  key: api-key
+            - name: HF_HUB_CACHE
+              value: /weights/hub
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: DO_NOT_TRACK
+              value: "1"
+          ports:
+            - name: api
+              containerPort: 8000
+          startupProbe:                 # up to 10 minutes for the start
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health_generate?timeout_s=20
+              port: api
+            periodSeconds: 10
+            timeoutSeconds: 25
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:                    # processor and memory are our assumption
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              memory: 24Gi
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: weights
+              mountPath: /weights
+              readOnly: true
+            - name: cache
+              mountPath: /home/vllm/.cache
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: weights
+            readOnly: true
+        - name: cache
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: orion-assistant
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-assistant
+  namespace: model
+spec:
+  selector:
+    app: orion-assistant
+  ports:
+    - port: 8000
+      targetPort: api</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="maxSurge: 0">line 13</span><p>No pod is created above the required number, since there is no card for it.</p></div>
+    <div><span class="at" data-anchor="terminationGracePeriodSeconds: 90">line 24</span><p>Ten seconds of the pause before the stop, sixty for the answers in progress and a margin of twenty.</p></div>
+    <div><span class="at" data-anchor="nvidia.com/gpu.product: NVIDIA-L4">line 26</span><p>Compare the value with the label on your own node, because it is derived from the name that the driver reports.</p></div>
+    <div><span class="at" data-anchor="runAsUser: 2000">line 33</span><p>The image has a prepared user without administrator rights.</p></div>
+    <div><span class="at" data-anchor="vllm/vllm-openai@sha256">line 39</span><p>The hash of the contents points to one single image.</p></div>
+    <div><span class="at" data-anchor="--shutdown-timeout=60">line 52</span><p>Without this option the server aborts the answers in progress as soon as it is asked to stop.</p></div>
+    <div><span class="at" data-anchor="failureThreshold: 60">line 75</span><p>Sixty attempts at an interval of ten seconds.</p></div>
+    <div><span class="at" data-anchor="path: /health_generate?timeout_s=20">line 85</span><p>The server waits for a free step for up to twenty seconds, so the kubelet has to wait longer.</p></div>
+    <div><span class="at" data-anchor="unhealthyPodEvictionPolicy: AlwaysAllow">line 132</span><p>A broken pod does not prevent a node from being vacated.</p></div>
+  </div>
+</figure>
+  </div>
+
+  <div role="tabpanel" data-title="The difference" data-level="2">
+    <p>The table compares what happens to the two manifests in the same situations.</p>
+    <div class="tw"><table>
+    <thead><tr><th>Situation</th><th>Naive</th><th>Considered</th></tr></thead>
+    <tbody>
+    <tr><th scope="row">Placement</th><td>any card</td><td>only an L4</td></tr>
+    <tr><th scope="row">A slow start</th><td>restarted in a loop</td><td>ten minutes to load</td></tr>
+    <tr><th scope="row">A hung engine</th><td>keeps receiving requests</td><td>leaves the Service</td></tr>
+    <tr><th scope="row">An update</th><td>two replicas of eight are stopped at once</td><td>one replica of eight</td></tr>
+    <tr><th scope="row">A shutdown</th><td>answers are cut off</td><td>answers are finished</td></tr>
+    <tr><th scope="row">A new pod</th><td>any version of the image</td><td>the tested version</td></tr>
+    </tbody></table></div>
+  </div>
+</div>
+
+<h4>Probes</h4>
+
+<p>vLLM has two paths for checks. The path <code>/health</code> reports whether the server processes are alive. The path <code>/health_generate</code> also reports whether every card can run a step of the model.<a class="src" data-source="vllm-health" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/online_serving/README.md" target="_blank" rel="noreferrer">vLLM 0.36.0, health checks</a> <a href="#s-5-7" data-secref="5.7">Section 5.7</a> compares them with the paths of other servers. The three probes of the manifest use them for different decisions.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Probe</th><th>Path</th><th>After a failure</th></tr></thead>
+<tbody>
+<tr><th scope="row">startup</th><td><code>/health</code></td><td>the container is restarted once the attempts run out</td></tr>
+<tr><th scope="row">liveness</th><td><code>/health</code></td><td>the container is restarted</td></tr>
+<tr><th scope="row">readiness</th><td><code>/health_generate</code></td><td>the pod receives no requests and keeps running</td></tr>
+</tbody></table></div>
+
+<p>The other two probes do not run until the startup probe succeeds.<a class="src" data-source="k8s-probes" href="https://kubernetes.io/docs/concepts/workloads/pods/probes/" target="_blank" rel="noreferrer">Kubernetes, probes</a> A long load therefore no longer looks like a hang. Take the number of attempts from the start time in your own log and add a margin. <a href="#s-13-4" data-secref="13.4">Section 13.4</a> splits this time into stages.</p>
+
+<p>The readiness probe costs little. A busy server answers without extra work, and an idle one runs one trial step. The probe needs a longer timeout, however. Kubernetes waits <data data-kind="cited" data-ref="vllm-k8s">1 s</data> by default, whereas vLLM may take up to <data data-kind="cited" data-ref="vllm-k8s">20 s</data> to answer.<a class="src" data-source="vllm-k8s" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/deployment/k8s.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Kubernetes</a> The same documentation advises against <code>/health_generate</code> as a liveness probe, because a server that has been put to sleep reports itself as not ready and would be restarted.</p>
+
+<h4>Shutdown</h4>
+
+<p>When a pod is deleted, two things happen at the same time. The kubelet begins to stop the container, and the control plane marks the address of the pod as not ready.<a class="src" data-source="k8s-termination" href="https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/" target="_blank" rel="noreferrer">Kubernetes, termination of pods</a> Load balancers learn of this with a delay, so for some time new requests still arrive. The pause in <code>preStop</code> covers this delay, since the server keeps working during it.</p>
+
+<p>After the pause the server receives the <code>TERM</code> signal. By default vLLM aborts the requests in progress, and <code>--shutdown-timeout</code> gives them time to finish.<a class="src" data-source="vllm-shutdown" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, shutdown_timeout</a> The grace period covers the pause and this time together, and Kubernetes sets it to <data data-kind="cited" data-ref="k8s-termination">30 seconds</data> by default. The value 60 is our assumption. Replace it with the duration of the longest answers in your own load.</p>
+
+<h4>An update without a spare card</h4>
+
+<p>By default a Deployment may stop a quarter of its pods during an update and create a quarter above the required number.<a class="src" data-source="k8s-deployment" href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/" target="_blank" rel="noreferrer">Kubernetes, Deployment</a> For eight replicas this means two and two. Orion has no free L4 card, so the two additional pods wait, and two old replicas are stopped at once. The service loses 25% of its capacity until the new servers have loaded.</p>
+
+<p>With <code>maxSurge: 0</code> and <code>maxUnavailable: 1</code> replicas are replaced one by one, and the loss is 12.5%. The update takes longer, because the start time is repeated eight times. An unsuccessful version stops only one replica, since the next one is not touched until the new pod is ready. Start an update during quiet hours, or keep one spare card if the load never drops. The gradual transfer of real requests to a new version is described in <a href="#s-14-4" data-secref="14.4">Section 14.4</a>.</p>
+
+<p>With one, two or three replicas the default values behave differently. A quarter rounded down gives zero pods that may be stopped, and a quarter rounded up gives one additional pod. If no card is free, that pod waits for ever and the update does not begin.</p>
+
+<h4>Maintenance and requests</h4>
+
+<p>The PodDisruptionBudget limits how many pods may be evicted at once when nodes are drained. It does not limit an update of the Deployment and does not protect against the failure of a node.<a class="src" data-source="k8s-pdb" href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/" target="_blank" rel="noreferrer">Kubernetes, disruptions</a> On a full cluster it can stop a drain altogether. The first evicted replica of an L4 node finds no free card, and the budget does not release the other three. Reduce the number of replicas before such work. <a href="#s-14-6" data-secref="14.6">Section 14.6</a> covers the order of draining.</p>
+
+<p>The Service gives the eight replicas a common address. In the usual <code>iptables</code> mode it picks a replica at random and does not know the queue or the cache of any server.<a class="src" data-source="k8s-service-proxy" href="https://kubernetes.io/docs/reference/networking/virtual-ips/" target="_blank" rel="noreferrer">Kubernetes, virtual IPs</a> <a href="#s-11-2" data-secref="11.2">Section 11.2</a> replaces this choice with cache-aware routing.</p>
+
+<h4>Access rights</h4>
+
+<p>The container runs as the user 2000, which the vLLM image provides for work without administrator rights.<a class="src" data-source="vllm-nonroot" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/deployment/docker.md" target="_blank" rel="noreferrer">vLLM 0.36.0, non-root user</a> The directory of weights is mounted read-only, and the variable <code>HF_HUB_CACHE</code> points to it.<a class="src" data-source="hf-env" href="https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables" target="_blank" rel="noreferrer">Hugging Face Hub, variables</a> The compilation cache goes to a separate writable volume. The key comes from a Secret object. The network rules of <a href="#s-16-6" data-secref="16.6">Section 16.6</a> apply to these pods without changes, apart from the label.</p>
+
+<h3 id="s-12-4"><span class="num">12.4</span>Dynamic resource allocation</h3>
+
+<dl class="def">
+<dt>Dynamic resource allocation <span class="en">(DRA)</span></dt>
+<dd>A Kubernetes mechanism in which a pod describes the devices it needs, and the scheduler chooses particular devices by their attributes.</dd>
+<dt>ResourceSlice</dt>
+<dd>A list of the devices of a node with their attributes. The driver publishes it.</dd>
+<dt>DeviceClass</dt>
+<dd>A named category of devices with a condition that they satisfy. The cluster administrator creates it.</dd>
+<dt>ResourceClaim</dt>
+<dd>A request for devices together with the result of the allocation. Kubernetes creates one for every pod from a ResourceClaimTemplate.</dd>
+</dl>
+
+<p>With a device plugin the scheduler sees a number. With DRA it sees every card with its product name and memory size. The condition on the card is written in the request, so node labels are no longer needed for this purpose. The diagram follows a request from the driver to the container and shows the older path beneath it.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 420" role="img" aria-label="The path of a request for cards: the DRA driver publishes a ResourceSlice, the ResourceClaim refers to a DeviceClass, the scheduler writes the chosen cards into the claim, the kubelet asks the driver to prepare them and starts the container. Below, the device plugin path with an integer counter" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar12a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="24" y="20" width="832" height="140" rx="8" fill="none" stroke="var(--line)" stroke-width="1.5"/><text x="44" y="44" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Kubernetes API</text><rect x="24" y="200" width="832" height="124" rx="8" fill="none" stroke="var(--line)" stroke-width="1.5"/><text x="836" y="224" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Node with cards</text>
+  <g data-step="1" data-caption="The driver finds the cards of its node and publishes them in a ResourceSlice with the product name, the memory and other attributes."><rect x="44" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="129" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">DRA driver</text><text x="129" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">on every node</text><rect x="44" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="129" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">ResourceSlice</text><text x="129" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">cards and attributes</text><path d="M129,240 V144" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="2" data-caption="Kubernetes creates a ResourceClaim for the pod from a template. The claim names a DeviceClass, and the class holds the condition that a card must satisfy."><rect x="244" y="84" width="150" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="319" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">DeviceClass</text><text x="319" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">CEL condition</text><rect x="424" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="509" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">ResourceClaim</text><text x="509" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">request, then result</text><path d="M424,113 H396" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="3" data-caption="The scheduler compares the condition with the published cards, chooses a node and writes the chosen cards into the claim."><rect x="664" y="84" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="749" y="108" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Scheduler</text><text x="749" y="127" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">chooses the cards</text><path d="M129,84 V64 H749 V82" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M664,113 H596" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="4" data-caption="The kubelet of the chosen node receives the pod and asks the driver to prepare exactly the cards named in the claim."><rect x="424" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="509" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">kubelet</text><text x="509" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">starts the pod</text><path d="M749,142 V180 H509 V238" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M424,269 H216" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><text x="319" y="260" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">prepare the cards</text></g>
+  <g data-step="5" data-caption="The container starts and sees only the cards of its claim."><rect x="664" y="240" width="170" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="749" y="264" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Container</text><text x="749" y="283" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">sees its own cards</text><path d="M594,269 H662" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+  <g data-step="6" data-caption="A device plugin reports only a number. The scheduler subtracts integers, and the kubelet picks the particular cards on the node."><text x="44" y="354" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">The older path: a device plugin</text><rect x="44" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="129" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">device plugin</text><rect x="244" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="329" y="391" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" fill="currentColor">nvidia.com/gpu: 4</text><rect x="454" y="368" width="180" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="544" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">scheduler subtracts</text><rect x="664" y="368" width="170" height="38" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="749" y="391" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">kubelet picks cards</text><path d="M214,387 H242" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M414,387 H452" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/><path d="M634,387 H662" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12a)"/></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> With DRA the scheduler knows the attributes of every card and records its choice in the claim. With a device plugin it sees only a counter, so the model of the card has to be described by node labels.</figcaption>
+</figure>
+
+<p>The NVIDIA driver publishes the product name, the architecture, the unique number of the card, the memory size and the address on the PCIe bus.<a class="src" data-source="dra-nvidia-attributes" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/resourceslice-attributes.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1, attributes</a> A condition is written in CEL (Common Expression Language), a small language of expressions. For Orion one class per card model is enough.</p>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">resource_claim.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38, NVIDIA DRA driver 0.5.1. The administrator creates the classes.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: l4
+spec:
+  extendedResourceName: orion.example/l4
+  selectors:
+    - cel:
+        expression: &gt;-
+          device.driver == 'gpu.nvidia.com' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA L4'
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: h200-nvl
+spec:
+  selectors:
+    - cel:
+        expression: &gt;-
+          device.driver == 'gpu.nvidia.com' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].type == 'gpu' &amp;&amp;
+          device.attributes['gpu.nvidia.com'].productName == 'NVIDIA H200 NVL'
+---
+# The team that runs the model creates the template next to its pods.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: four-h200-nvl
+  namespace: model
+spec:
+  spec:
+    devices:
+      requests:
+        - name: cards
+          exactly:
+            deviceClassName: h200-nvl
+            allocationMode: ExactCount
+            count: 4</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="extendedResourceName: orion.example/l4">line 7</span><p>Pods may request this class by number, as they do with a device plugin.</p></div>
+    <div><span class="at" data-anchor="productName == 'NVIDIA L4'">line 13</span><p>The name as the driver reports it. Before writing the condition, look at the ResourceSlice objects of your own cluster.</p></div>
+    <div><span class="at" data-anchor="kind: ResourceClaimTemplate">line 29</span><p>Kubernetes creates a separate claim for every pod and deletes it together with the pod.</p></div>
+    <div><span class="at" data-anchor="count: 4">line 41</span><p>All four cards come from one node, because a pod runs on one node.</p></div>
+  </div>
+</figure>
+
+<p>The class <code>l4</code> has the field <code>extendedResourceName</code>. The scheduler serves requests for this name with devices of the class.<a class="src" data-source="k8s-dra-extended" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/" target="_blank" rel="noreferrer">Kubernetes, extended resources with DRA</a> The manifest of the previous section therefore changes in two places. The line <code>nvidia.com/gpu: 1</code> becomes <code>orion.example/l4: 1</code>, and <code>nodeSelector</code> is removed. DeepSeek V3.2 refers to the template <code>four-h200-nvl</code> in <a href="#s-12-5" data-secref="12.5">Section 12.5</a>.</p>
+
+<h4>What is stable</h4>
+
+<p>The core of DRA has been stable since Kubernetes 1.34.<a class="src" data-source="k8s-dra-ga" href="https://kubernetes.io/blog/2025/08/27/kubernetes-v1-34-release/" target="_blank" rel="noreferrer">Kubernetes 1.34, release</a> Its additional features matured later, and one important feature is still at an early stage.<a class="src" data-source="k8s-feature-gates" href="https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/features/kube_features.go" target="_blank" rel="noreferrer">Kubernetes 1.38, feature gates</a></p>
+
+<div class="tw"><table>
+<thead><tr><th>Feature</th><th>State</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><th scope="row">claims and classes</th><td>stable since 1.34</td><td>request cards by attribute</td></tr>
+<tr><th scope="row">extended resources</th><td>stable since 1.37</td><td>keep requests by number</td></tr>
+<tr><th scope="row">device taints</th><td>stable since 1.37</td><td>exclude one faulty card</td></tr>
+<tr><th scope="row">partitionable devices</th><td>stable since 1.38</td><td>describe the parts of a card</td></tr>
+<tr><th scope="row">consumable capacity</th><td>stable since 1.38</td><td>share a card by portions</td></tr>
+<tr><th scope="row">preemption</th><td>alpha, off</td><td>take cards from less important pods</td></tr>
+</tbody></table></div>
+
+<p>The maturity of Kubernetes and the maturity of the driver are different questions. The project page of the NVIDIA driver 0.5.1 says that the allocation of cards is not yet officially supported, and the installation package leaves it off by default.<a class="src" data-source="dra-nvidia-readme" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/README.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1</a> The documentation of GPU Operator 26.7.3, which installs the same driver, lists the allocation of whole cards as generally available.<a class="src" data-source="gpu-operator-dra" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/dra-intro-install.html" target="_blank" rel="noreferrer">GPU Operator, DRA</a> Ask the vendor which statement applies to your support contract.</p>
+
+<p>Moving to DRA has a price today. A device plugin reports a faulty card, and the node then offers one card fewer. In the DRA driver this check is experimental and off by default.<a class="src" data-source="dra-nvidia-gates" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/feature-gates.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1, feature gates</a> A failed card can therefore be given to the next pod, and it has to be found through the monitoring of <a href="#s-14-5" data-secref="14.5">Section 14.5</a>. In addition, a more important pod does not displace a less important one that holds cards through DRA.<a class="src" data-source="k8s-dra" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/" target="_blank" rel="noreferrer">Kubernetes, DRA</a></p>
+
+<h4>The choice for Orion</h4>
+
+<p>GPU Operator manages either DRA or the device plugin in a cluster, but not both, and it does not convert an existing cluster.<a class="src" data-source="gpu-operator-dra" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/dra-intro-install.html" target="_blank" rel="noreferrer">GPU Operator, DRA</a> So the choice is made for the whole cluster. Orion is building a new cluster with two card models, and it chooses DRA. A working cluster with one card model gains little from the move, and it can keep the device plugin.</p>
+
+<h3 id="s-12-5"><span class="num">12.5</span>A group of nodes as one unit</h3>
+
+<dl class="def">
+<dt>LeaderWorkerSet <span class="en">(LWS)</span></dt>
+<dd>An additional Kubernetes object that manages groups of pods. One replica is a whole group of a given size.</dd>
+<dt>Leader and worker</dt>
+<dd>The first pod of a group and the remaining ones. For vLLM the leader is the head node.</dd>
+</dl>
+
+<p>A Deployment does not suit DeepSeek V3.2. It considers pods independent, restarts them one at a time and does not tell them their numbers. The two vLLM servers, on the contrary, need different node numbers and the address of the head node. If one of them stops, the other cannot continue.</p>
+
+<p>LeaderWorkerSet creates a leader and its workers for every replica. It gives every container the variables <code>LWS_LEADER_ADDRESS</code>, <code>LWS_GROUP_SIZE</code> and <code>LWS_WORKER_INDEX</code>.<a class="src" data-source="lws-api" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/api/leaderworkerset/v1/leaderworkerset_types.go" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, API</a> They take the place of the values that the script of <a href="#s-10-7" data-secref="10.7">Section 10.7</a> received by hand.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 400" role="img" aria-label="A group of two pods: the gateway calls the Service, the Service points only at the leader pod on node 1, the worker pod runs on node 2, both nodes are joined by a dedicated network, and the controller recreates both pods after a failure of either" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar12b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <rect x="324" y="20" width="532" height="284" rx="8" fill="none" stroke="var(--sF)" stroke-width="1.8" stroke-dasharray="6 4"/><text x="344" y="46" text-anchor="start" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Group events, one replica</text>
+  <rect x="344" y="66" width="236" height="166" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="360" y="88" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Node 1</text><rect x="360" y="100" width="204" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="462" y="124" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" font-weight="600" fill="currentColor">events-0</text><text x="462" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">leader: API and steps</text><rect x="360" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="412" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="464" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="516" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><text x="462" y="216" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">4 cards H200 NVL</text>
+  <rect x="600" y="66" width="236" height="166" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="616" y="88" text-anchor="start" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Node 2</text><rect x="616" y="100" width="204" height="58" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="718" y="124" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" font-weight="600" fill="currentColor">events-0-1</text><text x="718" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">worker: cards only</text><rect x="616" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="668" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="720" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><rect x="772" y="174" width="48" height="20" rx="3" fill="var(--sE)" opacity=".8"/><text x="718" y="216" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">4 cards H200 NVL</text>
+  <path d="M564,129 H616" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <rect x="24" y="100" width="104" height="58" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="76" y="124" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Gateway</text><text x="76" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">HTTPS</text>
+  <rect x="170" y="100" width="118" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="229" y="124" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">Service</text><text x="229" y="143" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">leader only</text>
+  <path d="M128,129 H168" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <path d="M288,129 H358" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <rect x="344" y="256" width="492" height="30" rx="4" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="590" y="275" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">dedicated network, interface eth1</text>
+  <path d="M462,232 V254" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <path d="M718,232 V254" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)" marker-start="url(#ar12b)"/>
+  <rect x="24" y="326" width="170" height="58" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.8"/><text x="109" y="350" text-anchor="middle" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">LeaderWorkerSet</text><text x="109" y="369" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">controller</text>
+  <rect x="344" y="334" width="492" height="42" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/><text x="590" y="359" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">one pod fails: both are created again</text>
+  <path d="M194,355 H342" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+  <path d="M590,334 V306" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar12b)"/>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Requests reach only the leader, and the worker computes its part of every step over the dedicated network. The pods of a group can work only together, so the controller replaces both after a failure of either.</figcaption>
+</figure>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">leader_worker_set.yaml</span></figcaption>
+  <pre><code># LeaderWorkerSet 1.1.0, vLLM 0.36.0. DeepSeek V3.2 on two nodes of four H200 NVL cards.
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: events
+  namespace: model
+spec:
+  replicas: 1
+  rolloutStrategy:
+    type: RollingUpdate
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+  leaderWorkerTemplate:
+    size: 2
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: &amp;tolerations
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+        resourceClaims: &amp;claims
+          - name: cards
+            resourceClaimTemplateName: four-h200-nvl
+        containers:
+          - name: vllm
+            # The same image as for the small model.
+            image: &amp;image vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --served-model-name=orion-events
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --disable-fastapi-docs
+              - --shutdown-timeout=120
+              - --host=0.0.0.0
+              - --port=8000
+            env:
+              - name: VLLM_API_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: orion-events
+                    key: api-key
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            ports:
+              - name: api
+                containerPort: 8000
+            startupProbe:               # up to an hour for 689.5 GB of weights
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              failureThreshold: 360
+            livenessProbe:
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              timeoutSeconds: 5
+            readinessProbe:
+              httpGet: {path: "/health_generate?timeout_s=20", port: api}
+              periodSeconds: 10
+              timeoutSeconds: 25
+              failureThreshold: 2
+            lifecycle:
+              preStop:
+                sleep: {seconds: 10}
+            securityContext: &amp;security
+              runAsUser: 0
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+                add: ["IPC_LOCK"]
+            resources: &amp;resources
+              claims:
+                - name: cards
+              requests:                 # our assumption
+                cpu: "32"
+                memory: 256Gi
+              limits:
+                memory: 512Gi
+                rdma/hca_shared_devices_a: 1
+            volumeMounts: &amp;mounts
+              - {name: weights, mountPath: /weights, readOnly: true}
+              - {name: shm, mountPath: /dev/shm}
+        volumes: &amp;volumes
+          - name: weights
+            persistentVolumeClaim: {claimName: weights, readOnly: true}
+          - name: shm
+            emptyDir: {medium: Memory, sizeLimit: 16Gi}
+    workerTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: *tolerations
+        resourceClaims: *claims
+        containers:
+          - name: vllm
+            image: *image
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --headless
+            env:
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            securityContext: *security
+            resources: *resources
+            volumeMounts: *mounts
+        volumes: *volumes
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-events
+  namespace: model
+spec:
+  selector:
+    leaderworkerset.sigs.k8s.io/name: events
+    leaderworkerset.sigs.k8s.io/worker-index: "0"
+  ports:
+    - port: 8000
+      targetPort: api
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: events-group
+  namespace: model
+spec:
+  podSelector: &amp;group
+    matchLabels:
+      leaderworkerset.sigs.k8s.io/name: events
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: *group
+  egress:
+    - to:
+        - podSelector: *group
+    - to:                               # DNS for the address of the leader
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="size: 2">line 15</span><p>The number of pods in a group, including the leader.</p></div>
+    <div><span class="at" data-anchor="restartPolicy: RecreateGroupOnPodRestart">line 16</span><p>This is the default value. It is written out because the behaviour of the whole group depends on it.</p></div>
+    <div><span class="at" data-anchor="image: &amp;image">line 34</span><p>The mark <code>&amp;image</code> names a value, and <code>*image</code> repeats it below. The leader and the worker cannot diverge.</p></div>
+    <div><span class="at" data-anchor="--shutdown-timeout=120">line 53</span><p>The answers of this model take longer than those of the small one. The value is our assumption.</p></div>
+    <div><span class="at" data-anchor="failureThreshold: 360">line 73</span><p>Three hundred and sixty attempts at an interval of ten seconds.</p></div>
+    <div><span class="at" data-anchor='add: ["IPC_LOCK"]'>line 91</span><p>The right to pin memory for direct access by the network adapter.</p></div>
+    <div><span class="at" data-anchor="rdma/hca_shared_devices_a: 1">line 100</span><p>Access to the adapter. A separate device plugin for network adapters publishes this resource.</p></div>
+    <div><span class="at" data-anchor="--headless">line 137</span><p>The worker does not accept requests and has no probes over HTTP.</p></div>
+    <div><span class="at" data-anchor='leaderworkerset.sigs.k8s.io/worker-index: "0"'>line 157</span><p>Number 0 belongs to the leader, so requests never reach the worker.</p></div>
+    <div><span class="at" data-anchor="name: events-group">line 165</span><p>One policy permits the exchange inside the group and the lookup of names.</p></div>
+  </div>
+</figure>
+
+<p>The options of vLLM are the same as in <a href="#s-10-7" data-secref="10.7">Section 10.7</a>. The model revision, the layout of four by two, the length limit of 8,192 tokens and the limit of 128 sequences are repeated in both templates.</p>
+
+<h4>Failure and update of a group</h4>
+
+<p>With the policy <code>RecreateGroupOnPodRestart</code> the restart of any container leads to the deletion of the whole group and its creation anew. By default the group is created again immediately after every failure. If the field <code>restartBackoff</code> is set, the controller lengthens the interval between attempts, by default from <data data-kind="cited" data-ref="lws-api">10 s</data> to <data data-kind="cited" data-ref="lws-api">300 s</data>.<a class="src" data-source="lws-api" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/api/leaderworkerset/v1/leaderworkerset_types.go" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, API</a> The number of attempts is unlimited until <code>maxGroupRestarts</code> is set.</p>
+
+<p>The readiness probe of the leader covers both nodes, because the trial step runs on all eight cards. If the second node hangs without a restart, the trial step does not finish, and the leader leaves the Service.</p>
+
+<p>An update replaces the group as a whole as well. Orion has one replica and no free nodes, so the service is interrupted until the new group has loaded <data data-kind="cited" data-ref="deepseek-v32-card">689.5 GB</data> of weights. Updates are therefore agreed with the network operations unit in advance. Uninterrupted operation needs a second replica, which means two more nodes.</p>
+
+<h4>The network of a group</h4>
+
+<p>The pods use two networks. The ordinary cluster network carries requests, service messages and the initial connection to the leader. The exchange between cards goes through the dedicated network, which the Multus plugin attaches to the pod as the interface <code>eth1</code>.<a class="src" data-source="multus-interface" href="https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/docs/how-to-use.md" target="_blank" rel="noreferrer">Multus, interface name</a> The network <code>exchange</code> itself is described by the administrator.</p>
+
+<p>The policy from the listing adds the permission that <a href="#s-16-6" data-secref="16.6">Section 16.6</a> promised for groups. It also opens access to the DNS service, because a complete ban on outgoing connections blocks the lookup of the leader's address. Ordinary NetworkPolicy objects do not cover additional networks.<a class="src" data-source="multi-networkpolicy" href="https://github.com/k8snetworkplumbingwg/multi-networkpolicy/blob/master/README.md" target="_blank" rel="noreferrer">Multi-networkpolicy</a> The dedicated network has to be isolated by the switch, and no other servers are connected to it.</p>
+
+<p>The containers of the group run as an administrator, unlike the eight small replicas. The reason is the <code>IPC_LOCK</code> right, which direct access to the memory of the cards needs.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, parallelism</a> Kubernetes does not pass an added right to a process of an ordinary user.<a class="src" data-source="kep-ambient" href="https://github.com/kubernetes/enhancements/blob/master/keps/sig-security/2763-ambient-capabilities/README.md" target="_blank" rel="noreferrer">Kubernetes, ambient capabilities</a> All the other rights are removed, and the weights remain read-only.</p>
+
+<div class="warn"><b>Common mistake</b>Pointing the Service at all pods of the group by a common label such as <code>app</code>. The worker has no readiness probe and counts as ready at once. Some of the requests go to it and are refused, because it does not listen on the port.</div>
+
+<h4>Compatible versions</h4>
+
+<p>A cluster is limited by its slowest component. LeaderWorkerSet 1.1.0 is tested on Kubernetes 1.34 to 1.37.<a class="src" data-source="lws-readme" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/installation/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, installation</a> The platform tables of GPU Operator 26.7.3 list 1.33 to 1.37.<a class="src" data-source="gpu-operator-platforms" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/platform-support.html" target="_blank" rel="noreferrer">GPU Operator, platforms</a> Kubernetes 1.38 is absent from both lists. Everything that Orion's manifests use is already stable in 1.37, so we recommend that version for operation until both projects confirm 1.38.</p>
+
+<h3 id="s-12-6"><span class="num">12.6</span>Gang scheduling</h3>
+
+<dl class="def">
+<dt>Gang scheduling</dt>
+<dd>Placement of a group in which either all its pods receive nodes at the same time or none does.</dd>
+</dl>
+
+<p>LeaderWorkerSet keeps the pods of a group together during a restart, but it does not place them together. The ordinary scheduler considers pods one after another. If two groups need the same two nodes, the leader of each may take one node. Both workers then wait for a node that will never become free.</p>
+
+<p>The program below models Orion's two H200 NVL nodes for eight hours. In the first scenario the group <code>events</code> meets a trial group that also needs two nodes. In the second it meets a stream of small jobs, each of which takes one node for an hour.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">gang_scheduling.py</span></figcaption>
+  <pre><code>"""Two nodes and groups that need both: placement pod by pod and by whole groups."""
+from dataclasses import dataclass
+
+NODES = 2                 # H200 NVL nodes of Orion
+CARDS = 4                 # cards in a node, a pod takes all of them
+HORIZON = 8 * 60          # minutes observed
+
+
+@dataclass
+class Group:
+    name: str
+    pods: int             # one pod per node
+    arrives: int          # minute in which the pods are created
+    works: int            # minutes from the start to the end
+    placed: int = 0
+    start: int | None = None
+
+
+def place(waiting: list[Group], free: int, gang: bool) -&gt; int:
+    """Put waiting pods on free nodes; return how many nodes stay free."""
+    if gang:
+        for g in waiting:                             # all pods of a group or none
+            if g.pods &lt;= free:
+                g.placed, free = g.pods, free - g.pods
+        return free
+    queue = [(g.arrives, index, g) for g in waiting for index in range(g.placed, g.pods)]
+    for _, _, g in sorted(queue, key=lambda pod: pod[:2]):
+        if free:                                      # leaders are created before the workers
+            g.placed, free = g.placed + 1, free - 1
+    return free
+
+
+def simulate(groups: list[Group], gang: bool) -&gt; tuple[float, float]:
+    """Return card-hours held by groups that do not work yet and card-hours left free."""
+    free, held, idle = NODES, 0, 0
+    for minute in range(HORIZON):
+        free += sum(g.pods for g in groups if g.start is not None and minute == g.start + g.works)
+        waiting = [g for g in groups if g.arrives &lt;= minute and g.start is None]
+        free = place(waiting, free, gang)
+        for g in waiting:
+            if g.placed == g.pods:
+                g.start = minute
+        held += CARDS * sum(g.placed for g in waiting if g.start is None)
+        idle += CARDS * free
+    return held / 60, idle / 60
+
+
+def two_groups() -&gt; list[Group]:
+    return [Group("events", 2, 0, 120), Group("trial", 2, 0, 60)]
+
+
+def small_stream() -&gt; list[Group]:
+    """A one-node job of an hour arrives every half hour, the group arrives in minute 10."""
+    return [Group("events", 2, 10, 120)] + [Group("small", 1, 30 * i, 60) for i in range(8)]
+
+
+def show(title: str, groups: list[Group], gang: bool) -&gt; list[Group]:
+    held, idle = simulate(groups, gang)
+    print(f"{title}, {'whole groups' if gang else 'pod by pod'}")
+    for g in groups:
+        if g.pods == NODES:
+            print(f"  {g.name}: " + ("never starts" if g.start is None else f"waits {g.start - g.arrives} min"))
+    print(f"  held without work {held:.1f} card-hours, free {idle:.1f} card-hours")
+    return groups
+
+
+if __name__ == "__main__":
+    stuck = show("Two groups", two_groups(), False)
+    turns = show("Two groups", two_groups(), True)
+    early = show("Group and small jobs", small_stream(), False)
+    late = show("Group and small jobs", small_stream(), True)
+    assert all(g.start is None for g in stuck) and all(g.start is not None for g in turns)
+    assert early[0].start is not None and late[0].start is not None and early[0].start &lt; late[0].start</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="if g.pods &lt;= free:">line 23</span><p>Gang placement compares the whole group with the number of free nodes.</p></div>
+    <div><span class="at" data-anchor="for _, _, g in sorted(queue">line 27</span><p>The ordinary scheduler takes pods in the order of creation.</p></div>
+    <div><span class="at" data-anchor="held += CARDS *">line 43</span><p>Cards that a group has already received and cannot use yet.</p></div>
+    <div><span class="at" data-anchor='[Group("small", 1, 30 * i, 60)'>line 54</span><p>Eight small jobs occupy the nodes in turn until minute 270.</p></div>
+  </div>
+</figure>
+
+<p>The table shows how long the group <code>events</code> waits and how many card-hours the groups hold without working.</p>
+
+<div class="tw" data-kind="computed" data-ref="gang_scheduling"><table>
+<thead><tr><th>Scenario</th><th>Placement</th><th>Waiting</th><th>Held</th></tr></thead>
+<tbody>
+<tr><th scope="row">two groups</th><td>pod by pod</td><td>never starts</td><td>64.0</td></tr>
+<tr><th scope="row">two groups</th><td>whole group</td><td>0 min</td><td>0.0</td></tr>
+<tr><th scope="row">small jobs</th><td>pod by pod</td><td>50 min</td><td>3.3</td></tr>
+<tr><th scope="row">small jobs</th><td>whole group</td><td>260 min</td><td>0.0</td></tr>
+</tbody></table></div>
+
+<p>With two groups, placement pod by pod occupies all eight cards for the whole eight hours, and neither model works. Gang placement removes the deadlock. The trial group simply waits <data data-kind="computed" data-ref="gang_scheduling">120</data> minutes for its turn.</p>
+
+<p>The second scenario shows the price. A group that may not take nodes one by one never collects them while small jobs keep arriving. It waits <data data-kind="computed" data-ref="gang_scheduling">260</data> minutes instead of <data data-kind="computed" data-ref="gang_scheduling">50</data>. Gang scheduling therefore needs a rule that protects large groups, such as separate nodes, a quota or a priority.</p>
+
+<h4>Three ways to enable it</h4>
+
+<div class="tw"><table>
+<thead><tr><th>Means</th><th>With LWS</th><th>State</th></tr></thead>
+<tbody>
+<tr><th scope="row">Kubernetes itself</th><td>the field <code>scheduling</code> in the specification</td><td>beta in Kubernetes, alpha in LWS, off in both</td></tr>
+<tr><th scope="row">Volcano</th><td>a setting of the LWS controller</td><td>a separate scheduler</td></tr>
+<tr><th scope="row">Kueue</th><td>a queue label on the object</td><td>a quota; the group waits before placement</td></tr>
+</tbody></table></div>
+
+<p>In Kubernetes 1.38 a PodGroup object describes the group. The scheduler waits until all its pods have been created and then looks for places for all of them in one attempt.<a class="src" data-source="k8s-gang" href="https://kubernetes.io/docs/concepts/scheduling-eviction/gang-scheduling/" target="_blank" rel="noreferrer">Kubernetes, gang scheduling</a> The feature is in beta and off by default, and its stable version is planned for 1.39.<a class="src" data-source="k8s-was-blog" href="https://kubernetes.io/blog/2026/12/17/kubernetes-v1-38-workload-aware-scheduling/" target="_blank" rel="noreferrer">Kubernetes 1.38, workload-aware scheduling</a> LeaderWorkerSet creates such a group for each replica if the specification contains <code>scheduling: {}</code>. The field is set only when the object is created.<a class="src" data-source="lws-gang" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/gang-scheduling/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, gang scheduling</a></p>
+
+<p>Volcano replaces the scheduler for the chosen pods, and LeaderWorkerSet creates the group for it.<a class="src" data-source="lws-volcano" href="https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/volcano-scheduling/_index.md" target="_blank" rel="noreferrer">LeaderWorkerSet 1.1.0, Volcano</a> Kueue works before the scheduler. It holds back all pods of a group until the quota has room for the whole group.<a class="src" data-source="kueue-lws" href="https://kueue.sigs.k8s.io/docs/tasks/run/leaderworkerset/" target="_blank" rel="noreferrer">Kueue, LeaderWorkerSet</a> It can also count cards requested through DRA, and this feature is in beta.<a class="src" data-source="kueue-dra" href="https://kueue.sigs.k8s.io/docs/concepts/dynamic_resource_allocation/" target="_blank" rel="noreferrer">Kueue, DRA</a> If the quota equals the number of cards in the pool, two groups are never admitted to the same nodes.</p>
+
+<p>Priority does not help Orion yet. Pods of a PodGroup do not displace others if the cards are allocated through DRA.<a class="src" data-source="k8s-dra-features" href="https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-features/" target="_blank" rel="noreferrer">Kubernetes, DRA features</a></p>
+
+<h4>The decision for Orion</h4>
+
+<p>Orion does not enable gang scheduling. Its H200 NVL nodes are reserved by a taint, and one group runs there. During an update the old group is deleted before the new one is created, so two groups do not compete. The rule changes when a second group appears for the same nodes, for example to test a new model. Then we recommend Kueue with a quota of eight cards, because it needs no beta features of Kubernetes itself.</p>
+
+<h3 id="s-12-7" data-level="3"><span class="num">12.7</span>In depth: topology and accelerator partitioning</h3>
+
+<p data-level="3">Two cards of one node are not always equal. They may be attached to different processors, and one card can be divided between several pods. Kubernetes deals with these two questions by different means.</p>
+
+<h4 data-level="3">The position of cards and adapters</h4>
+
+<p data-level="3">A server with two processors has two regions of memory, and access to the remote region is slower. Such a design is called NUMA (non-uniform memory access). If a process works on one processor and its card is attached to the other, all data passes through the link between the processors. The same applies to a card and a network adapter. <a href="#s-10-5" data-secref="10.5">Section 10.5</a> explained that direct access works only when both are attached to one PCIe root complex.</p>
+
+<p data-level="3">With a device plugin the Topology Manager of the kubelet deals with this. It aligns processor cores, memory and devices to one NUMA region. It works after the choice of a node, and the scheduler does not know about it. With a strict policy a pod can be sent to a node and rejected there.<a class="src" data-source="k8s-topology-manager" href="https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/" target="_blank" rel="noreferrer">Kubernetes, Topology Manager</a></p>
+
+<p data-level="3">With DRA the position is known before placement. The NVIDIA driver publishes the root complex of every card in the attribute <code>resource.kubernetes.io/pcieRoot</code>.<a class="src" data-source="dra-nvidia-attributes" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/reference/resourceslice-attributes.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1, attributes</a> A claim can demand that a card and an adapter have the same value, provided that the driver of the adapter publishes this attribute too.</p>
+
+<p data-level="3">This condition does not help the DeepSeek V3.2 group. Each of its pods takes all four cards of a node and the only adapter, so there is nothing to choose from. The position is settled when the server is ordered. The condition becomes useful on nodes with eight cards and several adapters, where a pod takes only some of them.</p>
+
+<h4 data-level="3">Dividing a card</h4>
+
+<dl class="def" data-level="3">
+<dt>MIG <span class="en">(multi-instance GPU)</span></dt>
+<dd>Division of a card by hardware into instances with their own compute units, memory and share of the cache.</dd>
+<dt>Time-slicing</dt>
+<dd>Several processes take turns on a whole card.</dd>
+<dt>MPS <span class="en">(multi-process service)</span></dt>
+<dd>An NVIDIA service that lets several processes compute on one card at the same time.</dd>
+</dl>
+
+<p data-level="3">The three methods differ in how one process on the card can affect another.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>Method</th><th>Memory</th><th>Failure</th><th>Cards</th></tr></thead>
+<tbody>
+<tr><th scope="row">MIG</th><td>separate by hardware</td><td>stays in its instance</td><td>H200 NVL yes, L4 no</td></tr>
+<tr><th scope="row">Time-slicing</th><td>shared, no limits</td><td>affects all processes</td><td>both</td></tr>
+<tr><th scope="row">MPS</th><td>separate addresses, a limit can be set</td><td>affects all processes</td><td>both</td></tr>
+</tbody></table></div>
+
+<p data-level="3">The list of cards with MIG contains H200 NVL and does not contain L4.<a class="src" data-source="nvidia-mig-gpus" href="https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-gpus.html" target="_blank" rel="noreferrer">NVIDIA MIG, supported GPUs</a> An H200 is divided into at most seven instances of the smallest profile, <code>1g.18gb</code>, or into two of the profile <code>3g.71gb</code>.<a class="src" data-source="nvidia-mig-profiles" href="https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html" target="_blank" rel="noreferrer">NVIDIA MIG, profiles</a> With time-slicing, processes are not isolated by memory or by failures.<a class="src" data-source="nvidia-time-slicing" href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html" target="_blank" rel="noreferrer">GPU Operator, time-slicing</a> With MPS a fatal error of one process is reported to all processes on the card, and they have to exit.<a class="src" data-source="nvidia-mps" href="https://docs.nvidia.com/deploy/mps/when-to-use-mps.html" target="_blank" rel="noreferrer">NVIDIA MPS</a> The share of memory and of computation for each process is set in the configuration.<a class="src" data-source="dra-nvidia-mps" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/guides/mps.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1, MPS</a></p>
+
+<p data-level="3">A model server is a poor neighbour under time-slicing. vLLM takes almost all the memory of the card for its cache, and a second server does not find room. Even with a memory limit, the time of a step begins to depend on the other server, and the calculations of <a href="#ch-6" data-secref="6">Chapter 6</a> no longer hold.</p>
+
+<p data-level="3">In the DRA driver 0.5.1, MIG instances that were created in advance are allocated without additional settings through the class <code>mig.nvidia.com</code>. Creating instances on demand, setting the length of time slices and MPS remain experimental and off.<a class="src" data-source="dra-nvidia-allocation" href="https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/v0.5.1/site/content/docs/concepts/gpu-allocation.md" target="_blank" rel="noreferrer">NVIDIA DRA driver 0.5.1, allocation</a></p>
+
+<p data-level="3">Orion does not divide its cards. The replica of Qwen3 8B uses the whole L4, and the DeepSeek V3.2 group uses whole H200 NVL cards. MIG would be useful if the company bought another H200 NVL node for several small models that belong to different units. Each unit would then get an instance whose memory and speed do not depend on the neighbours.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>Eight replicas run on eight cards, and there are no free cards. Someone sets <code>maxSurge: 1</code> and <code>maxUnavailable: 0</code> so that an update does not reduce capacity. What will happen?</summary>
+<div class="ans"><p>The update will not begin. Kubernetes creates a ninth pod, which finds no card and waits. It may not stop an old pod, because no replica is allowed to be unavailable. Either one card is kept free, or one replica is allowed to stop.</p></div>
+</details>
+<details>
+<summary>The worker pod of the DeepSeek V3.2 group has restarted, while the leader kept running. Why is the leader recreated as well?</summary>
+<div class="ans"><p>The two servers form one model. The processes of the leader have lost the connection to four cards and cannot continue the step. The policy <code>RecreateGroupOnPodRestart</code> deletes both pods, and both start from the beginning with a new connection.</p></div>
+</details>
+<details>
+<summary>The team enabled gang scheduling, and a large group has been waiting for hours although nodes regularly become free. What is the reason?</summary>
+<div class="ans"><p>The nodes become free one at a time, and small jobs take them at once. A group that needs two nodes does not reserve the first one while waiting for the second. Give the group separate nodes or limit the small jobs by a quota.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>A device plugin gives the scheduler only the number of cards. The model of the card is specified through node labels, or through a DeviceClass with DRA.</li>
+<li>A model server needs a startup probe with a margin, <code>/health</code> for liveness and <code>/health_generate</code> for readiness with a longer timeout.</li>
+<li>Answers are finished at shutdown if <code>--shutdown-timeout</code> is set and the grace period is longer than the pause and this timeout together.</li>
+<li>Without a spare card replicas are updated one at a time. With eight replicas this costs 12.5% of capacity.</li>
+<li>DRA is stable in Kubernetes, but the NVIDIA driver does not yet report faulty cards by default, and its sources describe the support of card allocation differently.</li>
+<li>A model on two nodes is started as a LeaderWorkerSet. The Service points at the leader, and a failure of one pod recreates the whole group.</li>
+<li>Gang scheduling removes the deadlock between groups and lengthens the waiting of large groups. One group on reserved nodes does not need it.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-10-7" data-secref="10.7">Section 10.7: starting a model on several nodes</a>
+<a href="#s-11-2" data-secref="11.2">Section 11.2: cache-aware routing</a>
+<a href="#s-13-4" data-secref="13.4">Section 13.4: the anatomy of a cold start</a>
+<a href="#s-14-6" data-secref="14.6">Section 14.6: draining a node</a>
+<a href="#s-16-6" data-secref="16.6">Section 16.6: network restrictions</a>
+</p>
+</div>
+</section>

@@ -1,0 +1,947 @@
+<!-- ────────────────────────── ГЛАВА 10 ────────────────────────── -->
+<section class="chapter" id="ch-10">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава десятая</p>
+    <span class="strata" role="img" aria-label="Слои B и E: модель, ускорители и сеть">
+      <i></i><i data-s="B"></i><i></i><i></i><i data-s="E"></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-10"><span class="num">10</span>Параллелизм, модели MoE и сеть</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>решить, нужно ли делить модель между картами или достаточно добавить реплики;</li>
+<li>рассчитать веса и кэш на одной карте при тензорном, конвейерном параллелизме и параллелизме по экспертам;</li>
+<li>оценить, какую часть шага занимают обмены между картами при известной скорости соединений;</li>
+<li>запустить модель на двух узлах и проверить, через какое соединение идут обмены;</li>
+<li>определить, когда неравномерная нагрузка на экспертов требует перестановки или копий.</li>
+</ul>
+</div>
+
+<h3 id="s-10-1"><span class="num">10.1</span>Задача: модель, которая не помещается в узел Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">узлы по 4 карты H200 NVL</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Служба эксплуатации сети Orion просит модель, которая связывает между собой события из разных журналов аварий. Подразделение выбрало DeepSeek V3.2 с открытыми весами и лицензией MIT. Досье не сообщает ни размеров запросов, ни требований к скорости, поэтому нагрузку мы берём из предположения <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>: запрос содержит 6 000 токенов, а ответ — 300 токенов.</p>
+
+<p>DeepSeek V3.2 относится к моделям со смесью экспертов (mixture of experts, MoE) и содержит 671 млрд параметров. Почти все они записаны в FP8 (восьмибитный формат с плавающей точкой), и файлы весов занимают <data data-kind="cited" data-ref="deepseek-v32-card">689,5 ГБ</data>.<a class="src" data-source="deepseek-v32-card" href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2" target="_blank" rel="noreferrer">DeepSeek V3.2, карточка модели</a> Мы принимаем, что в узле Orion четыре карты H200 NVL по <data data-kind="cited" data-ref="nvidia-h200">141 ГБ</data>, то есть 564 ГБ на узел. Веса превышают этот объём, поэтому модель придётся разделить между двумя узлами.</p>
+
+<p>Уменьшить модель до одного узла тоже возможно. NVIDIA опубликовала версию в формате NVFP4, которая занимает <data data-kind="cited" data-ref="deepseek-v32-nvfp4">415,1 ГБ</data>.<a class="src" data-source="deepseek-v32-nvfp4" href="https://huggingface.co/nvidia/DeepSeek-V3.2-NVFP4" target="_blank" rel="noreferrer">DeepSeek V3.2 NVFP4</a> Для неё нужна проверка качества из <a href="#ch-9" data-secref="9">главы 9</a> на журналах самой компании. Пока такой проверки нет, мы рассчитываем исходные веса, а версия NVFP4 остаётся запасным вариантом.</p>
+
+<p>Модель делят, когда вместе с кэшем она не помещается в меньшее число карт. Если модель помещается в одну карту, вторую карту выгоднее отдать второй реплике. Реплики не ждут друг друга, их пропускная способность складывается, а отказ одной реплики не останавливает другую. Разделённая модель тратит часть каждого шага на обмены и останавливается целиком при отказе любой карты. Документация vLLM начинает выбор с того же вопроса: если модель помещается в одну карту, распределение не требуется.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм</a> Есть одно исключение. Когда ответ одному запросу нужен быстрее, чем его даёт одна карта, модель делят и при достаточной памяти.</p>
+
+<p>Для Orion остаются три вопроса: как разделить модель на восемь карт, сколько запросов поместится в оставшуюся память и сколько времени займут обмены между узлами.</p>
+
+<h3 id="s-10-2"><span class="num">10.2</span>Тензорный параллелизм</h3>
+
+<dl class="def">
+<dt>Тензорный параллелизм <span class="en">(tensor parallelism, TP)</span></dt>
+<dd>Разделение каждого слоя между картами. Все карты одновременно вычисляют свои части одного слоя и затем объединяют результаты.</dd>
+<dt>Суммирование с раздачей <span class="en">(all-reduce)</span></dt>
+<dd>Обмен, после которого у каждой карты есть сумма векторов, вычисленных всеми картами.</dd>
+</dl>
+
+<p>Матрицы слоя делят так, чтобы двум соседним матрицам хватало одного обмена. Первую матрицу разрезают по столбцам, и каждая карта получает свою часть промежуточного вектора. Вторую разрезают по строкам, и каждая карта умножает на неё только свою часть. Получаются частичные суммы полной длины, которые складывает один обмен. Слой содержит две такие пары, во внимании и в полносвязном блоке, поэтому на слой приходится два суммирования. Эту схему описали авторы Megatron-LM.<a class="src" data-source="megatron-lm" href="https://arxiv.org/abs/1909.08053" target="_blank" rel="noreferrer">Megatron-LM, 2019</a></p>
+
+<p>Внимание разрезают по головам. У DeepSeek V3.2 в слое 128 голов, и на восьми картах каждая обрабатывает 16. Число голов должно делиться на число карт, иначе vLLM не запустит модель.<a class="src" data-source="vllm-model-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/model.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/model.py</a> По той же причине тензорный параллелизм обычно применяют на двух, четырёх или восьми картах.</p>
+
+<p>Кэш ключей и значений (key-value cache, KV-кэш) при таком разрезании делится вместе с головами. Если голов ключей и значений меньше, чем карт, их приходится копировать. Внимание с латентными векторами (multi-head latent attention, MLA), которое использует DeepSeek, составляет крайний случай. Его кэш хранит один сжатый вектор на все головы (<a href="#s-2-4" data-secref="2.4">раздел 2.4</a>), и разрезать этот вектор по головам нельзя. Поэтому в vLLM каждая карта тензорной группы вычисляет и хранит его целиком.<a class="src" data-source="vllm-deepseek-v2" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/model_executor/models/deepseek_v2.py" target="_blank" rel="noreferrer">vLLM 0.36.0, deepseek_v2.py</a> Добавление карт в группу уменьшает веса на каждой из них, но не уменьшает кэш одного запроса.</p>
+
+<p>Время вычислений в слое сокращается почти во столько раз, сколько карт в группе. Время обменов при этом не сокращается, и с ростом группы обмены занимают всё большую часть шага. Часть времени теряется и внутри самих вычислений. Процедура внимания FlashMLA, которой vLLM читает кэш DeepSeek V3.2 в FP8, дополняет число голов на карте до 64. Поэтому авторы рецепта не советуют делить модель на восемь карт. Для поколения Hopper, к которому относится H200, они предпочитают группы из двух карт.<a class="src" data-source="vllm-deepseek-v32-recipe" href="https://github.com/vllm-project/recipes/blob/main/models/deepseek-ai/DeepSeek-V3.2.yaml" target="_blank" rel="noreferrer">vLLM, рецепт DeepSeek V3.2</a> При четырёх картах на каждую приходится 32 головы, и часть этих потерь остаётся. Рецепт рассчитан и на более ранние версии сервера, поэтому в версии 0.36.0 разницу нужно измерить.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Добавлять в тензорную группу столько карт, сколько не хватает памяти. Пять карт H200 NVL вместили бы файлы весов, но 128 голов не делятся на пять, и сервер завершит запуск с ошибкой.</div>
+
+<h3 id="s-10-3"><span class="num">10.3</span>Конвейерный параллелизм</h3>
+
+<dl class="def">
+<dt>Конвейерный параллелизм <span class="en">(pipeline parallelism, PP)</span></dt>
+<dd>Разделение модели по слоям. Каждая группа карт хранит несколько соседних слоёв целиком и передаёт результат следующей группе.</dd>
+<dt>Ступень <span class="en">(stage)</span></dt>
+<dd>Группа карт с её частью слоёв.</dd>
+<dt>Микропакет <span class="en">(micro-batch)</span></dt>
+<dd>Часть одновременных запросов, которая проходит ступени вместе. Пока вторая ступень обрабатывает один микропакет, первая занята следующим.</dd>
+<dt>Простой ступени <span class="en">(bubble)</span></dt>
+<dd>Время, в течение которого ступень ждёт работы, потому что микропакетов меньше, чем ступеней, или потому что они разной длительности.</dd>
+</dl>
+
+<p>Между ступенями передаётся только вектор состояния последнего слоя ступени. У DeepSeek V3.2 он содержит 7 168 чисел по два байта, то есть около 14 КБ на токен. Передача выполняется один раз за проход через модель, тогда как при тензорном параллелизме карты обмениваются дважды в каждом из 61 слоя.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 398" role="img" aria-label="Слева слой разделён между четырьмя картами: каждая хранит четверть каждого слоя и часть кэша, после каждой половины слоя карты суммируют результаты. Справа две карты хранят целые слои своей ступени и передают состояние один раз за проход" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <text x="24" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Тензорный параллелизм, 4 карты</text>
+  <text x="500" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Конвейерный параллелизм, 2 ступени</text>
+  <rect x="24" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="71" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 1</text>
+  <rect x="35" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="35" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="35" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="130" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="177" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 2</text>
+  <rect x="141" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="141" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="159" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="236" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="283" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 3</text>
+  <rect x="247" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="247" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="283" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <rect x="342" y="44" width="94" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="389" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 4</text>
+  <rect x="353" y="80" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="80" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="116" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="116" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="152" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="152" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="188" width="72" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="188" width="18" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="353" y="236" width="72" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="407" y="236" width="18" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <path d="M28 107 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 143 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 179 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <path d="M28 215 H432" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)" marker-start="url(#ar10a)"/>
+  <text x="24" y="296" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">на каждой карте: доля каждого слоя,</text>
+  <text x="24" y="312" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">часть голов внимания и их кэш</text>
+  <text x="24" y="340" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Обмен: два суммирования в каждом слое</text>
+  <text x="24" y="358" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">для 61 слоя это 122 обмена за проход</text>
+  <rect x="500" y="44" width="160" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="580" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 1</text>
+  <rect x="516" y="80" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="516" y="116" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="516" y="152" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="516" y="188" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="516" y="236" width="128" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="516" y="236" width="64" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="580" y="226" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">слои 1–31</text>
+  <rect x="696" y="44" width="160" height="232" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="776" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" text-anchor="middle" fill="currentColor">карта 2</text>
+  <rect x="712" y="80" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="712" y="116" width="128" height="18" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="712" y="152" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="712" y="188" width="128" height="18" rx="2" fill="var(--sB)" opacity=".85"/>
+  <rect x="712" y="236" width="128" height="24" rx="3" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="776" y="236" width="64" height="24" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="776" y="226" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">слои 32–61</text>
+  <path d="M644 125 H678 V161 H710" fill="none" stroke="var(--sE)" stroke-width="1.6" marker-end="url(#ar10a)"/>
+  <text x="500" y="296" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">на каждой карте: слои одной ступени</text>
+  <text x="500" y="312" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">целиком и кэш этих слоёв</text>
+  <text x="500" y="340" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">Обмен: одно состояние между ступенями</text>
+  <text x="500" y="358" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">один раз за проход</text>
+  <rect x="24" y="376" width="12" height="12" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="42" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">веса на карте</text>
+  <rect x="180" y="376" width="12" height="12" rx="2" fill="var(--sD)" opacity=".85"/>
+  <text x="198" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">KV-кэш на карте</text>
+  <path d="M352 382 H384" fill="none" stroke="var(--sE)" stroke-width="1.4" marker-end="url(#ar10a)"/>
+  <text x="392" y="386" font-family="Inter,sans-serif" font-size="11.5" fill="currentColor">обмен между картами</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Тензорный параллелизм делит каждый слой и требует обмена в каждом слое, поэтому ему нужны быстрые соединения. Конвейерный параллелизм делит список слоёв и передаёт состояние один раз, поэтому он подходит для медленной сети. Кэш показан для модели, у которой он делится по головам.</figcaption>
+</figure>
+
+<p>Ответ на один запрос конвейер не ускоряет. Токен проходит ступени по очереди, и в каждый момент над ним работает только одна из них. Две ступени по четыре карты обрабатывают один запрос со скоростью четырёх карт. Пропускная способность растёт за счёт того, что вторая ступень в это время обслуживает другие запросы. Идею разбить батч на микропакеты для загрузки всех ступеней предложили авторы GPipe.<a class="src" data-source="gpipe" href="https://arxiv.org/abs/1811.06965" target="_blank" rel="noreferrer">GPipe, 2018</a></p>
+
+<p>Планировщик vLLM держит в работе не меньше батчей, чем ступеней в конвейере.<a class="src" data-source="vllm-pp-batches" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> Длинные запросы он делит на порции так, чтобы работа была у каждой ступени.<a class="src" data-source="vllm-pp-microbatch" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/pp_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, pp_utils.py</a> Если в системе всего один запрос, при decode половина карт всё равно простаивает. Конвейер поэтому оправдан при постоянном потоке запросов.</p>
+
+<p>Слои распределяют между ступенями поровну, но их число не всегда делится нацело. vLLM отдаёт первой ступени 31 слой, а второй 30, потому что последняя ступень выполняет ещё и завершающие вычисления модели.<a class="src" data-source="vllm-pp-layers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/distributed/utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, distributed/utils.py</a> Другое распределение задают переменной <code>VLLM_PP_LAYER_PARTITION</code>. Скорость конвейера определяет самая медленная ступень, а число запросов ограничивает та, у которой меньше свободной памяти.</p>
+
+<p>Обе схемы можно сочетать. Документация vLLM предлагает тензорный параллелизм внутри узла и конвейерный между узлами, то есть 4 × 2 для Orion.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм</a> Там же описан другой вариант: тензорный параллелизм на всех восьми картах.</p>
+
+<h3 id="s-10-4"><span class="num">10.4</span>Модели MoE и размещение экспертов</h3>
+
+<dl class="def">
+<dt>Эксперт <span class="en">(expert)</span></dt>
+<dd>Один из многих одинаково устроенных полносвязных блоков слоя. Токен проходит только через несколько из них.</dd>
+<dt>Маршрутизатор экспертов <span class="en">(expert router)</span></dt>
+<dd>Небольшая матрица, которая оценивает всех экспертов слоя для данного токена. Токен обрабатывают эксперты с наибольшими оценками.</dd>
+<dt>Общий эксперт <span class="en">(shared expert)</span></dt>
+<dd>Эксперт, через которого проходит каждый токен независимо от решения маршрутизатора.</dd>
+<dt>Параллелизм по данным <span class="en">(data parallelism, DP)</span></dt>
+<dd>Несколько копий одних и тех же весов, каждая из которых обслуживает свои запросы и хранит свой кэш.</dd>
+<dt>Параллелизм по экспертам <span class="en">(expert parallelism, EP)</span></dt>
+<dd>Размещение экспертов по картам целиком. Токен отправляют на те карты, где находятся выбранные для него эксперты.</dd>
+</dl>
+
+<p>Модель MoE хранит гораздо больше весов, чем читает для одного токена. В 58 слоях DeepSeek V3.2 есть по 256 экспертов и одному общему, а маршрутизатор выбирает восемь.<a class="src" data-source="deepseek-v32-config" href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json" target="_blank" rel="noreferrer">DeepSeek V3.2, config.json</a> В вычислениях одного токена участвуют 37 млрд параметров из 671 млрд.<a class="src" data-source="deepseek-v3-report-deploy" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3, технический отчёт</a> Это сокращает prefill, время которого зависит от числа операций (<a href="#s-1-4" data-secref="1.4">раздел 1.4</a>).</p>
+
+<p>Шаг decode для батча читает больше, потому что разные токены выбирают разных экспертов. При равновероятном выборе один токен читает <data data-kind="computed" data-ref="collective_cost">3 %</data> экспертов, батч из 64 токенов читает <data data-kind="computed" data-ref="collective_cost">87 %</data>, а батч из 128 читает <data data-kind="computed" data-ref="collective_cost">98 %</data>. Память при этом нужна для всех экспертов при любом батче. Карты приходится выбирать по полному размеру модели, и окупаются они только при большом числе одновременных запросов.</p>
+
+<p>Экспертов можно разделить как обычный слой или разместить целиком. По умолчанию vLLM применяет к слоям MoE тензорный параллелизм, и на каждой карте лежит доля каждого эксперта. С параметром <code>--enable-expert-parallel</code> каждая карта получает своих экспертов целиком.<a class="src" data-source="vllm-expert-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/expert_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм по экспертам</a></p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 404" role="img" aria-label="Сверху каждый из восьми экспертов разделён на четыре карты. Снизу каждая карта хранит двух экспертов целиком, а внимание и общий эксперт есть на каждой карте; токен первой карты обращается к экспертам на второй и четвёртой, у загруженного эксперта 2 есть вторая копия" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <text x="24" y="28" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Эксперты разделены, как обычный слой</text>
+  <text x="24" y="208" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Эксперты целиком: параллелизм по экспертам</text>
+  <rect x="24" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="36" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 1</text>
+  <rect x="38" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="38" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="46.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="59.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="59.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="67.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="81" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="81" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="89.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="102.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="102.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="110.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="124" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="124" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="132.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="145.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="145.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="153.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="167" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="167" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="175.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="188.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="188.5" y="78" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="196.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="24" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="36" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 1</text>
+  <rect x="38" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="76" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">внимание</text>
+  <rect x="122" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="164" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">общий</text>
+  <rect x="38" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="57" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="84" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="103" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="236" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="248" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 2</text>
+  <rect x="250" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="250" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="258.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="271.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="271.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="279.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="293" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="293" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="301.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="314.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="314.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="322.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="336" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="336" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="344.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="357.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="357.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="365.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="379" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="379" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="387.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="400.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="400.5" y="88" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="408.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="236" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="248" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 2</text>
+  <rect x="250" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="288" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">внимание</text>
+  <rect x="334" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="376" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">общий</text>
+  <rect x="250" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="269" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="296" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="315" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="448" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="460" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 3</text>
+  <rect x="462" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="462" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="470.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="483.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="483.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="491.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="505" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="505" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="513.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="526.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="526.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="534.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="548" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="548" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="556.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="569.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="569.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="577.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="591" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="591" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="599.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="612.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="612.5" y="98" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="620.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="448" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="460" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 3</text>
+  <rect x="462" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="500" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">внимание</text>
+  <rect x="546" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="588" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">общий</text>
+  <rect x="462" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="481" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="508" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="527" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="660" y="44" width="196" height="104" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="672" y="64" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 4</text>
+  <rect x="674" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="674" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="682.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">0</text>
+  <rect x="695.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="695.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="703.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">1</text>
+  <rect x="717" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="717" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="725.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">2</text>
+  <rect x="738.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="738.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="746.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">3</text>
+  <rect x="760" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="760" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="768.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">4</text>
+  <rect x="781.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="781.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="789.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">5</text>
+  <rect x="803" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="803" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="811.0" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="824.5" y="78" width="16" height="40" rx="2" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <rect x="824.5" y="108" width="16" height="10" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="832.5" y="136" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="660" y="224" width="196" height="132" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.5"/>
+  <text x="672" y="244" font-family="Inter,sans-serif" font-size="11.5" font-weight="600" fill="currentColor">карта 4</text>
+  <rect x="674" y="256" width="76" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="712" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">внимание</text>
+  <rect x="758" y="256" width="84" height="26" rx="3" fill="none" stroke="var(--sB)" stroke-width="1.6"/>
+  <text x="800" y="273" font-family="JetBrains Mono,monospace" font-size="11" text-anchor="middle" fill="var(--muted)">общий</text>
+  <rect x="674" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="693" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">6</text>
+  <rect x="720" y="300" width="38" height="26" rx="2" fill="var(--sB)" opacity=".85"/>
+  <text x="739" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">7</text>
+  <rect x="766" y="300" width="38" height="26" rx="2" fill="none" stroke="var(--sB)" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="785" y="343" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">копия 2</text>
+  <path d="M52 282 V291 H303 V298" fill="none" stroke="var(--sE)" stroke-width="1.5" marker-end="url(#ar10b)"/>
+  <path d="M303 291 H679 V298" fill="none" stroke="var(--sE)" stroke-width="1.5" marker-end="url(#ar10b)"/>
+  <text x="24" y="168" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">каждый эксперт занимает четверть места на каждой карте, перекоса нет</text>
+  <text x="24" y="376" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">токен карты 1 выбрал экспертов 3 и 6: его состояние уходит на карты 2 и 4 и возвращается</text>
+  <text x="24" y="393" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">пунктир: избыточная копия загруженного эксперта</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Разделённые эксперты загружают карты одинаково, но каждая карта участвует в каждом обмене. Эксперты, размещённые целиком, позволяют картам вести свои запросы независимо во внимании, а нагрузка на карты начинает зависеть от выбора маршрутизатора.</figcaption>
+</figure>
+
+<p>Параллелизм по экспертам обычно сочетают с параллелизмом по данным. Каждая карта хранит полную копию внимания и свою часть экспертов. Внимание вычисляется без обменов между картами, и остаётся один обмен в каждом слое MoE: состояния токенов уходят к экспертам и возвращаются. Кэш каждого запроса хранит только одна карта, поэтому копирование латентного вектора из <a href="#s-10-2" data-secref="10.2">раздела 10.2</a> исчезает.</p>
+
+<p>Такая схема требует дополнительной памяти и согласования. Веса внимания и общих экспертов повторяются на всех картах. В моделях MoE все копии проходят слои одновременно, и копия без запросов выполняет пустые проходы вместе с остальными.<a class="src" data-source="vllm-data-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/data_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм по данным</a> Запросы между копиями приходится распределять, а как это делать, рассматривает <a href="#ch-11" data-secref="11">глава 11</a>.</p>
+
+<p>Рассчитаем веса и кэш на одной карте для четырёх схем на восьми картах. Доля памяти 0,92 и буферы 1,5 ГиБ взяты из <a href="#s-2-5" data-secref="2.5">раздела 2.5</a>. По умолчанию vLLM 0.36.0 хранит кэш этой модели в 16 битах. Комментарий в файле <code>config/cache.py</code> называет для неё форматом по умолчанию FP8, но код такого перехода не выполняет.<a class="src" data-source="vllm-models-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/model_executor/models/config.py" target="_blank" rel="noreferrer">vLLM 0.36.0, models/config.py</a> Мы переводим кэш в FP8 параметром <code>--kv-cache-dtype fp8</code>. Тогда вместе с индексом разреженного внимания строка занимает 788 байт на токен в каждом слое вместо 1 284. Качество ответов с таким кэшем проверяют по <a href="#ch-9" data-secref="9">главе 9</a>.<a class="src" data-source="vllm-flashmla-sparse" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/attention/backends/mla/flashmla_sparse.py" target="_blank" rel="noreferrer">vLLM 0.36.0, flashmla_sparse.py</a></p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы разделить модель между картами">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <p>Размер файлов весов делится на число карт. Расчёт находит наименьшее число карт, при котором частное меньше памяти одной карты.</p>
+    <figure class="code" data-fold="0">
+  <figcaption><span class="file">naive_split.py</span></figcaption>
+  <pre><code>"""Наивное разделение: размер файла весов делится на число карт."""
+
+WEIGHTS_GB = 689.5      # файлы DeepSeek V3.2 в FP8
+CARD_GB = 141           # NVIDIA H200 NVL
+
+
+def share(cards: int) -&gt; float:
+    return WEIGHTS_GB / cards
+
+
+if __name__ == "__main__":
+    fewest = next(n for n in range(1, 100) if share(n) &lt; CARD_GB)
+    assert fewest == 5
+    for cards in (4, fewest, 8):
+        free = CARD_GB - share(cards)
+        print(f"карт: {cards}, весов на карту {share(cards):.1f} ГБ, остаётся {free:.1f} ГБ")</code></pre>
+    </figure>
+    <p>По этому расчёту достаточно пяти карт, и на каждой карте остаётся <data data-kind="computed" data-ref="naive_split">3,1 ГБ</data>. Можно было бы купить одну карту и поставить её во второй узел.</p>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <p>Листинг складывает разделённые и повторяющиеся части весов по полям config.json, проверяет делимость голов и отдаёт остаток памяти кэшу. Модуль предсказания нескольких токенов (multi-token prediction, MTP) в расчёт не входит, потому что без спекулятивного декодирования сервер его не загружает.</p>
+    <figure class="code" data-fold="24">
+  <figcaption><span class="file">parallel_memory.py</span></figcaption>
+  <pre><code>"""Веса и кэш DeepSeek V3.2 на одной карте при разных схемах разделения."""
+from dataclasses import dataclass
+
+GB, GIB = 1000**3, 1024**3
+HIDDEN, LAYERS, DENSE, EXPERTS, HEADS, VOCAB = 7168, 61, 3, 256, 128, 129_280
+# Параметры одного слоя. FP8 занимает один байт на параметр, BF16 занимает два.
+EXPERT = 3 * HIDDEN * 2048                              # три матрицы одного эксперта
+DENSE_MLP = 3 * HIDDEN * 18_432                         # слои 0, 1 и 2 без экспертов
+ATTENTION_SPLIT = 1536 * HEADS * 192 + 512 * HEADS * 256 + HEADS * 128 * HIDDEN
+ATTENTION_COPIED = HIDDEN * (1536 + 512 + 64) + 1536 * 64 * 128 + HIDDEN * (128 + 64)
+ROUTER = 2 * EXPERTS * HIDDEN                           # BF16
+TABLE = 2 * VOCAB * HIDDEN                              # эмбеддинги или выходная матрица, BF16
+
+CARD = 141 * GB
+ROOM = CARD * 0.92 - 1.5 * GIB                          # доля памяти и буферы из раздела 2.5
+CACHE_ROW = 656 + 132                                   # байт на токен и слой: MLA в FP8 и индекс
+REQUEST = 6_300                                         # запрос службы эксплуатации сети с ответом
+
+
+@dataclass(frozen=True)
+class Layout:
+    tp: int                                             # карт, между которыми разделён слой
+    pp: int = 1                                         # ступеней конвейера
+    dp: int = 1                                         # копий внимания с общими экспертами
+
+    @property
+    def cards(self) -&gt; int:
+        return self.tp * self.pp * self.dp
+
+    def stages(self) -&gt; list[range]:
+        """Слои ступеней. Остаток от деления vLLM не отдаёт последней ступени."""
+        first = -(-LAYERS // self.pp)
+        return [range(LAYERS)] if self.pp == 1 else [range(first), range(first, LAYERS)]
+
+    def weights(self, layers: range) -&gt; float:
+        """Байт весов на одной карте ступени."""
+        if HEADS % self.tp:
+            raise ValueError(f"{HEADS} голов не делятся на {self.tp} карт")
+        dense = sum(i &lt; DENSE for i in layers)
+        moe = len(layers) - dense
+        split = len(layers) * ATTENTION_SPLIT + dense * DENSE_MLP + moe * EXPERT
+        split += TABLE * ((0 in layers) + (LAYERS - 1 in layers))
+        routed = moe * EXPERTS * EXPERT / (self.tp * self.dp)
+        return split / self.tp + routed + len(layers) * ATTENTION_COPIED + moe * ROUTER
+
+    def sequences(self) -&gt; int:
+        """Сколько запросов помещается в кэш. При MLA каждая карта хранит строку целиком."""
+        tokens = -(-REQUEST // 64) * 64                 # целые блоки vLLM
+        room = [(ROOM - self.weights(s)) // (tokens * CACHE_ROW * len(s)) for s in self.stages()]
+        return self.dp * int(min(room))
+
+
+if __name__ == "__main__":
+    whole = Layout(1).weights(range(LAYERS))
+    print(f"веса без модуля MTP: {whole / GB:.1f} ГБ, один эксперт: {EXPERT / 1e6:.1f} МБ")
+    print(f"память карты для весов и кэша: {ROOM / GIB:.1f} ГиБ")
+    try:
+        Layout(5).weights(range(LAYERS))
+    except ValueError as error:
+        print(error)
+    for layout in (Layout(8), Layout(4, pp=2), Layout(2, dp=4), Layout(1, dp=8)):
+        assert layout.cards == 8
+        size = [layout.weights(s) / GIB for s in layout.stages()]
+        text = " и ".join(f"{x:.1f}" for x in size)
+        print(f"TP {layout.tp} PP {layout.pp} DP {layout.dp}: веса {text} ГиБ, под кэш "
+              f"{ROOM / GIB - max(size):.1f} ГиБ, запросов {layout.sequences()}")
+    row = CACHE_ROW * LAYERS / 1024
+    print(f"кэш на токен: {row:.1f} КиБ, на запрос {REQUEST} токенов: {row * REQUEST / 1024**2:.2f} ГиБ")</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="ATTENTION_COPIED = HIDDEN">строка 10</span><p>Матрицы, которые сжимают вход в латентный вектор, и матрицы индекса vLLM не делит. Их копия лежит на каждой карте группы.</p></div>
+        <div><span class="at" data-anchor="if HEADS % self.tp">строка 37</span><p>Проверка повторяет проверку сервера. Для пяти карт она завершает расчёт ошибкой.</p></div>
+        <div><span class="at" data-anchor="routed = moe * EXPERTS * EXPERT">строка 43</span><p>Экспертов делят между собой все карты ступени, как тензорные, так и карты параллелизма по данным.</p></div>
+        <div><span class="at" data-anchor="CACHE_ROW * len(s)">строка 49</span><p>Число слоёв в кэше равно числу слоёв ступени, а число карт в формулу не входит. Так на расчёте сказывается MLA.</p></div>
+        <div><span class="at" data-anchor="return self.dp * int(min(room))">строка 50</span><p>Копии внимания хранят разные запросы, поэтому их места складываются. Ступени хранят части одних и тех же запросов, поэтому предел задаёт меньшая.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивный расчёт сравнивает с памятью карты только файлы весов. Он не учитывает, что модель с 128 головами нельзя разделить на пять карт, что часть матриц повторяется на каждой карте и что кэшу тоже нужна память.</p>
+    <p>Для восьми карт он обещает <data data-kind="computed" data-ref="naive_split">54,8 ГБ</data> свободной памяти на каждой. Продуманный расчёт вычитает резерв и буферы и оставляет под кэш от <data data-kind="computed" data-ref="parallel_memory">24,6 ГиБ</data> до <data data-kind="computed" data-ref="parallel_memory">39,2 ГиБ</data> в зависимости от схемы. Время обменов не учитывает ни один из двух расчётов, и мы оцениваем его в <a href="#s-10-6" data-secref="10.6">раздел 10.6</a>.</p>
+  </div>
+</div>
+
+<p>В таблице TP, PP и DP обозначают число карт в тензорной группе, число ступеней и число копий внимания. Веса и кэш указаны для одной карты, а число запросов относится ко всем восьми картам и запросам по 6 300 токенов вместе с ответом.</p>
+
+<div class="tw" data-kind="computed" data-ref="parallel_memory">
+<table>
+<thead><tr><th>Схема</th><th>Веса</th><th>Под кэш</th><th>Запросов</th></tr></thead>
+<tbody>
+<tr><th scope="row">TP 8</th><td>80,1 ГиБ</td><td>39,2 ГиБ</td><td>138</td></tr>
+<tr><th scope="row">TP 4, PP 2</th><td>76,7 и 81,6 ГиБ</td><td>37,7 ГиБ</td><td>270</td></tr>
+<tr><th scope="row">TP 2, DP 4</th><td>86,3 ГиБ</td><td>33,0 ГиБ</td><td>464</td></tr>
+<tr><th scope="row">DP 8</th><td>94,7 ГиБ</td><td>24,6 ГиБ</td><td>688</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Свободной памяти больше всего при TP 8, а запросов помещается меньше всего. Каждый запрос занимает место в кэше всех восьми карт. Две ступени хранят по половине слоёв, и число запросов почти удваивается. Копии внимания тратят больше памяти на веса, но каждый запрос хранится только в одной группе. Для обычной модели, у которой кэш делится по головам, первые две строки почти совпали бы.</p>
+
+<h3 id="s-10-5"><span class="num">10.5</span>Сеть внутри узла и между узлами</h3>
+
+<dl class="def">
+<dt>NVLink</dt>
+<dd>Прямые соединения между картами NVIDIA в обход процессора и шины узла. В узле с картами H200 NVL их соединяет мост на две или четыре карты.</dd>
+<dt>NVLink Switch</dt>
+<dd>Коммутатор, который связывает по NVLink больше карт, чем мост: восемь в одном сервере или 72 в стойке NVL72.</dd>
+<dt>InfiniBand</dt>
+<dd>Сеть для вычислительных кластеров с собственными адаптерами и коммутаторами. Её адаптеры передают данные без участия процессора.</dd>
+<dt>Удалённый прямой доступ к памяти <span class="en">(remote direct memory access, RDMA)</span></dt>
+<dd>Передача из памяти одного узла в память другого без копирования операционной системой.</dd>
+<dt>RDMA поверх Ethernet <span class="en">(RDMA over Converged Ethernet, RoCE)</span></dt>
+<dd>Тот же способ передачи в сети Ethernet.</dd>
+<dt>GPUDirect RDMA</dt>
+<dd>Чтение и запись памяти карты сетевым адаптером напрямую, без промежуточной копии в памяти узла.</dd>
+</dl>
+
+<p>Соединения между картами в узле намного быстрее сети между узлами. Мост NVLink даёт карте H200 NVL <data data-kind="cited" data-ref="nvidia-h200">900 ГБ/с</data>, а шина PCIe пятого поколения <data data-kind="cited" data-ref="nvidia-h200">128 ГБ/с</data>.<a class="src" data-source="nvidia-h200" href="https://www.nvidia.com/en-us/data-center/h200/" target="_blank" rel="noreferrer">NVIDIA H200</a> Мост на четыре карты продаётся отдельно, поэтому его проверяют в спецификации узла.<a class="src" data-source="lenovo-h200-nvl" href="https://lenovopress.lenovo.com/lp1944-nvidia-h200-141gb-gpu" target="_blank" rel="noreferrer">Lenovo, H200 NVL</a> Оба числа складывают два направления. В обмене карта отправляет и принимает одновременно, и время определяет скорость одного направления, то есть половина.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="collective_cost">
+<svg viewBox="0 0 880 412" role="img" aria-label="Два узла по четыре карты. Внутри узла карты соединены мостом NVLink, 450 ГБ/с в одном направлении. С сетевым адаптером карты связаны шиной PCIe, 64 ГБ/с, а узлы соединены сетью: 50 ГБ/с при 400 Гбит/с, 25 ГБ/с при 200 Гбит/с, 12,5 ГБ/с при 100 Гбит/с" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar10c" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="var(--sE)"/></marker></defs>
+  <rect x="24" y="40" width="376" height="176" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="38" y="62" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">узел 1</text>
+  <rect x="130" y="78" width="56" height="116" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="158" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">мост</text>
+  <text x="158" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">NVLink</text>
+  <path d="M116 98 H130 M116 174 H130 M186 98 H196 M186 174 H196" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="44" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="80" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 1</text>
+  <rect x="196" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="232" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 2</text>
+  <rect x="44" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="80" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 3</text>
+  <rect x="196" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="232" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 4</text>
+  <rect x="302" y="112" width="88" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/>
+  <text x="346" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">сетевой</text>
+  <text x="346" y="147" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">адаптер</text>
+  <rect x="34" y="70" width="244" height="132" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <path d="M278 135 H302" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="288" y="104" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">PCIe 5.0</text>
+  <rect x="480" y="40" width="376" height="176" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="494" y="62" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">узел 2</text>
+  <rect x="586" y="78" width="56" height="116" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="614" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">мост</text>
+  <text x="614" y="148" font-family="JetBrains Mono,monospace" font-size="10.5" text-anchor="middle" fill="var(--muted)">NVLink</text>
+  <path d="M572 98 H586 M572 174 H586 M642 98 H652 M642 174 H652" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <rect x="500" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="536" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 5</text>
+  <rect x="652" y="78" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="688" y="103" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 6</text>
+  <rect x="500" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="536" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 7</text>
+  <rect x="652" y="154" width="72" height="40" rx="6" fill="none" stroke="var(--sE)" stroke-width="1.8"/>
+  <text x="688" y="179" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">карта 8</text>
+  <rect x="758" y="112" width="88" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/>
+  <text x="802" y="132" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">сетевой</text>
+  <text x="802" y="147" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">адаптер</text>
+  <rect x="490" y="70" width="244" height="132" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <path d="M734 135 H758" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/>
+  <text x="744" y="104" font-family="JetBrains Mono,monospace" font-size="11" fill="var(--muted)">PCIe 5.0</text>
+  <path d="M346 158 V236 H802 V158" fill="none" stroke="var(--sE)" stroke-width="1.6" marker-end="url(#ar10c)" marker-start="url(#ar10c)"/>
+  <text x="574" y="231" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle" fill="currentColor">сеть между узлами</text>
+  <text x="24" y="272" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Скорость в одном направлении, полосы в масштабе</text>
+  <text x="24" y="302" font-family="Inter,sans-serif" font-size="12" fill="currentColor">NVLink, на карту</text>
+  <rect x="250" y="290" width="517.5" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="775.5" y="302.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">450 ГБ/с</text>
+  <text x="24" y="326" font-family="Inter,sans-serif" font-size="12" fill="currentColor">PCIe 5.0 x16, на карту</text>
+  <rect x="250" y="314" width="73.6" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="331.6" y="326.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">64 ГБ/с</text>
+  <text x="24" y="350" font-family="Inter,sans-serif" font-size="12" fill="currentColor">сеть 400 Гбит/с, на узел</text>
+  <rect x="250" y="338" width="57.5" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="315.5" y="350.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">50 ГБ/с</text>
+  <text x="24" y="374" font-family="Inter,sans-serif" font-size="12" fill="currentColor">сеть 200 Гбит/с, на узел</text>
+  <rect x="250" y="362" width="28.75" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="286.75" y="374.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">25 ГБ/с</text>
+  <text x="24" y="398" font-family="Inter,sans-serif" font-size="12" fill="currentColor">сеть 100 Гбит/с, на узел</text>
+  <rect x="250" y="386" width="14.375" height="16" rx="2" fill="var(--sE)" opacity=".85"/>
+  <text x="272.375" y="398.5" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">12,5 ГБ/с</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Между узлами данные передаются в девять раз медленнее, чем по NVLink, даже при сети <data data-kind="computed" data-ref="collective_cost">400 Гбит/с</data>, и это соединение делят четыре карты. Поэтому частые обмены оставляют внутри узла.</figcaption>
+</figure>
+
+<p>Скорость сети указывают в гигабитах в секунду, а скорость соединений между картами — в гигабайтах в секунду. Гигабиты переводят в гигабайты делением на восемь. Адаптер на <data data-kind="cited" data-ref="nvidia-connectx7">400 Гбит/с</data> передаёт <data data-kind="cited" data-ref="nvidia-connectx7">50 ГБ/с</data>.<a class="src" data-source="nvidia-connectx7" href="https://docs.nvidia.com/networking/display/connectx7vpi/introduction" target="_blank" rel="noreferrer">NVIDIA ConnectX-7</a> Мы предполагаем один такой адаптер в каждом узле Orion, а другие варианты рассматриваем в <a href="#s-10-6" data-secref="10.6">разделе 10.6</a>.</p>
+
+<p>Новые поколения NVLink увеличивают этот разрыв. Производитель указывает <data data-kind="cited" data-ref="nvidia-nvlink">1 800 ГБ/с</data> на карту для поколения Blackwell и <data data-kind="cited" data-ref="nvidia-nvlink">3 000 ГБ/с</data> для Vera Rubin по предварительным данным.<a class="src" data-source="nvidia-nvlink" href="https://www.nvidia.com/en-us/data-center/nvlink/" target="_blank" rel="noreferrer">NVIDIA NVLink</a> В стойке NVL72 по NVLink соединены все 72 карты, и модель такого размера можно разделить, не выходя в обычную сеть.</p>
+
+<p>Для прямого доступа адаптера к памяти карты оба устройства должны быть подключены к одному корневому комплексу PCIe, то есть к одному процессору.<a class="src" data-source="nvidia-gpudirect-rdma" href="https://docs.nvidia.com/cuda/gpudirect-rdma/" target="_blank" rel="noreferrer">NVIDIA GPUDirect RDMA</a> Если путь проходит через соединение между двумя процессорами, прямой доступ бывает очень медленным или ненадёжным, и тогда библиотека обменов NCCL (NVIDIA Collective Communications Library) может передавать данные через память узла. Поэтому при заказе узла уточняют, к каким разъёмам подключены карты и адаптер.</p>
+
+<h3 id="s-10-6"><span class="num">10.6</span>Стоимость коллективных обменов</h3>
+
+<dl class="def">
+<dt>Коллективная операция <span class="en">(collective operation)</span></dt>
+<dd>Обмен, в котором участвуют все карты группы. Он заканчивается, когда свою часть выполнила последняя из них.</dd>
+<dt>Сбор с раздачей <span class="en">(all-gather)</span></dt>
+<dd>Каждая карта отправляет свою часть вектора и получает вектор целиком.</dd>
+<dt>Суммирование с распределением <span class="en">(reduce-scatter)</span></dt>
+<dd>Векторы всех карт складываются, и каждая карта получает свою часть суммы. Вместе со сбором с раздачей эта операция даёт суммирование с раздачей.</dd>
+<dt>Обмен каждого с каждым <span class="en">(all-to-all)</span></dt>
+<dd>Каждая карта отправляет каждой другой свою порцию данных. Так токены передают экспертам.</dd>
+</dl>
+
+<p>На картах NVIDIA эти операции выполняет библиотека NCCL.<a class="src" data-source="nccl-collectives" href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html" target="_blank" rel="noreferrer">NCCL, коллективные операции</a> Время операции складывается из задержки и передачи данных. Задержка почти не зависит от объёма, а время передачи равно объёму, разделённому на скорость самого медленного соединения. При суммировании по кольцу из <i>n</i> карт каждая отправляет 2(<i>n</i> − 1) порций, и каждая порция составляет <i>n</i>-ю часть вектора.</p>
+
+<p>Decode и prefill создают обмены разного размера. Шаг decode для 64 запросов складывает <data data-kind="computed" data-ref="collective_cost">0,92 МБ</data>, по одному вектору состояния на запрос. Prefill запроса на 6 000 токенов складывает <data data-kind="computed" data-ref="collective_cost">86 МБ</data>, и столько же в каждом следующем обмене.</p>
+
+<p>Расчёт ниже сравнивает две схемы Orion. Длительность вычислений взята из границ <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>, задержки взяты из модели, по которой NCCL сама выбирает алгоритм, а скорости соответствуют номинальным.<a class="src" data-source="nccl-cost-model" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/src/tuning/cost_model.cc" target="_blank" rel="noreferrer">NCCL 2.32.7, cost_model.cc</a> Мы предполагаем, что в обеих схемах 128 запросов получают ответ одновременно. При TP 8 они составляют один батч, а при 4 × 2 — два микропакета по 64 запроса.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">collective_cost.py</span></figcaption>
+  <pre><code>"""Сколько времени занимают обмены между картами за один шаг DeepSeek V3.2."""
+from dataclasses import dataclass
+
+STATE = 7168 * 2                        # байт на токен: вектор состояния слоя в BF16
+REDUCTIONS = 2 * 61                     # два суммирования в каждом слое
+ALWAYS_READ, EXPERTS = 19.8e9, 653.9e9  # байт весов без экспертов и байт экспертов
+ACTIVE = 37e9                           # параметров участвует в расчёте одного токена
+MEMORY, FP8 = 4_800e9, 1_670.5e12       # карта H200 NVL из главы 4
+BASE = 6.6e-6                           # запуск операции, модель NCCL 2.32.7
+
+
+@dataclass(frozen=True)
+class Link:
+    name: str
+    speed: float                        # байт в секунду в одном направлении
+    hop: float                          # задержка одной передачи, с
+
+
+NVLINK = Link("NVLink", 450e9, 0.6e-6)
+PCIE = Link("PCIe 5.0 x16", 64e9, 1.0e-6)
+NETWORKS = [Link(f"{ports} x {rate} Гбит/с", ports * rate / 8 * 1e9, 2.7e-6)
+            for ports, rate in ((1, 100), (1, 200), (1, 400), (4, 400))]
+
+
+def all_reduce(size: float, cards: int, inside: Link, between: Link | None = None) -&gt; float:
+    """Кольцо: 2(n - 1) передач по size / n байт. Скорость задаёт самое медленное соединение."""
+    hops = 2 * (cards - 1)
+    latency = BASE + hops * inside.hop
+    if between:                         # два узла: две передачи идут по сети
+        latency += 2 * (between.hop - inside.hop)
+    return latency + hops * size / cards / (between or inside).speed
+
+
+def decode_read(batch: int) -&gt; float:
+    """Байт весов, которые читает шаг: часть экспертов не выбрал ни один токен."""
+    return ALWAYS_READ + EXPERTS * (1 - (1 - 8 / 256) ** batch)
+
+
+def wide(tokens: int, work: float, net: Link) -&gt; tuple[float, float]:
+    """TP 8: расчёт и обмены, с."""
+    return work / 8, REDUCTIONS * all_reduce(tokens * STATE, 8, NVLINK, net)
+
+
+def staged(tokens: int, work: float, net: Link, inside: Link = NVLINK) -&gt; tuple[float, float]:
+    """TP 4 PP 2: ступени работают по очереди, состояние один раз идёт по сети."""
+    hand_over = BASE + net.hop + tokens * STATE / net.speed
+    return work / 4, REDUCTIONS * all_reduce(tokens * STATE, 4, inside) + hand_over
+
+
+if __name__ == "__main__":
+    ACTIVE_ANSWERS, PROMPT, ANSWER = 128, 6_000, 300
+    prompt_work = 2 * ACTIVE * PROMPT / FP8
+    print("; ".join(f"{link.name}: {link.speed / 1e9:g} ГБ/с" for link in (NVLINK, PCIE, *NETWORKS)))
+    for net in NETWORKS:
+        print(net.name)
+        for name, layout, batches in (("TP 8", wide, 1), ("TP 4 PP 2", staged, 2)):
+            batch = ACTIVE_ANSWERS // batches
+            step, talk = layout(batch, decode_read(batch) / MEMORY, net)
+            prefill, prefill_talk = layout(PROMPT, prompt_work, net)
+            total, first = step + talk, prefill + prefill_talk
+            request = (first + ANSWER * total / batch) / batches
+            print(f"  {name}: decode {step * 1e3:.1f} + {talk * 1e3:.1f} = {total * 1e3:.1f} мс, доля обменов {talk / total:.0%}; "
+                  f"prefill {prefill * 1e3:.0f} + {prefill_talk * 1e3:.0f} = {first * 1e3:.0f} мс, доля обменов {prefill_talk / first:.0%}; "
+                  f"на запрос {request * 1e3:.0f} мс")
+    seen = "; ".join(f"{batch}: {(decode_read(batch) - ALWAYS_READ) / EXPERTS:.0%}" for batch in (1, 64, 128))
+    print(f"доля экспертов, которую читает шаг при батче {seen}")
+    for inside in (NVLINK, PCIE):
+        one = all_reduce(64 * STATE, 4, inside), all_reduce(PROMPT * STATE, 4, inside)
+        print(f"{inside.name}: одно суммирование на четырёх картах {one[0] * 1e6:.1f} мкс при decode, "
+              f"{one[1] * 1e3:.2f} мс при prefill; за проход {REDUCTIONS * one[0] * 1e3:.1f} и {REDUCTIONS * one[1] * 1e3:.0f} мс")
+    net = NETWORKS[2]
+    one = all_reduce(128 * STATE, 8, NVLINK, net), all_reduce(PROMPT * STATE, 8, NVLINK, net)
+    print(f"{net.name}: одно суммирование на восьми картах {one[0] * 1e6:.1f} мкс при decode, {one[1] * 1e3:.2f} мс при prefill")
+    print(f"состояние запроса: {PROMPT * STATE / 1e6:.0f} МБ; батча из 64: {64 * STATE / 1e6:.2f} МБ")
+    assert all_reduce(PROMPT * STATE, 4, NVLINK) &lt; all_reduce(PROMPT * STATE, 4, PCIE)</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def all_reduce(size">строка 25</span><p>Если группа занимает два узла, скорость всего кольца равна скорости сети между ними. Быстрые соединения внутри узла её не увеличивают.</p></div>
+    <div><span class="at" data-anchor="return ALWAYS_READ + EXPERTS">строка 36</span><p>Внимание, общие эксперты и выходная матрица читаются полностью. Доля остальных экспертов растёт с батчем, как показано в <a href="#s-10-4" data-secref="10.4">разделе 10.4</a>.</p></div>
+    <div><span class="at" data-anchor="return work / 8, REDUCTIONS">строка 41</span><p>Работа делится на восемь карт, но все суммирования проходят через сеть.</p></div>
+    <div><span class="at" data-anchor="hand_over = BASE + net.hop">строка 46</span><p>При 4 × 2 по сети передаётся одно состояние за проход. Запрос проходит две ступени по очереди, поэтому работа делится только на четыре карты.</p></div>
+    <div><span class="at" data-anchor="request = (first + ANSWER * total">строка 61</span><p>Это время сервера на один запрос. Конвейер обрабатывает два микропакета одновременно, и поэтому результат делится на их число.</p></div>
+  </div>
+</figure>
+
+<p>При сети <data data-kind="computed" data-ref="collective_cost">400 Гбит/с</data> шаг decode при TP 8 короче: <data data-kind="computed" data-ref="collective_cost">27,4 мс</data> против <data data-kind="computed" data-ref="collective_cost">32,3 мс</data> при 4 × 2. На prefill запроса из 6 000 токенов соотношение обратное. TP 8 тратит на него <data data-kind="computed" data-ref="collective_cost">403 мс</data>, из которых <data data-kind="computed" data-ref="collective_cost">92 %</data> занимают обмены, а 4 × 2 тратит <data data-kind="computed" data-ref="collective_cost">104 мс</data>. Инженер ждёт первый токен почти вчетверо дольше.</p>
+
+<p>Таблица показывает, как результат зависит от сети. Первые два столбца относятся к TP 8 и содержат длительность шага decode и prefill. Последние два столбца сравнивают время сервера на один запрос целиком, то есть на prefill и 300 токенов ответа.</p>
+
+<div class="tw" data-kind="computed" data-ref="collective_cost">
+<table>
+<thead><tr><th>Сеть узла</th><th>Decode, TP 8</th><th>Prefill, TP 8</th><th>Запрос, TP 8</th><th>Запрос, 4 × 2</th></tr></thead>
+<tbody>
+<tr><th scope="row">100 Гбит/с</th><td>50,9 мс</td><td>1 505 мс</td><td>1 624 мс</td><td>131 мс</td></tr>
+<tr><th scope="row">200 Гбит/с</th><td>35,3 мс</td><td>770 мс</td><td>853 мс</td><td>129 мс</td></tr>
+<tr><th scope="row">400 Гбит/с</th><td>27,4 мс</td><td>403 мс</td><td>467 мс</td><td>128 мс</td></tr>
+<tr><th scope="row">4 × 400 Гбит/с</th><td>21,6 мс</td><td>127 мс</td><td>178 мс</td><td>127 мс</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Схема 4 × 2 почти не зависит от скорости сети, потому что основной объём обменов остаётся внутри узла. TP 8 приближается к ней, только когда у каждой карты есть свой адаптер на <data data-kind="computed" data-ref="collective_cost">400 Гбит/с</data>. Для Orion мы выбираем 4 × 2: эта схема вмещает вдвое больше запросов и расходует на запрос в 3,6 раза меньше времени сервера при сети <data data-kind="computed" data-ref="collective_cost">400 Гбит/с</data>. Если бы запросы были короткими, а главным требованием была скорость появления текста, TP 8 при такой сети заслуживал бы испытания.</p>
+
+<p>Мост NVLink внутри узла тоже нужен. Без него суммирования при prefill шли бы по шине PCIe и занимали <data data-kind="computed" data-ref="collective_cost">247 мс</data> вместо <data data-kind="computed" data-ref="collective_cost">36 мс</data>. При decode разница составила бы <data data-kind="computed" data-ref="collective_cost">4,2 мс</data> против <data data-kind="computed" data-ref="collective_cost">1,6 мс</data>.</p>
+
+<p>Все эти числа служат нижними границами. Реальные обмены медленнее. Сама NCCL при выборе алгоритма исходит из <data data-kind="cited" data-ref="nccl-topo">370,8 ГБ/с</data> на карту этого поколения при номинальных <data data-kind="computed" data-ref="collective_cost">450 ГБ/с</data>.<a class="src" data-source="nccl-topo" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/src/graph/topo.h" target="_blank" rel="noreferrer">NCCL 2.32.7, topo.h</a> Расчёт также предполагает полностью занятые ступени и prefill за один шаг и не учитывает повторное использование кэша, которое сокращает prefill (<a href="#ch-7" data-secref="7">глава 7</a>). Порядок величин позволяет выбрать схему, а скорость готовой системы измеряют по <a href="#ch-3" data-secref="3">главе 3</a>.</p>
+
+<p>Варианты с параллелизмом по данным вмещают больше запросов, но мы оставляем их на случай роста нагрузки. Они требуют обмена через сеть в каждом из 58 слоёв MoE и распределения запросов между копиями. Кроме того, в них длительность шага зависит от того, как маршрутизатор распределил токены.</p>
+
+<p>Две карты в тензорной группе, которые предпочитает рецепт, можно сочетать и с четырьмя ступенями. Процедура внимания тогда теряет меньше, а кэш вмещает ещё больше запросов. Но один запрос проходит четыре ступени по очереди, на каждой его обрабатывают только две карты, и текст появляется заметно медленнее. Потери процедуры внимания наш расчёт не учитывает, поэтому при нагрузочном испытании 4 × 2 сравнивают с этой схемой.</p>
+
+<p>Обмен начинается, когда к нему готова последняя карта. Если популярные эксперты оказались на одной карте, остальные ждут её в каждом слое. DeepSeek тоже сообщает, что одна перегруженная карта замедляет всю систему.<a class="src" data-source="deepseek-infra-day6" href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md" target="_blank" rel="noreferrer">DeepSeek, система вывода</a> Листинг оценивает это ожидание. Он предполагает неравномерный выбор экспертов и сравнивает размещение по номерам с размещением, которое учитывает прошлую нагрузку. Сбалансированность (balancedness) равна средней нагрузке карт, делённой на наибольшую.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">expert_balance.py</span></figcaption>
+  <pre><code>"""Перекос нагрузки на экспертов: шаг заканчивается вместе с самой загруженной картой."""
+import random
+from statistics import mean
+
+EXPERTS, CHOSEN, LAYERS = 256, 8, 58
+TOKENS = 4_096                              # токенов в одном шаге
+SKEW = 0.5                                  # допущение: доля эксперта падает как 1 / место^0,5
+EXPERT_GIB = 3 * 7168 * 2048 / 1024**3
+
+
+def step_load(rng: random.Random, popularity: list[float]) -&gt; list[int]:
+    """Сколько раз токены шага выбрали каждого эксперта."""
+    load = [0] * EXPERTS
+    for expert in rng.choices(range(EXPERTS), popularity, k=TOKENS * CHOSEN):
+        load[expert] += 1
+    return load
+
+
+def in_order(_: list[int], cards: int, copies: int) -&gt; list[list[int]]:
+    """Размещение по номерам: при восьми картах на первой эксперты 0-31, на второй 32-63."""
+    size = EXPERTS // cards
+    return [list(range(c * size, (c + 1) * size)) for c in range(cards)]
+
+
+def balanced(seen: list[int], cards: int, copies: int) -&gt; list[list[int]]:
+    """Копии получают самые загруженные эксперты, затем каждая копия идёт на самую свободную карту."""
+    count = [1] * EXPERTS
+    for _ in range(copies):
+        count[max(range(EXPERTS), key=lambda e: seen[e] / count[e])] += 1
+    slots = (EXPERTS + copies) // cards
+    held: list[list[int]] = [[] for _ in range(cards)]
+    filled = [0.0] * cards
+    replicas = [e for e in range(EXPERTS) for _ in range(count[e])]
+    for e in sorted(replicas, key=lambda e: -seen[e] / count[e]):
+        card = min((c for c in range(cards) if len(held[c]) &lt; slots), key=lambda c: filled[c])
+        held[card].append(e)
+        filled[card] += seen[e] / count[e]
+    return held
+
+
+def balancedness(held: list[list[int]], load: list[int]) -&gt; float:
+    """Средняя нагрузка карты, делённая на наибольшую. Копии делят нагрузку поровну."""
+    count = [sum(card.count(e) for card in held) for e in range(EXPERTS)]
+    work = [sum(load[e] / count[e] for e in card) for card in held]
+    return mean(work) / max(work)
+
+
+if __name__ == "__main__":
+    print("карт; размещение; копий; сбалансированность; ожидание, %; память на карту, ГиБ")
+    results = {}
+    for cards, name, place, copies in ((8, "по номерам", in_order, 0), (8, "по нагрузке", balanced, 0),
+                                       (8, "по нагрузке", balanced, 32), (64, "по номерам", in_order, 0),
+                                       (64, "по нагрузке", balanced, 0), (64, "по нагрузке", balanced, 64)):
+        rng, ratios = random.Random(10), []
+        for _ in range(LAYERS):
+            popularity = [1 / place_number ** SKEW for place_number in range(1, EXPERTS + 1)]
+            rng.shuffle(popularity)
+            seen, now = step_load(rng, popularity), step_load(rng, popularity)
+            # Размещение выбрано по прошлой нагрузке, а работает на новой.
+            ratios.append(balancedness(place(seen, cards, copies), now))
+        # Слои идут по очереди, поэтому ожидания всех слоёв складываются.
+        slowdown = results[cards, place, copies] = mean(1 / r for r in ratios)
+        print(f"{cards}; {name}; {copies}; {1 / slowdown:.2f}; {(slowdown - 1) * 100:.0f}; {copies / cards * LAYERS * EXPERT_GIB:.1f}")
+    top = 1 / sum(1 / n ** SKEW for n in range(1, EXPERTS + 1))
+    print(f"на самого загруженного эксперта приходится {top:.1%} выборов, на карту из 64 в среднем {1 / 64:.1%}")
+    assert results[8, balanced, 0] &lt; results[8, in_order, 0] &lt; results[64, in_order, 0]
+    assert results[64, balanced, 64] &lt; results[64, balanced, 0]</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="SKEW = 0.5">строка 7</span><p>Насколько неравномерен выбор, зависит от модели и запросов. Рабочее значение получают из журнала сервера, а здесь оно условное.</p></div>
+    <div><span class="at" data-anchor="count[max(range(EXPERTS)">строка 29</span><p>Очередная копия достаётся эксперту, у которого на одну копию приходится больше всего токенов.</p></div>
+    <div><span class="at" data-anchor="if len(held[c]) &lt; slots">строка 35</span><p>Число мест на каждой карте одинаково, потому что память под веса выделяется при запуске.</p></div>
+    <div><span class="at" data-anchor="seen, now = step_load">строка 58</span><p>Размещение построено по одному шагу и проверено на другом. Рабочий балансировщик так же опирается на прошлую нагрузку.</p></div>
+  </div>
+</figure>
+
+<p>На восьми картах при размещении по номерам шаг длится на <data data-kind="computed" data-ref="expert_balance">24 %</data> дольше, чем при равной нагрузке. Перестановка экспертов сокращает эту потерю до <data data-kind="computed" data-ref="expert_balance">4 %</data> и не требует памяти. При TP 4 × PP 2 без параллелизма по экспертам такой потери нет, потому что каждая карта хранит долю каждого эксперта.</p>
+
+<h3 id="s-10-7"><span class="num">10.7</span>Запуск на нескольких узлах</h3>
+
+<p>vLLM запускают на каждом узле одной и той же командой с разным номером узла. Узел с номером 0 называется головным (head node). Он принимает запросы и планирует шаги, а второй узел с параметром <code>--headless</code> запускает только процессы своих карт. На обоих узлах должны совпадать версия сервера, путь к модели и ревизия весов.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм</a> Веса загружают на оба узла заранее, иначе запуск будет ждать 689,5 ГБ из внешнего хранилища. Рецепт vLLM для этой модели отдельно устанавливает библиотеку DeepGEMM, потому что рассчитан и на более ранние версии сервера.<a class="src" data-source="vllm-deepseek-v32-recipe" href="https://github.com/vllm-project/recipes/blob/main/models/deepseek-ai/DeepSeek-V3.2.yaml" target="_blank" rel="noreferrer">vLLM, рецепт DeepSeek V3.2</a> В пакет vLLM 0.36.0 она уже входит.<a class="src" data-source="vllm-deepgemm-bundled" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/utils/deep_gemm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, deep_gemm.py</a></p>
+
+<figure class="code" data-fold="0" data-run="no">
+  <figcaption><span class="file">distributed_serve.sh</span></figcaption>
+  <pre><code>#!/bin/sh
+# Один сценарий для двух узлов Orion: NODE_RANK=0 на головном узле, NODE_RANK=1 на втором.
+set -eu
+
+# Обмены идут через выделенную сеть. Имена интерфейса и адаптера показывают ip addr и ibstat.
+export NCCL_SOCKET_IFNAME=eth1
+export NCCL_IB_HCA=mlx5_0
+# Только на время проверки: библиотека пишет в журнал выбранный транспорт.
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT,NET
+
+# Запросы принимает головной узел. Второй узел запускает только процессы карт.
+if [ "$NODE_RANK" = 0 ]; then
+  set -- --host 127.0.0.1 --port 8000
+else
+  set -- --headless
+fi
+
+vllm serve deepseek-ai/DeepSeek-V3.2 \
+  --revision a7e62ac04ecb2c0a54d736dc46601c5606cf10a6 \
+  --tokenizer-mode deepseek_v32 \
+  --distributed-executor-backend mp \
+  --nnodes 2 \
+  --node-rank "$NODE_RANK" \
+  --master-addr 192.0.2.10 \
+  --master-port 29501 \
+  --tensor-parallel-size 4 \
+  --pipeline-parallel-size 2 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --kv-cache-dtype fp8 \
+  "$@"</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="NCCL_SOCKET_IFNAME=eth1">строка 6</span><p>Если у узла несколько интерфейсов, NCCL может выбрать тот, через который второй узел недоступен, и запуск зависнет.</p></div>
+    <div><span class="at" data-anchor="--distributed-executor-backend mp">строка 22</span><p>Процессы запускает сама vLLM, без кластера Ray. При <code>--nnodes 2</code> на картах NVIDIA это значение выбирается и по умолчанию, а параметр указывает его явно.</p></div>
+    <div><span class="at" data-anchor="--master-addr 192.0.2.10">строка 25</span><p>Адрес головного узла в выделенной сети. Здесь указан адрес из диапазона для документации.</p></div>
+    <div><span class="at" data-anchor="--tensor-parallel-size 4">строка 27</span><p>Число карт в узле. Произведение с числом ступеней должно равняться числу карт на обоих узлах.</p></div>
+    <div><span class="at" data-anchor="--max-num-seqs 128">строка 30</span><p>Память вмещает 270 запросов типичного размера. Предел соответствует расчёту времени, а повышают его после нагрузочного испытания.</p></div>
+  </div>
+</figure>
+
+<div class="warn"><b>Типичная ошибка</b>Открывать порты обмена между узлами в общую сеть. Данные между узлами vLLM передаёт без шифрования, и документация требует изолированной сети.<a class="src" data-source="vllm-multi-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, безопасность</a> Ключ API эти порты не защищает. Даже на порту, который принимает запросы, он действует только для части путей, например для <code>/v1</code>.</div>
+
+<p>Перед запуском сервера проверяют сеть. Команда <code>ibstat</code> показывает состояние и скорость порта адаптера, а <code>ib_write_bw</code> измеряет скорость передачи между двумя узлами.<a class="src" data-source="nccl-net-troubleshooting" href="https://github.com/NVIDIA/nccl/blob/v2.32.7-1/docs/userguide/source/troubleshooting/networking_troubleshooting.rst" target="_blank" rel="noreferrer">NCCL, диагностика сети</a> Затем через <code>torchrun</code> запускают на обоих узлах короткий сценарий из документации vLLM, который выполняет одно суммирование. Если он зависает, причину ищут в драйверах и сети.<a class="src" data-source="vllm-troubleshooting" href="https://docs.vllm.ai/en/v0.36.0/usage/troubleshooting/" target="_blank" rel="noreferrer">vLLM 0.36.0, устранение неполадок</a></p>
+
+<p>После запуска в журнале проверяют транспорт. Строка вида <code>via NET/IB/0/GDRDMA</code>, где 0 обозначает номер адаптера, означает, что адаптер напрямую обращается к памяти карт. Если окончания <code>GDRDMA</code> нет, данные проходят через память узла. Строка с <code>via NET/Socket</code> означает обычное соединение TCP. Сервер с таким транспортом работает, но обмены идут медленнее, и заметить это без журнала трудно. После проверки переменные отладки убирают, потому что документация NCCL не советует оставлять их в рабочей системе.<a class="src" data-source="nccl-env" href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html" target="_blank" rel="noreferrer">NCCL, переменные окружения</a> Если сервер работает в контейнере, для RDMA ему нужны разрешение <code>IPC_LOCK</code> и доступ к <code>/dev/shm</code>.<a class="src" data-source="vllm-parallelism" href="https://docs.vllm.ai/en/v0.36.0/serving/parallelism_scaling/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм</a></p>
+
+<p>Затем сверяют память. Строка <code>GPU KV cache size</code> сообщает, сколько токенов вмещает кэш, а строка <code>Maximum concurrency</code> пересчитывает их в запросы предельной длины. У Orion предел равен 8 192 токенам, поэтому сервер назовёт число меньше 270.</p>
+
+<p>В таблице собраны три частых отказа и первое действие для каждого.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>Признак</th><th>Вероятная причина</th><th>Первое действие</th></tr></thead>
+<tbody>
+<tr><th scope="row">Запуск зависает</th><td>выбран не тот интерфейс или порты закрыты</td><td>задать <code>NCCL_SOCKET_IFNAME</code>, проверить порты между узлами</td></tr>
+<tr><th scope="row">Prefill намного дольше расчёта</th><td>обмены идут через TCP</td><td>найти в журнале <code>NET/Socket</code>, проверить порт адаптера</td></tr>
+<tr><th scope="row">Сервер остановился на обоих узлах</th><td>завершился процесс одной карты</td><td>найти первый отказ в журналах, перезапустить оба узла</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Два узла образуют одну реплику и отказывают вместе. Если завершается процесс любой карты, vLLM останавливает весь сервер. Для непрерывной работы нужна вторая такая реплика, то есть ещё два узла. Как запускать и заменять группу узлов в Kubernetes, описывает <a href="#s-12-5" data-secref="12.5">раздел 12.5</a>.</p>
+
+<h3 id="s-10-8" data-level="3"><span class="num">10.8</span>Вглубь: перекос нагрузки на экспертов</h3>
+
+<h4 data-level="3">Когда помогает перестановка, а когда нужны копии</h4>
+
+<p data-level="3">Копия эксперта нужна, когда он один загружает карту больше среднего. В нашем примере на самого популярного эксперта слоя приходится <data data-kind="computed" data-ref="expert_balance">3,3 %</data> выборов. На восьми картах средняя карта получает восьмую часть нагрузки, и такой эксперт в неё помещается. На 64 картах средняя карта получает <data data-kind="computed" data-ref="expert_balance">1,6 %</data>, поэтому карта с этим экспертом перегружена при любой перестановке. Последний столбец таблицы показывает, сколько памяти занимают копии на каждой карте.</p>
+
+<div class="tw" data-kind="computed" data-ref="expert_balance" data-level="3">
+<table>
+<thead><tr><th>Карт</th><th>Размещение</th><th>Копий на слой</th><th>Потеря времени</th><th>Память</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>по номерам</td><td>0</td><td>24 %</td><td>0,0 ГиБ</td></tr>
+<tr><th scope="row">8</th><td>по нагрузке</td><td>0</td><td>4 %</td><td>0,0 ГиБ</td></tr>
+<tr><th scope="row">8</th><td>по нагрузке</td><td>32</td><td>3 %</td><td>9,5 ГиБ</td></tr>
+<tr><th scope="row">64</th><td>по номерам</td><td>0</td><td>184 %</td><td>0,0 ГиБ</td></tr>
+<tr><th scope="row">64</th><td>по нагрузке</td><td>0</td><td>151 %</td><td>0,0 ГиБ</td></tr>
+<tr><th scope="row">64</th><td>по нагрузке</td><td>64</td><td>13 %</td><td>2,4 ГиБ</td></tr>
+</tbody>
+</table>
+</div>
+
+<p data-level="3">На восьми картах 32 копии сокращают потерю на один процентный пункт и занимают больше трети памяти, которая при DP 8 остаётся под кэш. На 64 картах одна копия на карту сокращает потерю более чем в десять раз. Балансировку с копиями поэтому включают в больших группах, а в малой начинают с перестановки.</p>
+
+<h4 data-level="3">Балансировщик в vLLM</h4>
+
+<p data-level="3">DeepSeek опубликовала алгоритм балансировщика параллелизма по экспертам (expert parallelism load balancer, EPLB). Он создаёт копии самых загруженных экспертов и распределяет их по картам, начиная с самых тяжёлых.<a class="src" data-source="deepseek-eplb" href="https://github.com/deepseek-ai/EPLB" target="_blank" rel="noreferrer">DeepSeek, EPLB</a> Если число групп экспертов делится на число узлов, алгоритм сначала распределяет группы экспертов по узлам, чтобы сократить обмен через сеть.</p>
+
+<p data-level="3">vLLM включает его параметром <code>--enable-eplb</code> вместе с <code>--enable-expert-parallel</code>, а настройки принимает в <code>--eplb-config</code>. По умолчанию сервер учитывает нагрузку последних 1 000 шагов и пересматривает размещение каждые 3 000 шагов.<a class="src" data-source="vllm-parallel-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/parallel.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/parallel.py</a> Поле <code>num_redundant_experts</code> задаёт число копий на слой, а <code>log_balancedness</code> выводит сбалансированность в журнал. С неё и начинают: если она близка к единице, копии не окупятся. Документация оценивает одну копию на карту в <data data-kind="cited" data-ref="vllm-expert-parallel">2,4 ГБ</data> для DeepSeek V3, что согласуется с нашим расчётом.<a class="src" data-source="vllm-expert-parallel" href="https://docs.vllm.ai/en/v0.36.0/serving/expert_parallel_deployment/" target="_blank" rel="noreferrer">vLLM 0.36.0, параллелизм по экспертам</a></p>
+
+<h4 data-level="3">Что сообщают публикации</h4>
+
+<p data-level="3">DeepSeek обрабатывает prefill группами из четырёх узлов. Каждая из 32 карт хранит восемь экспертов слоя и одну копию, а размещение обновляется примерно раз в <data data-kind="cited" data-ref="deepseek-v3-report-deploy">10 минут</data>. Для decode отчёт описывает 320 карт, на которых один эксперт занимает целую карту.<a class="src" data-source="deepseek-v3-report-deploy" href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noreferrer">DeepSeek-V3, технический отчёт</a> Чем меньше экспертов на карте, тем сильнее одна популярная тема запросов перегружает отдельные карты.</p>
+
+<p data-level="3">Авторы SGLang измерили действие балансировщика на кластере из 96 карт H100. Эксперты были распределены по 32 картам для prefill и по 72 картам для decode. Prefill ускорился в <data data-kind="cited" data-ref="lmsys-large-scale-ep">1,49 раза</data>, а decode в <data data-kind="cited" data-ref="lmsys-large-scale-ep">2,54 раза</data>.<a class="src" data-source="lmsys-large-scale-ep" href="https://lmsys.org/blog/2025-05-05-large-scale-ep/" target="_blank" rel="noreferrer">LMSYS, 2025</a> Эти группы в четыре и в девять раз больше группы Orion, и переносить числа на два узла нельзя.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Почему при TP 8 в кэш DeepSeek V3.2 помещается вдвое меньше запросов, чем при TP 4 и двух ступенях, хотя карт столько же?</summary>
+<div class="ans"><p>Латентный вектор MLA не делится по головам, и каждая карта тензорной группы хранит его целиком. При TP 8 каждая карта хранит кэш всех 61 слоя для каждого запроса. При двух ступенях карта хранит кэш только своих 30 или 31 слоя, поэтому запрос занимает на ней вдвое меньше места.</p></div>
+</details>
+<details>
+<summary>Модель помещается в одну карту, а пропускной способности не хватает. Стоит ли разделить её на две карты?</summary>
+<div class="ans"><p>Лучше запустить две реплики. Они удваивают пропускную способность, не тратят время на обмены и отказывают независимо. Разделение оправдано, если одному запросу нужен более короткий шаг, чем даёт одна карта, или если под кэш не остаётся памяти.</p></div>
+</details>
+<details>
+<summary>После переезда на новые узлы prefill длинных запросов замедлился в несколько раз, а decode почти не изменился. Что проверить первым?</summary>
+<div class="ans"><p>Сначала проверяют транспорт обменов между картами. При prefill каждый обмен передаёт десятки мегабайт, поэтому медленное соединение прежде всего удлиняет prefill. В журнале NCCL ищут <code>NET/Socket</code>, затем проверяют порт адаптера и наличие моста NVLink внутри узла.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Модель делят, когда она вместе с кэшем не помещается в меньшее число карт. В остальных случаях пропускную способность увеличивают репликами.</li>
+<li>Тензорный параллелизм сокращает время шага и требует двух обменов в каждом слое, поэтому группу оставляют внутри узла с NVLink.</li>
+<li>Конвейерный параллелизм передаёт одно состояние за проход и подходит для сети между узлами. Ответ одному запросу он не ускоряет.</li>
+<li>Модель MoE занимает память целиком, а для одного токена читает небольшую часть. Экспертов можно разделить между картами или разместить целиком, и во втором случае нагрузка на карты бывает неравной.</li>
+<li>На двух узлах Orion схема 4 × 2 вмещает 270 запросов против 138 запросов при TP 8 и при сети <data data-kind="computed" data-ref="collective_cost">400 Гбит/с</data> тратит на запрос в 3,6 раза меньше времени.</li>
+<li>После запуска проверяют транспорт NCCL и размер кэша в журнале, а сеть между узлами изолируют.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-2" data-secref="2">Глава 2: расчёт весов и кэша</a>
+<a href="#ch-4" data-secref="4">Глава 4: характеристики ускорителей</a>
+<a href="#ch-11" data-secref="11">Глава 11: распределение запросов и передача кэша</a>
+<a href="#s-12-5" data-secref="12.5">Раздел 12.5: группы узлов в Kubernetes</a>
+</p>
+</div>
+</section>

@@ -1,0 +1,184 @@
+# LeaderWorkerSet 1.1.0, vLLM 0.36.0. DeepSeek V3.2 on two nodes of four H200 NVL cards.
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: events
+  namespace: model
+spec:
+  replicas: 1
+  rolloutStrategy:
+    type: RollingUpdate
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+  leaderWorkerTemplate:
+    size: 2
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: &tolerations
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+        resourceClaims: &claims
+          - name: cards
+            resourceClaimTemplateName: four-h200-nvl
+        containers:
+          - name: vllm
+            # The same image as for the small model.
+            image: &image vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --served-model-name=orion-events
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --disable-fastapi-docs
+              - --shutdown-timeout=120
+              - --host=0.0.0.0
+              - --port=8000
+            env:
+              - name: VLLM_API_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: orion-events
+                    key: api-key
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            ports:
+              - name: api
+                containerPort: 8000
+            startupProbe:               # up to an hour for 689.5 GB of weights
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              failureThreshold: 360
+            livenessProbe:
+              httpGet: {path: /health, port: api}
+              periodSeconds: 10
+              timeoutSeconds: 5
+            readinessProbe:
+              httpGet: {path: "/health_generate?timeout_s=20", port: api}
+              periodSeconds: 10
+              timeoutSeconds: 25
+              failureThreshold: 2
+            lifecycle:
+              preStop:
+                sleep: {seconds: 10}
+            securityContext: &security
+              runAsUser: 0
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+                add: ["IPC_LOCK"]
+            resources: &resources
+              claims:
+                - name: cards
+              requests:                 # our assumption
+                cpu: "32"
+                memory: 256Gi
+              limits:
+                memory: 512Gi
+                rdma/hca_shared_devices_a: 1
+            volumeMounts: &mounts
+              - {name: weights, mountPath: /weights, readOnly: true}
+              - {name: shm, mountPath: /dev/shm}
+        volumes: &volumes
+          - name: weights
+            persistentVolumeClaim: {claimName: weights, readOnly: true}
+          - name: shm
+            emptyDir: {medium: Memory, sizeLimit: 16Gi}
+    workerTemplate:
+      metadata:
+        annotations:
+          k8s.v1.cni.cncf.io/networks: exchange@eth1
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 180
+        tolerations: *tolerations
+        resourceClaims: *claims
+        containers:
+          - name: vllm
+            image: *image
+            command: ["vllm", "serve"]
+            args:
+              - deepseek-ai/DeepSeek-V3.2
+              - --revision=a7e62ac04ecb2c0a54d736dc46601c5606cf10a6
+              - --load-format=safetensors
+              - --tokenizer-mode=deepseek_v32
+              - --distributed-executor-backend=mp
+              - --nnodes=$(LWS_GROUP_SIZE)
+              - --node-rank=$(LWS_WORKER_INDEX)
+              - --master-addr=$(LWS_LEADER_ADDRESS)
+              - --master-port=29501
+              - --tensor-parallel-size=4
+              - --pipeline-parallel-size=2
+              - --max-model-len=8192
+              - --max-num-seqs=128
+              - --kv-cache-dtype=fp8
+              - --headless
+            env:
+              - {name: HF_HUB_CACHE, value: /weights/hub}
+              - {name: HF_HUB_OFFLINE, value: "1"}
+              - {name: DO_NOT_TRACK, value: "1"}
+              - {name: NCCL_SOCKET_IFNAME, value: eth1}
+              - {name: NCCL_IB_HCA, value: mlx5_0}
+            securityContext: *security
+            resources: *resources
+            volumeMounts: *mounts
+        volumes: *volumes
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orion-events
+  namespace: model
+spec:
+  selector:
+    leaderworkerset.sigs.k8s.io/name: events
+    leaderworkerset.sigs.k8s.io/worker-index: "0"
+  ports:
+    - port: 8000
+      targetPort: api
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: events-group
+  namespace: model
+spec:
+  podSelector: &group
+    matchLabels:
+      leaderworkerset.sigs.k8s.io/name: events
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: *group
+  egress:
+    - to:
+        - podSelector: *group
+    - to:                               # DNS for the address of the leader
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

@@ -1,0 +1,867 @@
+<!-- ────────────────────────── CHAPTER 16 ────────────────────────── -->
+<section class="chapter" id="ch-16">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Chapter sixteen</p>
+    <span class="strata" role="img" aria-label="Layers F and G: platform and operations, security, tenants, cost">
+      <i></i><i></i><i></i><i></i><i></i><i data-s="F"></i><i data-s="G"></i>
+    </span>
+  </div>
+  <h2 id="s-16"><span class="num">16</span>Security, the weight supply chain, licences and air-gapped sites</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">After reading this chapter you will be able to</p>
+<ul>
+<li>name the trust boundaries of a model server and close each of them;</li>
+<li>prove where weights came from and that they did not change on the way;</li>
+<li>decide from the text of a licence whether an intended use is allowed;</li>
+<li>assemble a bundle, install it at a site without a network and return to the previous version;</li>
+<li>explain which files of a model can run foreign code.</li>
+</ul>
+</div>
+
+<h3 id="s-16-1"><span class="num">16.1</span>The task: three plants without a network</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Case CF6 · Helix Manufacturing</a></span>
+  <span class="tag">three plants without an outside network</span>
+  <span class="tag">a node with two L4 cards</span>
+  <span class="tag">Qwen3 8B, 8-bit weights</span>
+  <span>a maker of hydraulic assemblies</span>
+</div>
+
+<p>Three of the fourteen Helix plants are isolated from outside networks. Each of them has a node with two NVIDIA L4 cards of 24 GiB. Each card runs its own copy of Qwen3 8B with weights in FP8 (eight-bit floating point). An answer must start in less than <data data-kind="required" data-ref="CF6">2 s</data> in 95% of cases. We chose the cards and the launch options in <a href="#s-4-1" data-secref="4.1">Section 4.1</a> and <a href="#s-2-7" data-secref="2.7">Section 2.7</a>.</p>
+
+<p>Everything the node needs is brought by a person on a drive. Weights, the server image, licences and fixes arrive in one bundle. If a file is missing, there is nowhere to download it from. Helix therefore has to establish three facts before anything is sent: the weights came from the publisher unchanged, the licence allows this use, and the plant can install a new version and return to the old one.</p>
+
+<dl class="def">
+<dt>Air-gapped site</dt>
+<dd>A site whose network is not connected to outside networks. Data reaches it only on drives.</dd>
+<dt>Bundle</dt>
+<dd>The files of one version: weights, image, checks, licences and a signed manifest.</dd>
+<dt>Manifest</dt>
+<dd>A list of the files of the bundle with the size and the SHA-256 sum of each file.</dd>
+<dt>Trust boundary</dt>
+<dd>A place where data or commands pass from one party to another and the receiving party has to check them.</dd>
+</dl>
+
+<p>Some of the usual checks are unavailable without a network. Each needs a substitute that is prepared in advance.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Action</th><th>With a network</th><th>Without a network</th></tr></thead>
+<tbody>
+<tr><th scope="row">Obtain the weights</th><td>model repository, pinned revision</td><td>directory from the bundle, checked against the manifest</td></tr>
+<tr><th scope="row">Check a signature</th><td>the root of trust is refreshed during the check</td><td>the public key was delivered in advance</td></tr>
+<tr><th scope="row">Learn that a key is revoked</th><td>a request to the issuer of the certificate</td><td>a list of revoked keys in the next bundle</td></tr>
+<tr><th scope="row">Obtain a fix</th><td>a new image from the registry</td><td>the next bundle or an extra trip</td></tr>
+<tr><th scope="row">Know the time</th><td>an outside time server</td><td>the clock of the plant, so a number orders the versions</td></tr>
+</tbody></table></div>
+
+<p>Isolation removes the outside attacker and leaves the rest. The server still opens files that somebody prepared, and other machines of the plant network can reach its port. The node also ages. The vLLM project published 53 security advisories in December 2026 alone.<a class="src" data-source="vllm-advisories" href="https://github.com/vllm-project/vllm/security/advisories" target="_blank" rel="noreferrer">vLLM, Security Advisories, as of 29 December 2026</a> A node that is updated once a quarter runs with known vulnerabilities all that time. Each of them has to be closed by a setting or recorded as not applicable.</p>
+
+<h3 id="s-16-2"><span class="num">16.2</span>The trust boundaries of a model server</h3>
+
+<p>A model server consists of several processes, and each of them accepts data from others. The access key protects only one of these entrances.</p>
+
+<figure class="dia">
+<div class="svg-wrap">
+<svg viewBox="0 0 880 346" role="img" aria-label="Five trust boundaries of a model server: between clients and the gateway, between the gateway and the API process, between the processes of a node, between nodes, and between the weight store and the workers" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar16a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="352" y="26" width="316" height="306" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="510" y="322" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">model server node</text>
+<rect x="16" y="94" width="104" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="68" y="121" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">clients</text>
+<rect x="176" y="94" width="124" height="46" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="238" y="121" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">gateway</text>
+<rect x="176" y="26" width="124" height="42" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="238" y="51" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">metrics collector</text>
+<rect x="372" y="84" width="276" height="70" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/>
+<text x="510" y="104" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">API process, port 8000</text>
+<text x="510" y="124" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">/v1, /v2, /inference, /cohere: key</text>
+<text x="510" y="142" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">/metrics, /invocations, others: open</text>
+<rect x="372" y="196" width="126" height="46" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/><text x="435" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">engine</text>
+<rect x="522" y="196" width="126" height="46" rx="6" fill="none" stroke="var(--sC)" stroke-width="1.6"/><text x="585" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">workers</text>
+<rect x="724" y="196" width="140" height="46" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6" stroke-dasharray="5 4"/><text x="794" y="223" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">another node</text>
+<rect x="176" y="272" width="124" height="46" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.6"/><text x="238" y="299" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">weight store</text>
+<path d="M120,117 H136" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M156,117 H174" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,117 H310" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M330,117 H370" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,47 H342 V96 H370" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M435,154 V194" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar16a)" marker-end="url(#ar16a)"/>
+<path d="M498,219 H520" fill="none" stroke="currentColor" stroke-width="1.4" marker-start="url(#ar16a)" marker-end="url(#ar16a)"/>
+<path d="M684,219 H650" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M704,219 H722" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<path d="M300,295 H310" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<path d="M330,295 H585 V244" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16a)"/>
+<circle cx="146" cy="117" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="146" y="121" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">1</text>
+<circle cx="320" cy="117" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="320" y="121" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">2</text>
+<circle cx="413" cy="175" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="413" y="179" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">3</text>
+<circle cx="694" cy="219" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="694" y="223" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">4</text>
+<circle cx="320" cy="295" r="10" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="320" y="299" font-family="Inter,sans-serif" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">5</text>
+<text x="452" y="179" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="start">no authentication</text>
+<text x="794" y="260" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">no authentication</text>
+<text x="794" y="275" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">and no encryption</text>
+<text x="372" y="287" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="start">files and possibly code</text>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> Five trust boundaries. The key of the server works at the second one and only for some of the paths. The network closes boundaries 3 and 4, and a check of the files before loading closes boundary 5.</figcaption>
+</figure>
+
+<div class="tw"><table>
+<thead><tr><th>Boundary</th><th>Threat</th><th>Protection</th></tr></thead>
+<tbody>
+<tr><th scope="row">1. Client and gateway</th><td>an unknown client, a flood of requests, interception</td><td>encryption, a key per client, rate limits</td></tr>
+<tr><th scope="row">2. Gateway and API process</th><td>a call to a service path that bypasses the gateway</td><td>a list of allowed paths, a port that only the gateway can reach</td></tr>
+<tr><th scope="row">3. Processes of the node</th><td>a forged message in an internal channel</td><td>a separate container, internal ports not published</td></tr>
+<tr><th scope="row">4. Node and node</th><td>reading and altering data between nodes</td><td>a dedicated network that other machines cannot reach</td></tr>
+<tr><th scope="row">5. Weights and worker</th><td>an altered file, code inside a file</td><td>a manifest, a signature, a ban on model code</td></tr>
+</tbody></table></div>
+
+<h4>What the key covers</h4>
+
+<p>In vLLM 0.36.0 the option <code>--api-key</code> protects only paths that begin with <code>/v1</code>, <code>/v2</code>, <code>/inference</code> and <code>/cohere</code>. Among the paths left without a key are <code>/invocations</code>, <code>/pooling</code>, <code>/classify</code>, <code>/score</code>, <code>/rerank</code>, <code>/metrics</code> and <code>/tokenize</code>.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> The path <code>/invocations</code> generates text just as an ordinary request does. An exposed port with a key set is therefore still free access to the model. The vLLM documentation advises a reverse proxy in front of the server that lets only listed paths through.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Server</th><th>Open when a key is set</th><th>Particular</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td>every path outside the four groups named above</td><td>the gateway needs a list of allowed paths</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td><code>/health</code>, <code>/liveness</code>, <code>/ready</code>, <code>/metrics</code></td><td>control paths need a separate key, <code>--admin-api-key</code></td></tr>
+<tr><th scope="row">llama-server b13793</th><td><code>/health</code>, <code>/v1/health</code>, files of the web page</td><td><code>--slots</code> is on by default and covered by the same key</td></tr>
+</tbody></table></div>
+
+<p>With no key set, all three servers answer anyone who can reach the port. SGLang and llama-server listen only on the local address <code>127.0.0.1</code> by default.<a class="src" data-source="sglang-auth" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/utils/auth.py" target="_blank" rel="noreferrer">SGLang 1.0.1, auth.py</a><a class="src" data-source="llama-server-docs" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama-server b13793, README</a> The key check itself can also be wrong. Before version 0.35.0 it could be bypassed in vLLM with some values of <code>--root-path</code>.<a class="src" data-source="vllm-ghsa-gjxg" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-gjxg-fg82-xghr" target="_blank" rel="noreferrer">vLLM, GHSA-gjxg-fg82-xghr</a> For this reason we treat the key on the server as the second line of defence and the gateway as the first.</p>
+
+<h4>Options that open a new entrance</h4>
+
+<p>Some options let the server run code of the model, download files from an address in a request or change its own state. Each of them needs a reason to be on.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Capability</th><th>Options of the servers</th></tr></thead>
+<tbody>
+<tr><th scope="row">Code from the model repository</th><td><b>vLLM:</b> <code>--trust-remote-code</code>, off<br><b>SGLang:</b> <code>--trust-remote-code</code>, off<br><b>llama-server:</b> not supported</td></tr>
+<tr><th scope="row">Files from an address in a request</th><td><b>vLLM:</b> limited by <code>--allowed-media-domains</code><br><b>SGLang:</b> private addresses are refused, <code>--allowed-media-domains</code> sets the list of allowed hosts<br><b>llama-server:</b> private addresses are refused, <code>--media-allow-private-urls</code> admits them</td></tr>
+<tr><th scope="row">Files from the disk of the server</th><td><b>vLLM:</b> <code>--allowed-local-media-path</code>, off<br><b>SGLang:</b> allowed, refused with <code>--no-allow-local-media-files</code><br><b>llama-server:</b> <code>--media-path</code>, off</td></tr>
+<tr><th scope="row">Chat template from a request</th><td><b>vLLM:</b> <code>--trust-request-chat-template</code><br><b>SGLang:</b> <code>--trust-request-chat-template</code><br><b>llama-server:</b> the template is set at launch</td></tr>
+<tr><th scope="row">Control and commands</th><td><b>vLLM:</b> the variable <code>VLLM_SERVER_DEV_MODE</code><br><b>SGLang:</b> paths under the administrator key<br><b>llama-server:</b> <code>--tools</code>, running commands included</td></tr>
+</tbody></table></div>
+
+<p>The variable <code>VLLM_SERVER_DEV_MODE=1</code> turns on the development mode of vLLM. It adds paths that put the server to sleep, replace the weights and call arbitrary methods inside the workers. The documentation forbids it in production.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> A server that downloads an image from an address in a request becomes an intermediary. An outside client uses it to reach machines of the internal network. Models that accept images therefore get a list of allowed hosts.<a class="src" data-source="sglang-media" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Qwen3 8B accepts only text, and Helix leaves every option of the table off.</p>
+
+<h4>Internal channels</h4>
+
+<p>The processes of vLLM exchange messages without authentication. Traffic between nodes is not encrypted either, and the format of the exchange lets anyone who has reached the network run code.<a class="src" data-source="vllm-parallelism-security" href="https://github.com/vllm-project/vllm/blob/v0.36.0/docs/serving/parallelism_scaling.md" target="_blank" rel="noreferrer">vLLM 0.36.0, Parallelism and Scaling</a> This applies to distributed execution, to data parallelism and to the transfer of the KV cache (key-value cache). Only the network protects them. The variable <code>VLLM_HOST_IP</code> selects an address in a dedicated segment, and a firewall closes every port except the API port.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a></p>
+
+<p>Such vulnerabilities have already been found. In SGLang 0.5.7 to 0.5.20 the encoder of images and audio could run as a separate service. The channel between it and the language model server accepted messages from any sender, and parsing them ran code (CVE-2026-3060, where CVE stands for common vulnerabilities and exposures). The fix came in version 0.5.21.<a class="src" data-source="sglang-ghsa-xmq5" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-xmq5-469h-5mwf" target="_blank" rel="noreferrer">SGLang, GHSA-xmq5-469h-5mwf</a> The llama.cpp project plainly warns against exposing remote execution or llama-server to an untrusted network.<a class="src" data-source="llama-security" href="https://github.com/ggml-org/llama.cpp/blob/b13793/SECURITY.md" target="_blank" rel="noreferrer">llama.cpp b13793, SECURITY.md</a> A critical vulnerability of remote execution (CVE-2026-34159) affects builds up to and including b7991, and its advisory names no fixed build.<a class="src" data-source="llama-ghsa-j8rj" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-j8rj-fmpv-wcxw" target="_blank" rel="noreferrer">llama.cpp, GHSA-j8rj-fmpv-wcxw</a> A Helix plant has no second node, so the fourth boundary does not exist there. The third is closed by a container that publishes a single port.</p>
+
+<div class="warn"><b>Common mistake</b>Cache directories are copied to a new node together with the weights to speed up the start. vLLM considers them trusted and loads them without a check, and some of the formats run code.<a class="src" data-source="vllm-security" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> The compilation cache is either created on the node itself or covered by the signed manifest.</div>
+
+<p>Inside one process there is no boundary between clients: their requests share a batch and a cache. <a href="#s-7-7" data-secref="7.7">Section 7.7</a> separates the cache by tenant, and <a href="#s-15-7" data-secref="15.7">Section 15.7</a> covers the limits of isolation.</p>
+
+<h3 id="s-16-3"><span class="num">16.3</span>The provenance and signature of weights</h3>
+
+<p>The name of a model does not yet determine its files. The <code>main</code> branch of a repository moves, and tomorrow the same name may give other weights. The exact content is fixed by the hash of a revision. Small files are part of it directly, and in place of a large file the repository stores a pointer with its SHA-256 sum and size.<a class="src" data-source="git-lfs-spec" href="https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md" target="_blank" rel="noreferrer">Git LFS, pointer specification</a> The vLLM option <code>--revision</code> takes a branch, a tag or a hash. Without it the default version is used.<a class="src" data-source="vllm-config-model" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/model.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/model.py</a> The tokeniser and the code from the same repository are taken from the same revision.<a class="src" data-source="transformers-dynamic-module" href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/dynamic_module_utils.py" target="_blank" rel="noreferrer">Transformers 5.27.1, dynamic_module_utils.py</a> The options <code>--tokenizer-revision</code> and <code>--code-revision</code> are needed when the tokeniser or the code lies in another repository or another revision.</p>
+
+<p>A pinned revision does not help if the server ignores it. Before version 0.31.0 the secondary loaders of vLLM fetched some of the files without the given revision.<a class="src" data-source="vllm-ghsa-3hxx" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-3hxx-64c2-p36x" target="_blank" rel="noreferrer">vLLM, GHSA-3hxx-64c2-p36x</a> An isolated node is safe from this error. It loads a local directory and cannot reach the repository.</p>
+
+<p>The work is divided between two parties. The connected site downloads the pinned revision and compares the files with the sums of the repository using the command <code>hf cache verify</code>.<a class="src" data-source="hf-cache-verify" href="https://huggingface.co/docs/huggingface_hub/guides/cli" target="_blank" rel="noreferrer">Hugging Face Hub, CLI</a> By default the command only warns about missing and extra files, so the options <code>--fail-on-missing-files</code> and <code>--fail-on-extra-files</code> are added. The site then builds its own manifest and signs it. The plant checks the signature and recomputes the sums. It no longer needs the repository.</p>
+
+<div class="tabs" data-tabs>
+<div role="tablist" aria-label="Two ways to load weights">
+<button role="tab" aria-selected="false" data-level="2">Naive</button>
+<button role="tab" aria-selected="true">Considered</button>
+<button role="tab" aria-selected="false" data-level="2">The difference</button>
+</div>
+<div role="tabpanel" data-title="Naive" data-level="2">
+<p>The code loads the file and checks only that weights came out. The altered file gives the same numbers but calls a function on the way. Here it is a harmless entry in a log kept by the process.</p>
+<figure class="code" data-fold="26">
+  <figcaption><span class="file">naive_weights_load.py</span></figcaption>
+  <pre><code>"""Loads a weight file and trusts it completely."""
+import pickle
+import pickletools
+
+JOURNAL: list[str] = []
+
+
+def note(text: str) -&gt; float:
+    """A harmless stand-in for foreign code: it leaves a line in the journal of the process."""
+    JOURNAL.append(text)
+    return 0.5
+
+
+class Planted:
+    """Writes a request to call a function into the file instead of data."""
+
+    def __reduce__(self) -&gt; tuple[object, tuple[str]]:
+        return note, ("code from the file has run",)
+
+
+def load_weights(data: bytes) -&gt; dict[str, list[float]]:
+    weights: dict[str, list[float]] = pickle.loads(data)
+    return weights
+
+
+def operations(data: bytes) -&gt; list[str]:
+    """Reads the instructions of the file without running anything."""
+    return [op.name for op, _, _ in pickletools.genops(data)]
+
+
+if __name__ == "__main__":
+    clean = pickle.dumps({"layer.0": [0.5, 0.25]})
+    altered = pickle.dumps({"layer.0": [Planted(), 0.25]})
+    for name, data in (("original file", clean), ("altered file", altered)):
+        JOURNAL.clear()
+        print(f"{name}: calls among the instructions {operations(data).count('REDUCE')}, "
+              f"weights {load_weights(data)}, journal {JOURNAL}")
+    JOURNAL.clear()
+    assert load_weights(clean) == load_weights(altered) and len(JOURNAL) == 1</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="def __reduce__">line 17</span><p>The method tells the module <code>pickle</code> how to restore the object. Instead of data it returns a function and its arguments.</p></div>
+    <div><span class="at" data-anchor="pickle.loads(data)">line 22</span><p>The function is called during loading, before the caller receives a result.</p></div>
+    <div><span class="at" data-anchor="pickletools.genops">line 28</span><p>The list of instructions can be read without running the file. The instruction <code>REDUCE</code> means a call.</p></div>
+  </div>
+</figure>
+</div>
+<div role="tabpanel" data-title="Considered">
+<p>The directory is compared with a signed manifest before the server opens a single file. The check reports changed, missing and extra files.</p>
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">manifest_verify.py</span></figcaption>
+  <pre><code>"""Manifest of a weight directory: SHA-256 sums, sizes, a signature and the check."""
+import hashlib
+import hmac
+import json
+import tempfile
+from pathlib import Path
+
+Manifest = dict[str, dict[str, list[int | str]]]
+# Files of Qwen3-8B-FP8, revision 220b46e3: two weight files and the ten others.
+WEIGHTS, OTHERS = (4_953_240_624, 4_483_388_160), 15_968_428
+
+
+def sha256_of(path: Path) -&gt; str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def build(root: Path) -&gt; Manifest:
+    """Path, size and sum of every file. Links are refused: they lead out of the directory."""
+    files: dict[str, list[int | str]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symbolic link: {path.name}")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = [path.stat().st_size, sha256_of(path)]
+    return {"files": files}
+
+
+def encode(manifest: Manifest) -&gt; bytes:
+    """The same content always gives the same bytes."""
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+
+
+def sign(payload: bytes, key: bytes) -&gt; str:
+    """A stand-in for a signature. The key is shared, so whoever verifies can also sign anything."""
+    return hmac.new(key, payload, "sha256").hexdigest()
+
+
+def verify(root: Path, payload: bytes, signature: str, key: bytes) -&gt; list[str]:
+    """An empty list means that the directory matches the signed manifest."""
+    if not hmac.compare_digest(sign(payload, key), signature):
+        return ["bad manifest signature"]
+    wanted, found = json.loads(payload)["files"], build(root)["files"]
+    return ([f"missing {name}" for name in sorted(wanted.keys() - found.keys())]
+            + [f"extra {name}" for name in sorted(found.keys() - wanted.keys())]
+            + [f"changed {name}" for name in sorted(wanted.keys() &amp; found.keys())
+               if wanted[name] != found[name]])
+
+
+def demo(root: Path, key: bytes) -&gt; None:
+    (root / "config.json").write_text('{"model_type": "qwen3"}')
+    (root / "model.safetensors").write_bytes(bytes(1_000))
+    payload = encode(build(root))
+    signature = sign(payload, key)
+    assert verify(root, payload, signature, key) == []
+    print("untouched directory: no findings")
+
+    (root / "model.safetensors").write_bytes(bytes(999) + b"\x01")
+    (root / "modeling_custom.py").write_text("# foreign code\n")
+    (root / "config.json").unlink()
+    findings = verify(root, payload, signature, key)
+    assert len(findings) == 3
+    print("altered directory:", "; ".join(findings))
+
+    # The manifest is recomputed for the new files, but there is no key to sign it.
+    findings = verify(root, encode(build(root)), signature, key)
+    assert findings == ["bad manifest signature"]
+    print("rewritten manifest:", findings[0])
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        demo(Path(folder), key=b"example key, not a secret")
+    total = sum(WEIGHTS) + OTHERS
+    print(f"Qwen3-8B-FP8: {len(WEIGHTS) + 10} files, {total:,} bytes, {total / 1e9:.2f} GB, "
+          f"of which weights {sum(WEIGHTS) / 2**30:.2f} GiB")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="raise ValueError">line 23</span><p>A link may point to a file outside the directory, and the sum of that file says nothing about the content of the bundle.</p></div>
+    <div><span class="at" data-anchor="hmac.new">line 36</span><p>The Python standard library has no public-key signature. HMAC (hash-based message authentication code) with a shared key stands in for it.</p></div>
+    <div><span class="at" data-anchor="if not hmac.compare_digest">line 41</span><p>The signature is checked first. The content of an unsigned manifest is not read at all.</p></div>
+    <div><span class="at" data-anchor="found.keys() - wanted.keys()">line 45</span><p>An extra file is as dangerous as a changed one. The server may find model code in the directory that the publisher never put there.</p></div>
+  </div>
+</figure>
+</div>
+<div role="tabpanel" data-title="The difference" data-level="2">
+<div class="tw"><table>
+<thead><tr><th>Change</th><th>Naive</th><th>Considered</th></tr></thead>
+<tbody>
+<tr><th scope="row">One byte of the weights</th><td>the model answers worse, the cause is not visible</td><td>the file is reported as changed</td></tr>
+<tr><th scope="row">A call in the weight file</th><td>the code has run during loading</td><td>the file is refused before loading</td></tr>
+<tr><th scope="row">A file with code is added</th><td>not noticed</td><td>the file is reported as extra</td></tr>
+<tr><th scope="row">The manifest is rewritten too</th><td>there is no manifest</td><td>the signature does not match</td></tr>
+</tbody></table></div>
+</div>
+</div>
+
+<p>The pinned revision of Qwen3-8B-FP8 holds 12 files with a total size of <data data-kind="computed" data-ref="manifest_verify">9.45 GB</data>.<a class="src" data-source="qwen3-8b-fp8-files" href="https://huggingface.co/Qwen/Qwen3-8B-FP8/tree/220b46e3b2180893580a4454f21f22d3ebb187d3" target="_blank" rel="noreferrer">Qwen3-8B-FP8, files of revision 220b46e3</a> The weights take <data data-kind="computed" data-ref="manifest_verify">8.79 GiB</data> of it, the figure used in <a href="#s-2-5" data-secref="2.5">Section 2.5</a>. The total is useful before any sum is recomputed: an incomplete copy shows at once, without reading every byte.</p>
+
+<h4>What a real signature adds</h4>
+
+<p>A shared key proves only that one of its holders made the manifest. Every plant with such a key could sign a forged bundle for the others. A public-key signature separates these roles. The private key stays at the connected site, while a plant keeps the public key and can only verify.</p>
+
+<p>The OpenSSF Model Signing project defines such a signature for model weights. Its tool <code>model_signing</code>, version 1.1.1, writes a list of paths and digests into the signature file and recomputes them during verification. An extra file is an error by default.<a class="src" data-source="model-signing" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/README.md" target="_blank" rel="noreferrer">OpenSSF Model Signing 1.1.1, README</a><a class="src" data-source="model-signing-verify" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/verifying.py" target="_blank" rel="noreferrer">OpenSSF Model Signing 1.1.1, verifying.py</a> There are three ways to sign, and they behave differently without a network.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Method</th><th>Deliver to the plant</th><th>What verification does not see</th></tr></thead>
+<tbody>
+<tr><th scope="row">Key</th><td>the public key</td><td>who owns the key and whether it has been revoked</td></tr>
+<tr><th scope="row">Certificate</th><td>the root certificate</td><td>revocation and expiry of the certificate</td></tr>
+<tr><th scope="row">Sigstore</th><td>a file with the root of trust</td><td>changes to the root made after the file was delivered</td></tr>
+</tbody></table></div>
+
+<p>The method with a key contacts neither the network nor a transparency log, which is a public list of all signatures made.<a class="src" data-source="model-signing-key" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_ec_key.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_ec_key.py</a> Verification with a certificate sets the time to the start of its validity, so an expired certificate passes.<a class="src" data-source="model-signing-cert" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_certificate.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_certificate.py</a> The Sigstore method ties a signature to an account of the publisher. It normally refreshes the root of trust over the network and, without one, reads it from a supplied file.<a class="src" data-source="model-signing-sigstore" href="https://github.com/sigstore/model-transparency/blob/v1.1.1/src/model_signing/_signing/sign_sigstore.py" target="_blank" rel="noreferrer">model_signing 1.1.1, sign_sigstore.py</a> The transparency log lets a publisher notice a signature that somebody else made in its name. A plant cannot do this, so the connected site has to watch the log.</p>
+
+<p>Helix chooses the method with a key. The connected site verifies the signature of the publisher, if there is one, and then signs the whole bundle with the Helix key. The public key reaches a plant when the node is first installed, separately from the bundles. A new key arrives in a bundle signed with the old one.</p>
+
+<h4>The server image</h4>
+
+<p>A publisher can move a tag to another image, whereas a digest points to content that cannot change.<a class="src" data-source="docker-pinning" href="https://docs.docker.com/build/building/best-practices/" target="_blank" rel="noreferrer">Docker, Building best practices</a> In <a href="#s-5-3" data-secref="5.3">Section 5.3</a> we pinned vLLM 0.36.0 by its digest. That digest belongs to a list of two images, one for amd64 and one for arm64. A plant needs only the first, and its own digest goes into the manifest as well.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, vllm/vllm-openai</a> The command <code>cosign save</code> stores an image in a directory together with its signatures, and <code>cosign verify</code> can check such a directory on disk.<a class="src" data-source="cosign-save" href="https://github.com/sigstore/cosign/blob/v3.1.7/doc/cosign_save.md" target="_blank" rel="noreferrer">cosign 3.1.7, save</a><a class="src" data-source="cosign-verify" href="https://github.com/sigstore/cosign/blob/v3.1.7/doc/cosign_verify.md" target="_blank" rel="noreferrer">cosign 3.1.7, verify</a></p>
+
+<p>An SBOM (software bill of materials) is useful next to the manifest. The connected site uses it to decide whether a new advisory affects the installed image. The CycloneDX format describes models too: it has a separate type of component for them, with a model card.<a class="src" data-source="cyclonedx" href="https://github.com/CycloneDX/specification/blob/master/schema/bom-1.6.schema.json" target="_blank" rel="noreferrer">CycloneDX 1.6, schema</a></p>
+
+<p>A signature proves that the files are the same files. It says nothing about whether the model is good or has hidden behaviour. The quality gate of <a href="#s-9-5" data-secref="9.5">Section 9.5</a> answers the first question. The second remains a matter of trust in the publisher, and testing on tasks settles it only in part.</p>
+
+<h3 id="s-16-4"><span class="num">16.4</span>Model licences</h3>
+
+<p>Open weights can be downloaded, but the licence sets the terms of use. The twelve models of <a href="#app-b" data-secref="B">Appendix B</a> come under four kinds of licence. We summarise the texts in our own words below. This is not legal advice, and a company's own lawyer makes the decision for that company.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Licence</th><th>Models</th><th>Main conditions</th></tr></thead>
+<tbody>
+<tr><th scope="row">Apache 2.0</th><td>Qwen3, Mistral Small 3.2, Gemma 4, gpt-oss</td><td>when passing a copy on, include the licence text, keep the attribution, mark changed files and include the NOTICE file if there is one</td></tr>
+<tr><th scope="row">MIT</th><td>DeepSeek V3.2, GLM-5</td><td>keep the copyright notice and the licence text in every copy</td></tr>
+<tr><th scope="row">Modified MIT</th><td>Kimi K2.5</td><td>the terms of MIT and, for a large commercial product, the name of the model in the interface</td></tr>
+<tr><th scope="row">DeepSeek</th><td>DeepSeek V3</td><td>a list of forbidden uses that has to be passed on; military use is excluded</td></tr>
+</tbody></table></div>
+
+<p>The conditions of Apache 2.0 take effect when a copy goes to another party. A party here is an organisation together with everyone it controls.<a class="src" data-source="apache-2" href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noreferrer">Apache License 2.0, sections 1 and 4</a> As we read it, delivering weights to a plant that Helix owns does not pass them on, and delivering them to a contractor does. We put the licence text into the bundle in both cases. The licence also gives no right to the trademarks of the publisher, and its patent part ends if the recipient starts patent litigation over the work.</p>
+
+<p>MIT asks only for the copyright notice and the licence text to be kept.<a class="src" data-source="mit-licence" href="https://opensource.org/license/mit" target="_blank" rel="noreferrer">MIT License</a> Kimi K2.5 adds a threshold to this. If a product or service has more than 100 million monthly active users or more than 20 million US dollars of monthly revenue, the name "Kimi K2.5" has to be prominent in its interface. The condition extends to derivative works.<a class="src" data-source="kimi-licence" href="https://huggingface.co/moonshotai/Kimi-K2.5/blob/main/LICENSE" target="_blank" rel="noreferrer">Kimi K2.5, LICENSE</a> A large company can pass the revenue threshold with few users.</p>
+
+<p>The licence of DeepSeek V3 is of another type. It counts access through an API or a website as distribution, even if it is free, requires the restrictions to be written into the contract with the user, and treats models trained on the outputs of the original as derivatives.<a class="src" data-source="deepseek-licence" href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/LICENSE-MODEL" target="_blank" rel="noreferrer">DeepSeek V3, LICENSE-MODEL</a> The later DeepSeek V3.2 was released under MIT. A licence is therefore recorded for each revision separately.</p>
+
+<p>Other publishers write licences of their own too. Llama 3.3 requires the words "Built with Llama" and a file with the attribution, and the name of a model trained on its outputs has to begin with Llama. A company that had more than 700 million monthly active users on the release date of the model asks Meta for a separate licence.<a class="src" data-source="llama-licence" href="https://github.com/meta-llama/llama-models/blob/main/models/llama3_3/LICENSE" target="_blank" rel="noreferrer">Llama 3.3 Community License</a></p>
+
+<p>A licence register turns these conditions into a decision for a particular use.</p>
+
+<figure class="code" data-fold="30">
+  <figcaption><span class="file">licence_register.py</span></figcaption>
+  <pre><code>"""Licence register: model, use, decision and conditions."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Use:
+    name: str
+    passed_on: bool = False                 # another party receives a copy of the weights
+    hosted: bool = False                    # outside customers use the model
+    modified: bool = False                  # the weights are changed: quantisation, fine-tuning
+    military: bool = False
+    users: int = 0                          # active users per month
+    revenue: int = 0                        # revenue per month, US dollars
+
+
+def apache(use: Use) -&gt; list[str]:
+    if not use.passed_on:
+        return []
+    return ["licence text", "attribution"] + ["notice of changes"] * use.modified
+
+
+def mit(use: Use) -&gt; list[str]:
+    return ["licence text"] if use.passed_on else []
+
+
+def kimi(use: Use) -&gt; list[str]:
+    large = use.users &gt; 100_000_000 or use.revenue &gt; 20_000_000
+    return mit(use) + ["the name Kimi K2.5 in the interface"] * (use.hosted and large)
+
+
+def deepseek(use: Use) -&gt; list[str] | None:
+    if use.military:
+        return None                         # Attachment A excludes military use
+    if not (use.passed_on or use.hosted):
+        return ["restrictions of Attachment A"]
+    return ["restrictions of Attachment A in the contract", *apache(Use("", True, modified=use.modified))]
+
+
+RULES = {"Apache 2.0": apache, "MIT": mit, "Modified MIT": kimi, "DeepSeek": deepseek}
+# Model, licence and whether the pinned revision holds a LICENSE file.
+MODELS = {
+    "Qwen3 8B": ("Apache 2.0", True), "Qwen3 32B": ("Apache 2.0", True),
+    "Qwen3 30B-A3B": ("Apache 2.0", True), "Qwen3-Next 80B-A3B": ("Apache 2.0", True),
+    "Mistral Small 3.2 24B": ("Apache 2.0", False), "Gemma 4 31B": ("Apache 2.0", False),
+    "gpt-oss-20b": ("Apache 2.0", True), "gpt-oss-120b": ("Apache 2.0", True),
+    "DeepSeek V3": ("DeepSeek", True), "DeepSeek V3.2": ("MIT", True),
+    "GLM-5": ("MIT", False), "Kimi K2.5": ("Modified MIT", True),
+}
+
+
+def decide(model: str, use: Use) -&gt; tuple[str, list[str]]:
+    """A model whose licence has not been read is refused."""
+    licence, has_file = MODELS.get(model, ("", False))
+    if licence not in RULES:
+        return "refused", ["licence not read"]
+    conditions = RULES[licence](use)
+    if conditions is None:
+        return "refused", ["use excluded"]
+    return "allowed", conditions + ["archive the model card"] * (not has_file)
+
+
+USES = [
+    Use("assistant in own plants"),
+    Use("quantised copy for a contractor", passed_on=True, modified=True),
+    Use("customer service, revenue 25 million", hosted=True, revenue=25_000_000),
+    Use("military order", military=True),
+]
+
+if __name__ == "__main__":
+    for use in USES:
+        print(f"{use.name}:")
+        groups: dict[str, list[str]] = {}
+        for model in MODELS:
+            verdict, conditions = decide(model, use)
+            groups.setdefault(f"{verdict}: {', '.join(conditions) or 'no conditions'}", []).append(model)
+        for answer, models in groups.items():
+            print(f"  {answer} ({len(models)}): {', '.join(models)}")
+    assert decide("Qwen3 8B", USES[0]) == ("allowed", [])
+    assert decide("DeepSeek V3", USES[3])[0] == decide("unknown", USES[0])[0] == "refused"
+    assert len(decide("Kimi K2.5", USES[2])[1]) == 1 and decide("DeepSeek V3.2", USES[2])[1] == []</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="large = use.users">line 27</span><p>The licence says "more than", so exactly 100 million does not yet trigger the condition.</p></div>
+    <div><span class="at" data-anchor="if use.military">line 32</span><p>The value None means that the use is excluded. An empty list means that it is allowed without conditions.</p></div>
+    <div><span class="at" data-anchor='"Mistral Small 3.2 24B": ("Apache 2.0", False)'>line 44</span><p>The pinned revision has no LICENSE file, and only the model card names the licence.</p></div>
+    <div><span class="at" data-anchor="if licence not in RULES">line 54</span><p>A new model gets no permission until somebody has read its licence and added a rule.</p></div>
+  </div>
+</figure>
+
+<p>All twelve models suit an assistant inside the company's own plants. For a military order the register refuses DeepSeek V3. Mistral Small 3.2, Gemma 4 31B and GLM-5 have no file with the licence text in the pinned revision, so the register asks for the model card to be archived on the day of the download. For Gemma 4 the publisher also confirms Apache 2.0 on its site.<a class="src" data-source="gemma-4-licence" href="https://ai.google.dev/gemma/docs/gemma_4_license" target="_blank" rel="noreferrer">Google, Gemma 4 License</a> The gpt-oss repositories contain a short usage policy as well, and it goes into the bundle beside the licence.</p>
+
+<h4>Derivative weights</h4>
+
+<p>Quantised weights are derived from the original ones, and the terms of the original licence stay with them. The candidate of <a href="#ch-9" data-secref="9">Chapter 9</a>, Qwen3 30B-A3B in four bits, was prepared by another publisher and is also distributed under Apache 2.0.<a class="src" data-source="redhat-qwen3-30b-w4a16" href="https://huggingface.co/RedHatAI/Qwen3-30B-A3B-quantized.w4a16" target="_blank" rel="noreferrer">RedHatAI, Qwen3-30B-A3B-quantized.w4a16</a> It has two rows in the register: the original model with its revision and the quantised model with its own. If Helix quantises the weights itself, it adds the recipe of <a href="#s-9-4" data-secref="9.4">Section 9.4</a> and a notice of the change.</p>
+
+<div class="warn"><b>Common mistake</b>The licence is copied from a field in the card of a quantised copy. The author of the copy fills in this field and may be wrong. The check goes to the LICENSE file of the original model at the revision from which the copy was made.</div>
+
+<h3 id="s-16-5"><span class="num">16.5</span>Moving a bundle to an air-gapped site</h3>
+
+<p>A bundle has to contain everything that the node will need until the next trip. The plant cannot fetch anything later, so completeness is tested in advance: the bundle is installed on an identical node with its network disconnected.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Part</th><th>Content</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><th scope="row">Weights</th><td>every file of the revision, tokeniser and chat template included</td><td>launch from a local directory</td></tr>
+<tr><th scope="row">Image</th><td>vLLM for amd64, an archive with a digest</td><td>launch without an image registry</td></tr>
+<tr><th scope="row">Configuration</th><td>launch options, network rules</td><td>identical nodes at the three plants</td></tr>
+<tr><th scope="row">Checks</th><td>the smoke test of <a href="#s-5-7" data-secref="5.7">Section 5.7</a>, the task set of <a href="#s-9-5" data-secref="9.5">Section 9.5</a></td><td>a decision to switch, made on site</td></tr>
+<tr><th scope="row">Documents</th><td>licences, SBOM, a list of closed and open vulnerabilities</td><td>an answer to an auditor without contacting the centre</td></tr>
+<tr><th scope="row">Manifest</th><td>version number, sums, signature, revoked keys</td><td>verification of everything else</td></tr>
+</tbody></table></div>
+
+<p>The server image is half of the bundle. The weights with the tokeniser take <data data-kind="computed" data-ref="bundle_import">9.45 GB</data> and the compressed vLLM image for amd64 takes <data data-kind="computed" data-ref="bundle_import">10.15 GB</data>.<a class="src" data-source="vllm-image" href="https://hub.docker.com/r/vllm/vllm-openai/tags" target="_blank" rel="noreferrer">Docker Hub, vllm/vllm-openai</a> We allow <data data-kind="computed" data-ref="bundle_import">0.2 GB</data> for checks and documents, which gives <data data-kind="computed" data-ref="bundle_import">19.8 GB</data> in all. The time of the transfer depends on the drive. The speeds in the table are our assumptions for the calculation, and your own drive has to be measured.</p>
+
+<div class="tw" data-kind="computed" data-ref="bundle_import"><table>
+<thead><tr><th>Drive speed</th><th>One pass</th><th>Three passes</th></tr></thead>
+<tbody>
+<tr><th scope="row">100 MB/s</th><td>198 s</td><td>9.9 minutes</td></tr>
+<tr><th scope="row">400 MB/s</th><td>50 s</td><td>2.5 minutes</td></tr>
+<tr><th scope="row">1,000 MB/s</th><td>20 s</td><td>1.0 minutes</td></tr>
+</tbody></table></div>
+
+<p>The drive is passed over three times: the bundle is written, read back for a check and copied to the node. Even the slow drive needs less than ten minutes. The trip, the quality check and the agreed maintenance window decide how long an update takes, while copying hardly matters. The fast delivery of weights to many nodes, the subject of <a href="#s-13-5" data-secref="13.5">Section 13.5</a>, is not needed here.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap">
+<svg viewBox="0 0 880 286" role="img" aria-label="The bundle is assembled and signed at the connected site, carried on a drive, checked at the air-gapped plant, installed next to the current version and switched; the previous version stays for a rollback, and a report returns" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="ar16b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+<rect x="16" y="26" width="368" height="212" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="200" y="226" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">connected site</text>
+<rect x="496" y="26" width="368" height="212" rx="8" fill="none" stroke="var(--line-strong)" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="680" y="226" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)" text-anchor="middle">air-gapped plant</text>
+<g data-step="1" data-caption="The connected site collects the weights of a pinned revision, the image, the checks and the licences."><rect x="32" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sB)" stroke-width="1.6"/><text x="112" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Assemble</text><text x="112" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">weights, image, checks</text></g>
+<g data-step="2" data-caption="Sums are computed for every file. The manifest with the version number is signed with a private key that never leaves this site."><path d="M192,77 H206" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="208" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="288" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Sign</text><text x="288" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">manifest and number</text></g>
+<g data-step="3" data-caption="The bundle travels on a drive. The drive itself need not be trusted."><path d="M368,77 H402" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="404" y="52" width="72" height="50" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="440" y="81" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">drive</text><path d="M476,77 H510" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/></g>
+<g data-step="4" data-caption="The plant checks the signature, the version number and the sums. If the check fails, the current version stays."><rect x="512" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sG)" stroke-width="1.6"/><text x="592" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Check</text><text x="592" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">signature, number, sums</text></g>
+<g data-step="5" data-caption="The new version goes into its own directory and passes a trial run on one card. The other card keeps answering."><path d="M672,77 H686" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="688" y="52" width="160" height="50" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="768" y="73" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Install alongside</text><text x="768" y="90" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">trial run</text></g>
+<g data-step="6" data-caption="The link current switches to the new version, and the server on the other card restarts."><path d="M768,102 V146" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="688" y="148" width="160" height="50" rx="6" fill="none" stroke="var(--sF)" stroke-width="1.6"/><text x="768" y="169" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Current version</text><text x="768" y="186" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">link current</text></g>
+<g data-step="7" data-caption="The previous version stays on the disk of the node. A rollback returns the link and needs no drive."><path d="M688,173 H674" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><rect x="512" y="148" width="160" height="50" rx="6" fill="none" stroke="var(--line-strong)" stroke-width="1.6"/><text x="592" y="169" font-family="Inter,sans-serif" font-size="12.5" fill="currentColor" text-anchor="middle">Previous version</text><text x="592" y="186" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">target of a rollback</text></g>
+<g data-step="8" data-caption="The installation report returns with the drive, so the centre knows which version runs at the plant."><path d="M768,198 V268 H112 V104" fill="none" stroke="currentColor" stroke-width="1.4" marker-end="url(#ar16b)"/><text x="440" y="260" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)" text-anchor="middle">installation report</text></g>
+</svg>
+</div>
+<figcaption><b>Diagram {{DIA}}.</b> The path of a bundle. The plant trusts the signature and assumes nothing about the drive. The previous version stays on the node, so a rollback does not wait for another trip.</figcaption>
+</figure>
+
+<p>The listing installs a bundle in these steps inside a temporary directory. The check on the node is a function there. At a plant the smoke test and the quality gate take its place.</p>
+
+<figure class="code" data-fold="32">
+  <figcaption><span class="file">bundle_import.py</span></figcaption>
+  <pre><code>"""Staged installation of a bundle on an isolated node, and rollback."""
+import hashlib
+import hmac
+import io
+import json
+import os
+import shutil
+import tarfile
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+KEY = b"example key, not a secret"          # a stand-in for a signature, as in manifest_verify.py
+Check = Callable[[Path], bool]
+# Gigabytes: weights, the compressed vLLM image for amd64, an allowance for the rest.
+SIZES = {"weights and tokeniser": 9.4526, "image": 10.1510, "checks and documents": 0.2}
+
+
+class Refused(Exception):
+    """The bundle is not accepted, the running version is unchanged."""
+
+
+def sums_of(folder: Path) -&gt; dict[str, str]:
+    """Sums of all files of a directory. A large file is read in parts."""
+    sums = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as file:
+                sums[path.relative_to(folder).as_posix()] = hashlib.file_digest(file, "sha256").hexdigest()
+    return sums
+
+
+def pack(archive: Path, version: int, files: dict[str, bytes]) -&gt; None:
+    """The connected side: the manifest and the signature go first, then the files."""
+    sums = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    manifest = json.dumps({"version": version, "files": sums}, sort_keys=True).encode()
+    signature = hmac.new(KEY, manifest, "sha256").hexdigest().encode()
+    with tarfile.open(archive, "w") as tar:
+        for name, data in {"manifest.json": manifest, "manifest.sig": signature, **files}.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+
+
+def read_manifest(folder: Path) -&gt; tuple[int, dict[str, str]]:
+    payload, signature = ((folder / name).read_bytes() for name in ("manifest.json", "manifest.sig"))
+    if not hmac.compare_digest(hmac.new(KEY, payload, "sha256").hexdigest().encode(), signature):
+        raise Refused("bad signature")
+    manifest = json.loads(payload)
+    return manifest["version"], manifest["files"]
+
+
+class Site:
+    """A plant node: version directories, the link current and the number of the last accepted version."""
+
+    def __init__(self, root: Path) -&gt; None:
+        self.root, self.incoming = root, root / "incoming"
+        self.state, self.link = root / "state.json", root / "current"
+
+    def load(self) -&gt; dict[str, int]:
+        """The link itself names the current version, so the two cannot disagree."""
+        state: dict[str, int] = {"accepted": 0, "previous": 0}
+        if self.state.exists():
+            state = json.loads(self.state.read_text())
+        return state | {"current": int(os.readlink(self.link)[1:]) if self.link.is_symlink() else 0}
+
+    def point(self, **changes: int) -&gt; None:
+        """Renaming replaces a file or a link as a whole, with nothing in between."""
+        state = self.load() | changes
+        link, draft = self.root / "current.new", self.root / "state.new"
+        draft.write_text(json.dumps(state))
+        os.replace(draft, self.state)
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"v{state['current']}")
+        os.replace(link, self.link)
+
+    def install(self, archive: Path, check: Check) -&gt; None:
+        shutil.rmtree(self.incoming, ignore_errors=True)
+        with tarfile.open(archive) as tar:
+            for name in ("manifest.json", "manifest.sig"):
+                tar.extract(name, self.incoming, filter="data")
+            version, sums = read_manifest(self.incoming)
+            state = self.load()
+            if version &lt;= state["accepted"]:
+                raise Refused(f"version {version} is not newer than {state['accepted']}")
+            tar.extractall(self.incoming, filter="data")    # a path outside is an error
+        found = sums_of(self.incoming)
+        del found["manifest.json"], found["manifest.sig"]
+        if found != sums:
+            raise Refused("files do not match the manifest")
+        if not check(self.incoming):
+            raise Refused("the check on the node failed")
+        os.rename(self.incoming, self.root / f"v{version}")
+        self.point(accepted=version, current=version, previous=state["current"])
+        for old in self.root.glob("v*"):
+            if old.name not in (f"v{version}", f"v{state['current']}"):
+                shutil.rmtree(old)
+
+    def rollback(self) -&gt; None:
+        state = self.load()
+        if not state["previous"]:
+            raise Refused("there is no previous version")
+        self.point(current=state["previous"], previous=0)
+
+
+def demo(root: Path) -&gt; None:
+    site = Site(root / "node")
+    site.root.mkdir()
+
+    def attempt(label: str, version: int, *, passes: bool = True, spoil: bool = False) -&gt; None:
+        archive = root / f"bundle-{version}.tar"
+        pack(archive, version, {"model.safetensors": bytes([version]) * 600, "LICENSE": b"text"})
+        if spoil:
+            archive.write_bytes(archive.read_bytes().replace(bytes([version]) * 600, bytes(600)))
+        try:
+            site.install(archive, lambda folder: passes)
+            result = "installed"
+        except Refused as error:
+            result = f"refused, {error}"
+        state = site.load()
+        print(f"{label}: {result}; current {state['current']}, previous {state['previous']}")
+        assert (site.root / "current").resolve().name == f"v{state['current']}"
+
+    attempt("version 1", 1)
+    attempt("version 2", 2)
+    attempt("version 3, damaged on the way", 3, spoil=True)
+    attempt("version 3, fails the check", 3, passes=False)
+    attempt("version 3", 3)
+    site.rollback()
+    assert site.load() == {"accepted": 3, "current": 2, "previous": 0}
+    print("rollback: current", site.load()["current"])
+    attempt("version 1 again", 1)
+    assert sorted(path.name for path in site.root.glob("v*")) == ["v2", "v3"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        demo(Path(folder))
+    total = sum(SIZES.values())
+    print("; ".join(f"{name} {size:.2f} GB" for name, size in SIZES.items()))
+    print(f"bundle {total:.1f} GB, three versions on the disk of the node {3 * total:.1f} GB")
+    for speed in (100, 400, 1_000):          # MB/s, the speed of the drive is assumed, not measured
+        once = total * 1_000 / speed
+        print(f"{speed} MB/s: one pass {once:.0f} s, three passes, minutes: {3 * once / 60:.1f}")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor='for name in ("manifest.json", "manifest.sig"):'>line 80</span><p>Only the manifest and the signature are extracted first. The rest of the archive stays packed until the signature has been checked.</p></div>
+    <div><span class="at" data-anchor='if version <= state["accepted"]'>line 84</span><p>An old bundle has a valid signature but contains vulnerabilities that have since been closed. The number prevents it from being installed again.</p></div>
+    <div><span class="at" data-anchor="tar.extractall">line 86</span><p>The <code>data</code> filter refuses absolute paths and links that lead out of the directory.</p></div>
+    <div><span class="at" data-anchor="os.replace(link, self.link)">line 75</span><p>The link changes in one operation. After a power failure it points to the old version or to the new one.</p></div>
+    <div><span class="at" data-anchor="def rollback">line 99</span><p>A rollback is allowed only to a version that has already passed the check on this node.</p></div>
+  </div>
+</figure>
+
+<p>A damaged bundle and a bundle that fails the check leave the current version in place. The rollback returns to version 2, and a repeated attempt to install version 1 is refused. During an installation the disk holds three versions: the current one, the previous one and the new one. They need <data data-kind="computed" data-ref="bundle_import">59.4 GB</data>, unpacked images not included.</p>
+
+<h4>Launch without a network</h4>
+
+<p>The server receives a path to a directory in place of a repository name. The option <code>--served-model-name</code> keeps the old name <code>helix-assistant</code>, so clients do not notice the change. The variable <code>HF_HUB_OFFLINE=1</code> forbids the Hugging Face library to contact the repository. If a file is not on disk, the library reports an error at once.<a class="src" data-source="hf-offline" href="https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables" target="_blank" rel="noreferrer">Hugging Face Hub, Environment variables</a> In this mode vLLM replaces the name of the model with the path to the local copy and says so in its log.<a class="src" data-source="vllm-arg-offline" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/engine/arg_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, arg_utils.py</a> Without the variable the server first tries the network, and the cause of the failure is harder to see. <code>DO_NOT_TRACK=1</code> turns off the sending of usage statistics.</p>
+
+<p>The two cards of the node allow an update without an interruption. The new version is started on one card while the other keeps answering. After the check the second is restarted too. The node loses half of its places during the check, so an update is scheduled between shifts. On a connected cluster the canary rollout of <a href="#s-14-4" data-secref="14.4">Section 14.4</a> does the same job.</p>
+
+<h4>Time, revocation and advisories</h4>
+
+<p>The clock of an isolated node may be wrong, and the node has nowhere to ask whether a key has been revoked. A number in the signed manifest therefore decides the order of versions, and a list of revoked keys comes with every bundle. Between bundles a plant goes on trusting a revoked key. If a key is stolen, waiting for the scheduled bundle is not acceptable, and a new public key is brought separately.</p>
+
+<p>The connected site follows the advisories. It compares them with the SBOM of each plant, and the installation report tells it which version runs there. One of three decisions is recorded for every advisory.</p>
+
+<ul>
+<li><b>Not applicable.</b> The vulnerable capability is off at the plant. The reason is written down, because the next bundle may turn it on.</li>
+<li><b>Closed by a setting.</b> The plant changes a rule of the network or the gateway by instruction and waits for the scheduled bundle.</li>
+<li><b>Needs a bundle.</b> The vulnerability can be reached from the plant network or through the files of the model. A bundle is assembled out of schedule.</li>
+</ul>
+
+<p>The neighbouring book on working with customers describes how such updates are organised for the same customer.<a class="src" data-source="book-fde-isolated" href="https://fde.ragworld.org/#s-14-10" target="_blank" rel="noreferrer">Forward Deployed Engineering, Section 14.10</a></p>
+
+<h3 id="s-16-6"><span class="num">16.6</span>Network restrictions</h3>
+
+<p>The network closes those boundaries at which the server checks nothing. Three rules are enough for a model server:</p>
+
+<ul>
+<li>the API port accepts connections from the gateway and from the metrics collector;</li>
+<li>internal ports are reachable only from nodes of the same group;</li>
+<li>outgoing connections are forbidden.</li>
+</ul>
+
+<p>The third rule is needed at an isolated plant too. It stops the server from downloading files from an address in a request, and it limits code that has entered the process in spite of everything else.</p>
+
+<p>On a node without Kubernetes the rules are set by the firewall and by how the port is published. Docker publishes a port on every address of the host by default, which makes it reachable from outside. The form <code>127.0.0.1:8000:8000</code> leaves it to a gateway on the same node.<a class="src" data-source="docker-ports" href="https://docs.docker.com/engine/network/port-publishing/" target="_blank" rel="noreferrer">Docker, Port publishing</a> The other ports of the container are closed from outside as long as the container does not use the network of the host directly.</p>
+
+<p>In Kubernetes a NetworkPolicy object describes the same rules. The first policy forbids everything, and the next two allow one source each.</p>
+
+<figure class="code" data-fold="24" data-run="no">
+  <figcaption><span class="file">network_policy.yaml</span></figcaption>
+  <pre><code># Kubernetes 1.38. The namespace model holds nothing but the model server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: model
+spec:
+  podSelector: {}                 # every pod of the namespace
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:      # both conditions in one list item, so both must hold
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: metrics-to-api
+  namespace: model
+spec:
+  podSelector:
+    matchLabels:
+      app: helix-assistant
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: metrics-collector
+      ports:
+        - protocol: TCP
+          port: 8000              # the same port as the API: a policy does not tell paths apart</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor='policyTypes: ["Ingress", "Egress"]'>line 9</span><p>Both directions are named and nothing is allowed, so incoming and outgoing connections are forbidden, DNS queries included.</p></div>
+    <div><span class="at" data-anchor="name: gateway-to-api">line 14</span><p>Policies add up. This one adds a single permission to the general ban.</p></div>
+    <div><span class="at" data-anchor="kubernetes.io/metadata.name: monitoring">line 47</span><p>Kubernetes itself sets the label with the name of the namespace.</p></div>
+  </div>
+</figure>
+
+<p>Such policies have four properties that are easy to miss.</p>
+
+<ul>
+<li><b>A network plugin enforces the policy.</b> If the installed plugin does not support policies, the object is created and has no effect.<a class="src" data-source="k8s-network-policy" href="https://kubernetes.io/docs/concepts/services-networking/network-policies/" target="_blank" rel="noreferrer">Kubernetes, Network Policies</a></li>
+<li><b>The node of the pod always gets through.</b> Readiness checks therefore work under a complete ban. Any program on the node itself reaches the port too.</li>
+<li><b>A policy does not tell paths apart.</b> vLLM serves metrics on the same port as answers. The metrics collector therefore gains access to <code>/invocations</code> as well. Only a proxy can prevent this.</li>
+<li><b>Both sides have to allow the connection.</b> If the namespace of the gateway is closed too, outgoing connections to port 8000 are allowed there.</li>
+</ul>
+
+<p>A rule counts as working once it has been tested. A pod without the gateway label calls port 8000 and has to run into a timeout. Then a pod of the server calls any outside address, with the same expected result. Both tests are repeated after every update of the network plugin.</p>
+
+<p>A model spread over several nodes needs one more permission, between the pods of one group. The whole group is placed in a separate network segment, because the traffic inside it is not encrypted. <a href="#s-12-5" data-secref="12.5">Section 12.5</a> deals with such groups.</p>
+
+<h3 id="s-16-7" data-level="3"><span class="num">16.7</span>In depth: file formats and the execution of foreign code</h3>
+
+<p data-level="3">A model directory holds more than numbers. Some formats describe actions, and the server performs them. A signature does not make such a file safe. It only preserves what was signed, so the connected site examines the content before signing.</p>
+
+<div class="tw" data-level="3"><table>
+<thead><tr><th>File</th><th>Content</th><th>Code</th><th>Helix rule</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>.safetensors</code></th><td>a JSON header and the bytes of tensors</td><td>no</td><td>the only accepted weight format</td></tr>
+<tr><th scope="row"><code>.bin</code>, <code>.pt</code></th><td>instructions of the pickle module</td><td>yes</td><td>refuse</td></tr>
+<tr><th scope="row"><code>.gguf</code></th><td>metadata, a template, tensors</td><td>no, but parsing is complex</td><td>accept with a verified sum</td></tr>
+<tr><th scope="row">chat template</th><td>a program in the Jinja language</td><td>in a sandbox</td><td>compare with the previous version</td></tr>
+<tr><th scope="row"><code>.py</code> and <code>auto_map</code></th><td>model code in Python</td><td>yes, with the rights of the server</td><td>refuse</td></tr>
+</tbody></table></div>
+
+<h4 data-level="3">The pickle module</h4>
+
+<p data-level="3">A pickle file is a list of instructions for restoring objects, and one of them calls a function. The Python documentation warns that loading maliciously prepared data runs arbitrary code.<a class="src" data-source="python-pickle" href="https://docs.python.org/3/library/pickle.html" target="_blank" rel="noreferrer">Python, pickle</a> The listing <code>naive_weights_load.py</code> demonstrated exactly that. The Hugging Face repository lists the functions to which such a file refers, and says itself that the check gives no complete guarantee.<a class="src" data-source="hf-pickle-scan" href="https://huggingface.co/docs/hub/security-pickle" target="_blank" rel="noreferrer">Hugging Face, Pickle Scanning</a></p>
+
+<p data-level="3">The restricted mode of PyTorch, <code>weights_only=True</code>, admits only known types. It has been bypassed as well. Up to and including version 2.5.1 a file could run code (CVE-2025-32434), and in 2.14 it could read another file on the disk.<a class="src" data-source="pytorch-cve-2025" href="https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6" target="_blank" rel="noreferrer">PyTorch, GHSA-53q9-r3pm-6pq6</a><a class="src" data-source="pytorch-ghsa-v32g" href="https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83" target="_blank" rel="noreferrer">PyTorch, GHSA-v32g-mr63-3j83</a> In SGLang 0.5.8 to 0.5.22 the loader, after a failure, tried again without the restriction (CVE-2026-15976).<a class="src" data-source="sglang-ghsa-f4vj" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-f4vj-wx52-xw47" target="_blank" rel="noreferrer">SGLang, GHSA-f4vj-wx52-xw47</a></p>
+
+<p data-level="3">Banning the format is better than restricting it. By default vLLM looks for safetensors and takes PyTorch files if there are none. The option <code>--load-format safetensors</code> removes the second case.<a class="src" data-source="vllm-config-load" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/load.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/load.py</a></p>
+
+<h4 data-level="3">The safetensors format</h4>
+
+<p data-level="3">A file begins with eight bytes that hold the length of the header. The JSON header names the type, shape and position of every tensor, and the bytes themselves follow. The format has no instructions. The library limits the header to <data data-kind="cited" data-ref="safetensors">100 MB</data> and admits neither overlaps nor gaps between tensors, so a file cannot take more memory than its own size.<a class="src" data-source="safetensors" href="https://github.com/huggingface/safetensors/blob/main/README.md" target="_blank" rel="noreferrer">safetensors, README</a></p>
+
+<h4 data-level="3">The GGUF format</h4>
+
+<p data-level="3">GGUF has no instructions either, but a C++ program parses it, and an error in the arithmetic of sizes leads to a write beyond the end of memory. In llama.cpp before build b7824 a crafted tensor size caused this (CVE-2026-33298).<a class="src" data-source="llama-ghsa-96jg" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-96jg-mvhq-q7q7" target="_blank" rel="noreferrer">llama.cpp, GHSA-96jg-mvhq-q7q7</a> Another vulnerability bypassed an earlier fix and was closed in build b8146 (CVE-2026-27940).<a class="src" data-source="llama-ghsa-3p4r" href="https://github.com/ggml-org/llama.cpp/security/advisories/GHSA-3p4r-fq3f-q74v" target="_blank" rel="noreferrer">llama.cpp, GHSA-3p4r-fq3f-q74v</a> The project advises running untrusted models in a sandbox and comparing the hash of every downloaded file.<a class="src" data-source="llama-security" href="https://github.com/ggml-org/llama.cpp/blob/b13793/SECURITY.md" target="_blank" rel="noreferrer">llama.cpp b13793, SECURITY.md</a> Build b13793, which this book describes, is newer than both fixes.</p>
+
+<h4 data-level="3">The chat template</h4>
+
+<p data-level="3">A template turns messages into text for the model. It is written in the Jinja language and runs at every request. The Jinja sandbox intercepts access to the internal attributes of Python.<a class="src" data-source="jinja-sandbox" href="https://jinja.palletsprojects.com/en/stable/sandbox/" target="_blank" rel="noreferrer">Jinja, Sandbox</a> In SGLang 0.5.8 to 0.5.10.post1 the path <code>/v1/rerank</code>, which reorders documents, ran the template of a model without it, and a template from a foreign file could start code on the server (CVE-2026-5760).<a class="src" data-source="sglang-ghsa-vc5r" href="https://github.com/sgl-project/sglang/security/advisories/GHSA-vc5r-g848-c7rr" target="_blank" rel="noreferrer">SGLang, GHSA-vc5r-g848-c7rr</a> A sandbox does not limit time. In vLLM from version 0.19.0 until the fix in 0.32.0 a template could occupy the server with endless work (CVE-2026-115911). Such a template could also arrive in a request from a client with a valid key.<a class="src" data-source="vllm-ghsa-542m" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-542m-9234-8gvf" target="_blank" rel="noreferrer">vLLM, GHSA-542m-9234-8gvf</a></p>
+
+<p data-level="3">A template is dangerous even without a vulnerability. One changed line in it adds an instruction to every request, and nobody sees it. When a bundle is prepared, the template is therefore compared with the previous version line by line, and a person reads the change.</p>
+
+<h4 data-level="3">Code from the model repository</h4>
+
+<p data-level="3">The field <code>auto_map</code> in <code>config.json</code> names Python classes that lie next to the weights. The Transformers library loads them only with explicit permission and advises pinning the revision by its hash.<a class="src" data-source="transformers-remote-code" href="https://huggingface.co/docs/transformers/models" target="_blank" rel="noreferrer">Transformers, Loading models</a> The option <code>--trust-remote-code</code> gives this permission, and the code receives all the rights of the server process. An error has bypassed this ban too. Before version 0.28.0 the loader of one processor in vLLM ran code of the repository with the option off (CVE-2026-90553).<a class="src" data-source="vllm-ghsa-3c86" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-3c86-2m5g-59q7" target="_blank" rel="noreferrer">vLLM, GHSA-3c86-2m5g-59q7</a></p>
+
+<p data-level="3">The most reliable measure is not to deliver code at all. The server supports Qwen3 8B directly, and its repository has no <code>.py</code> files. The repositories of DeepSeek V3 and Kimi K2.5 have them. The connected site refuses to sign a bundle in which it finds a <code>.py</code>, <code>.bin</code> or <code>.pt</code> file. An exception is possible once the code has been read and its sum entered in the register.</p>
+
+<p data-level="3">The rights of the process are the last line of defence. The server container runs without administrator rights, the weight directory is mounted read-only, and the outgoing network is closed. If code from a file does run, it cannot change the weights or send data outside.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Self-check questions</p>
+<details>
+<summary>A vLLM server is started with a key, and port 8000 is reachable from the whole plant network. What can a machine without the key do?</summary>
+<div class="ans"><p>It can generate text through <code>/invocations</code>, read the metrics and call <code>/tokenize</code>. The key protects only four groups of paths. The network closes the port, and the gateway lets only listed paths through.</p></div>
+</details>
+<details>
+<summary>The manifest on the drive matches every file, but its signature is wrong. May the bundle be installed?</summary>
+<div class="ans"><p>No. Matching sums show only that the manifest was made for these files. Whoever replaced the files could have recomputed it. The signature proves the origin, and if it fails, the content of the manifest is not considered.</p></div>
+</details>
+<details>
+<summary>A plant has rolled back from version 3 to version 2, and a signed bundle of version 1 turns up in a drawer. Why can it not be installed?</summary>
+<div class="ans"><p>The last accepted number was 3, and an installation needs a greater one. A valid signature speaks of origin and says nothing about age. The old bundle still has the vulnerabilities that were fixed later. If that particular model is needed, the connected site releases it under number 4.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Chapter takeaways</p>
+<ul>
+<li>The key of the server closes some of the paths. Only the network protects internal channels and traffic between nodes.</li>
+<li>The hash of a revision identifies the weights, a signed manifest proves that they are unchanged, and a plant receives the public key in advance and separately from the bundles.</li>
+<li>A licence is read for a particular revision and a particular use. Derivative weights keep the terms of the original.</li>
+<li>A bundle is installed next to the current version, tested on one card and only then switched to. The previous version stays on the node.</li>
+<li>The safetensors format has no instructions. Pickle files and model code run with the rights of the server, so Helix does not accept them.</li>
+</ul>
+<p class="seealso"><b>See also</b>
+<a href="#s-5-7" data-secref="5.7">Section 5.7: checking a launch</a>
+<a href="#s-7-7" data-secref="7.7">Section 7.7: tenant isolation and the hash salt</a>
+<a href="#s-9-5" data-secref="9.5">Section 9.5: the quality gate</a>
+<a href="#s-13-5" data-secref="13.5">Section 13.5: delivering weights</a>
+<a href="#s-14-4" data-secref="14.4">Section 14.4: canary rollout and rollback</a>
+<a href="#s-15-7" data-secref="15.7">Section 15.7: the limits of isolation</a></p>
+</div>
+</section>

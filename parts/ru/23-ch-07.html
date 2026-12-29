@@ -1,0 +1,907 @@
+<!-- ────────────────────────── ГЛАВА 7 ────────────────────────── -->
+<section class="chapter" id="ch-7">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава седьмая</p>
+    <span class="strata" role="img" aria-label="Слои C и D: сервер модели и планировщик, KV-кэш и память">
+      <i></i><i></i><i data-s="C"></i><i data-s="D"></i><i></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-7"><span class="num">7</span>Повторное использование KV-кэша</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>оценить, какую часть prefill сервер выполняет повторно и сколько времени это занимает;</li>
+<li>объяснить, как сервер находит общее начало запросов по хешам блоков и по дереву;</li>
+<li>составить запрос так, чтобы его начало совпадало с предыдущими, и проверить это по метрикам;</li>
+<li>посчитать, при какой скорости канала загрузка кэша быстрее повторного вычисления;</li>
+<li>разделить кэш между арендаторами и оценить, сколько попаданий при этом теряется.</li>
+</ul>
+</div>
+
+<h3 id="s-7-1"><span class="num">7.1</span>Задача: общий системный промпт Orion</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-3" data-secref="G.3">Досье CF4 · Orion Telecom</a></span>
+  <span class="tag">пять бизнес-единиц</span>
+  <span class="tag">один парк моделей</span>
+  <span class="tag">учёт по потреблению</span>
+  <span>оператор связи</span>
+</div>
+
+<p>Каждая бизнес-единица Orion начинает все свои запросы одинаково. Сначала в запросе идут правила компании, затем инструкции бизнес-единицы и описания инструментов, которые модель может вызвать. Различается только конец запроса, где стоят вопрос абонента, журнал аварии или история диалога. Сервер, который не сохраняет результаты прошлых запросов, вычисляет одно и то же начало каждый раз.</p>
+
+<p>Досье не сообщает, какую часть запроса занимает общее начало, поэтому мы её предполагаем. Размеры запросов взяты из <a href="#s-6-1" data-secref="6.1">раздела 6.1</a>. Правила компании занимают 320 токенов и входят в общее начало каждой бизнес-единицы. В таблице указаны размер запроса, размер общего начала, его доля и время prefill, которое уходит на это начало.</p>
+
+<div class="tw" data-kind="computed" data-ref="naive_prefix"><table>
+<thead><tr><th>Бизнес-единица</th><th>Запрос</th><th>Начало</th><th>Доля</th><th>Время</th></tr></thead>
+<tbody>
+<tr><th scope="row">массовый рынок</th><td>600</td><td>450</td><td>75 %</td><td>27,6 мс</td></tr>
+<tr><th scope="row">корпоративные клиенты</th><td>1 500</td><td>1 100</td><td>73 %</td><td>67,4 мс</td></tr>
+<tr><th scope="row">домашний интернет</th><td>900</td><td>650</td><td>72 %</td><td>39,8 мс</td></tr>
+<tr><th scope="row">оптовые услуги</th><td>2 500</td><td>1 700</td><td>68 %</td><td>104,2 мс</td></tr>
+<tr><th scope="row">эксплуатация сети</th><td>6 000</td><td>1 800</td><td>30 %</td><td>110,3 мс</td></tr>
+</tbody></table></div>
+
+<p>Если бизнес-единицы отправляют поровну запросов, общие начала составляют <data data-kind="computed" data-ref="naive_prefix">49,6 %</data> всех токенов. Время рассчитано по модели шага из <a href="#s-6-1" data-secref="6.1">раздела 6.1</a> для Qwen3 8B в формате FP8 (восьмибитные числа с плавающей точкой) на карте NVIDIA L4. Шаг в ней занимает <data data-kind="computed" data-ref="ch-6/naive_static_batching">27,3 мс</data>, ещё <data data-kind="computed" data-ref="ch-6/naive_static_batching">1,65 мс</data> на каждую последовательность и <data data-kind="computed" data-ref="ch-6/naive_static_batching">61,3 мс</data> на 1 000 токенов prefill. На один запрос в среднем приходится <data data-kind="computed" data-ref="naive_prefix">141 мс</data> prefill, из них <data data-kind="computed" data-ref="naive_prefix">70 мс</data> сервер тратит на общее начало, которое он уже вычислял.</p>
+
+<p>Эта работа задерживает не только новый запрос. Prefill выполняется в тех же шагах, что и порождение начатых ответов, поэтому его сокращение уменьшает и время до первого токена (time to first token, TTFT), и паузы в уже начатых ответах. Число шагов decode от повторного использования кэша не меняется.<a class="src" data-source="vllm-prefix-guide" href="https://docs.vllm.ai/en/v0.36.0/features/automatic_prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a></p>
+
+<h3 id="s-7-2"><span class="num">7.2</span>Кэш префиксов на блоках</h3>
+
+<p>Вычисленное начало запроса можно использовать снова, потому что ключи и значения токена зависят только от него самого и от токенов перед ним. Если у двух запросов совпадают первые 450 токенов, совпадает и KV-кэш (key-value cache, кэш ключей и значений) этих токенов. Одинаковый фрагмент в середине двух разных запросов такого свойства не имеет, поскольку перед ним стоят разные токены.</p>
+
+<dl class="def">
+<dt>Префикс <span class="en">(prefix)</span></dt>
+<dd>Непрерывная часть запроса, которая начинается с его первого токена.</dd>
+<dt>Кэш префиксов <span class="en">(prefix cache)</span></dt>
+<dd>KV-кэш законченных и работающих последовательностей, в котором сервер ищет начало нового запроса.</dd>
+<dt>Доля попаданий <span class="en">(hit rate)</span></dt>
+<dd>Отношение числа токенов запросов, взятых из кэша, к числу всех токенов запросов.</dd>
+</dl>
+
+<p>Самый простой кэш хранит результат под ключом, которым служит весь запрос. На нагрузке Orion он не даёт ни одного попадания. Сто запросов с разными вопросами содержат 230 000 токенов, и каждый запрос отличается от остальных хотя бы концом. При этом одинаковые начала записаны в памяти многократно. Все записи занимают <data data-kind="computed" data-ref="naive_prefix">31,6 ГиБ</data>, а без повторов хватило бы <data data-kind="computed" data-ref="naive_prefix">16,5 ГиБ</data>.</p>
+
+<p>Сервер vLLM ищет совпадения по блокам, на которые KV-кэш уже разделён (<a href="#s-6-5" data-secref="6.5">раздел 6.5</a>). В версии 0.36.0 блок по умолчанию содержит 64 токена.<a class="src" data-source="vllm-cache-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/cache.py</a> Для каждого полного блока сервер вычисляет хеш из трёх частей: хеша предыдущего блока, токенов самого блока и дополнительных ключей. К дополнительным ключам относятся идентификатор адаптера LoRA (low-rank adaptation, небольшая добавка к весам), хеши изображений и соль, о которой запрос может попросить отдельно.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a></p>
+
+<dl class="def">
+<dt>Хеш блока <span class="en">(block hash)</span></dt>
+<dd>Значение, по которому сервер находит блок. Оно включает хеш предыдущего блока и поэтому описывает все токены от начала запроса до конца этого блока.</dd>
+</dl>
+
+<p>Цепочка хешей сводит поиск префикса к последовательным обращениям к таблице. Сервер проверяет хеш первого блока, затем второго и останавливается на первом отсутствующем. Если два запроса различаются одним токеном, не совпадут блок с этим токеном и все блоки после него. Неполный последний блок в кэш не попадает, поэтому из общего начала массового рынка в 450 токенов используются семь блоков, то есть 448 токенов.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы хранить результат prefill">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">naive_prefix.py</span></figcaption>
+      <pre><code>"""Кэш по целому запросу: попадание бывает, только если запрос повторён дословно."""
+PER_TOKEN = 0.0613                    # мс на токен prefill, как в главе 6
+KIB_PER_TOKEN = 144                   # KV-кэш Qwen3 8B, глава 2
+COMPANY = 320                         # общие правила компании, токены
+
+# Допущение о нагрузке Orion: весь запрос и его начало, одинаковое у всех
+# запросов бизнес-единицы (правила компании, инструкции, описания инструментов).
+PROFILE = {"массовый рынок": (600, 450), "корпоративные клиенты": (1_500, 1_100),
+           "домашний интернет": (900, 650), "оптовые услуги": (2_500, 1_700),
+           "эксплуатация сети": (6_000, 1_800)}
+
+
+def piece(name: str, length: int) -&gt; tuple[str, ...]:
+    """Фрагмент запроса: одинаковое имя означает одинаковые токены."""
+    return tuple(f"{name}/{i}" for i in range(length))
+
+
+def prompt(unit: str, question: str) -&gt; tuple[str, ...]:
+    total, shared = PROFILE[unit]
+    return piece("компания", COMPANY) + piece(unit, shared - COMPANY) + piece(f"{unit}, {question}", total - shared)
+
+
+class WholePromptCache:
+    def __init__(self) -&gt; None:
+        self.entries: dict[tuple[str, ...], str] = {}
+
+    def cached_tokens(self, tokens: tuple[str, ...]) -&gt; int:
+        if tokens in self.entries:
+            return len(tokens)
+        self.entries[tokens] = "KV-кэш всего запроса"
+        return 0
+
+
+if __name__ == "__main__":
+    for unit, (total, shared) in PROFILE.items():
+        print(f"{unit}: запрос {total:,}, общее начало {shared:,}, своё {total - shared:,}, "
+              f"повторяется {shared / total:.0%}, prefill {total * PER_TOKEN:.1f} мс, "
+              f"из них повтор {shared * PER_TOKEN:.1f} мс")
+    cache = WholePromptCache()
+    requests = [prompt(unit, f"вопрос {i}") for i in range(20) for unit in PROFILE]
+    hits = sum(cache.cached_tokens(tokens) for tokens in requests)
+    tokens = sum(map(len, requests))
+    repeated = 20 * sum(shared for _, shared in PROFILE.values())
+    distinct = len({token for request in requests for token in request})
+    print(f"{len(requests)} запросов, {tokens:,} токенов: попадания {hits / tokens:.0%}, "
+          f"общие начала {repeated / tokens:.1%}")
+    print(f"prefill {tokens * PER_TOKEN / 1_000:.1f} с, повторная часть {repeated * PER_TOKEN / 1_000:.1f} с, "
+          f"на один запрос {repeated * PER_TOKEN / len(requests):.0f} мс из {tokens * PER_TOKEN / len(requests):.0f} мс")
+    print(f"записи занимают {tokens * KIB_PER_TOKEN / 2**20:.1f} ГиБ, "
+          f"без повторов хватило бы {distinct * KIB_PER_TOKEN / 2**20:.1f} ГиБ")
+    print(f"дословный повтор запроса: {cache.cached_tokens(requests[0])} токенов из кэша")
+    assert hits == 0 and cache.cached_tokens(requests[0]) == 600</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="if tokens in self.entries">строка 28</span><p>Ключом служит весь запрос. Другой вопрос в конце даёт другой ключ, и найденных токенов нет.</p></div>
+        <div><span class="at" data-anchor="distinct = len(">строка 44</span><p>Число разных токенов показывает, сколько места заняли бы записи, если хранить общие начала один раз.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="24">
+      <figcaption><span class="file">block_hash_cache.py</span></figcaption>
+      <pre><code>"""Кэш префиксов на блоках: цепочка хешей, счётчики ссылок, удаление давно не нужных блоков."""
+import hashlib
+import random
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+
+BLOCK = 64                            # токены, размер блока vLLM 0.36.0 по умолчанию
+CAPACITY = 1_341                      # блоки кэша на L4, глава 6
+PER_TOKEN = 0.0613                    # мс на токен prefill, глава 6
+type Tokens = list[str]
+
+
+@dataclass
+class Block:
+    digest: bytes | None = None       # None: блок неполный, искать его нельзя
+    refs: int = 0
+
+
+class BlockCache:
+    def __init__(self, capacity: int = CAPACITY) -&gt; None:
+        self.blocks = [Block() for _ in range(capacity)]
+        self.by_hash: dict[bytes, int] = {}
+        self.free = OrderedDict.fromkeys(range(capacity))      # голова очереди удаляется первой
+
+    @staticmethod
+    def chain(tokens: Tokens, salt: str) -&gt; list[bytes]:
+        """Хеш блока зависит от хеша предыдущего блока, поэтому описывает весь префикс."""
+        parent, hashes = b"", []
+        for start in range(0, len(tokens) - BLOCK + 1, BLOCK):
+            extra = salt if start == 0 else ""
+            parent = hashlib.sha256(repr((parent, tokens[start:start + BLOCK], extra)).encode()).digest()
+            hashes.append(parent)
+        return hashes
+
+    def allocate(self, prompt: Tokens, answer: int, salt: str = "") -&gt; tuple[list[int], int] | None:
+        """Блоки последовательности и число токенов запроса, взятых из кэша."""
+        tokens = prompt + [f"{prompt[-1]}, ответ/{i}" for i in range(answer)]
+        hashes = self.chain(tokens, salt)
+        hit: list[int] = []
+        for digest in hashes[:(len(prompt) - 1) // BLOCK]:     # последний токен вычисляется всегда
+            if digest not in self.by_hash:
+                break
+            hit.append(self.by_hash[digest])
+        new = -(-len(tokens) // BLOCK) - len(hit)
+        if new &gt; len(self.free) - sum(self.blocks[i].refs == 0 for i in hit):
+            return None
+        for i in hit:
+            self.blocks[i].refs += 1
+            self.free.pop(i, None)                             # блок снова занят, удалять его нельзя
+        held = list(hit)
+        for key in [*hashes, None][len(hit):][:new]:
+            i, _ = self.free.popitem(last=False)
+            if (old := self.blocks[i].digest) is not None and self.by_hash.get(old) == i:
+                del self.by_hash[old]                          # удаление блока из кэша
+            self.blocks[i] = Block(key, refs=1)
+            if key is not None:
+                self.by_hash.setdefault(key, i)
+            held.append(i)
+        return held, len(hit) * BLOCK
+
+    def release(self, held: list[int]) -&gt; None:
+        for i in reversed(held):                               # конец префикса станет в очередь раньше начала
+            self.blocks[i].refs -= 1
+            if self.blocks[i].refs == 0:
+                self.free[i] = None
+                if self.blocks[i].digest is None:
+                    self.free.move_to_end(i, last=False)       # искать нечего, удалить первым
+
+
+@dataclass
+class Request:
+    prompt: Tokens
+    answer: int
+    salt: str = ""
+
+
+def hit_rate(requests: list[Request], capacity: int = CAPACITY, replicas: int = 1, running: int = 8) -&gt; float:
+    """Доля токенов запросов, взятых из кэша; каждая реплика держит `running` последовательностей."""
+    rng = random.Random(7)
+    copies = [(BlockCache(capacity), deque[list[int]]()) for _ in range(replicas)]
+    cached = 0
+    for r in requests:
+        cache, active = rng.choice(copies)
+        if len(active) == running:
+            cache.release(active.popleft())
+        while (got := cache.allocate(r.prompt, r.answer, r.salt)) is None:
+            cache.release(active.popleft())
+        active.append(got[0])
+        cached += got[1]
+    return cached / sum(len(r.prompt) for r in requests)
+
+
+def piece(name: str, length: int) -&gt; Tokens:
+    return [f"{name}/{i}" for i in range(length)]
+
+
+# Допущение о нагрузке Orion, как в naive_prefix: весь запрос, общее начало, ответ.
+COMPANY = 320
+PROFILE = {"массовый рынок": (600, 450, 80), "корпоративные клиенты": (1_500, 1_100, 250),
+           "домашний интернет": (900, 650, 120), "оптовые услуги": (2_500, 1_700, 400),
+           "эксплуатация сети": (6_000, 1_800, 300)}
+
+
+def questions(count: int = 400, first: str = "", shuffle: bool = False, salt: str = "") -&gt; list[Request]:
+    """Отдельные вопросы: правила компании, инструкции, четыре инструмента, своя часть."""
+    rng, result = random.Random(1), []
+    for n in range(count):
+        unit = list(PROFILE)[n % 5]
+        total, shared, answer = PROFILE[unit]
+        user = f"{unit}, сотрудник {rng.randrange(20)}"
+        opening = {"": [], "время": piece(f"время {n}", 16), "имя": piece(user, 16)}[first]
+        tool = (shared - COMPANY) // 8                         # инструменты занимают половину инструкций
+        order = rng.sample(range(4), 4) if shuffle else range(4)
+        tools = [token for k in order for token in piece(f"{unit}, инструмент {k}", tool)]
+        prompt = (opening + piece("компания", COMPANY) + piece(unit, shared - COMPANY - 4 * tool) + tools
+                  + piece(f"вопрос {n}", total - shared))
+        result.append(Request(prompt, answer, {"": "", "единица": unit, "сотрудник": user}[salt]))
+    return result
+
+
+def dialogues(count: int, turns: int = 10, limit: int = 10**6, keep: float = 1.0) -&gt; list[Request]:
+    """Диалоги корпоративных клиентов по очереди; при превышении предела старые вопросы с ответами отбрасываются."""
+    total, shared, answer = PROFILE["корпоративные клиенты"]
+    history: list[list[Tokens]] = [[] for _ in range(count)]
+    result = []
+    for turn in range(turns):
+        for d, past in enumerate(history):
+            question = piece(f"диалог {d}, вопрос {turn}", total - shared)
+            size = shared + sum(map(len, past)) + len(question)
+            if size &gt; limit:
+                while past and shared + sum(map(len, past)) + len(question) &gt; keep * limit:
+                    past.pop(0)
+            prompt = piece("инструкции", shared) + [t for p in past for t in p] + question
+            result.append(Request(prompt, answer))
+            past.append(question + [f"{question[-1]}, ответ/{i}" for i in range(answer)])
+    return result
+
+
+def report(title: str, load: list[Request], capacity: int = CAPACITY, replicas: int = 1) -&gt; float:
+    rate = hit_rate(load, capacity, replicas)
+    prefill = sum(len(r.prompt) for r in load) * (1 - rate) / len(load)
+    print(f"{title}: попадания {rate:.1%}, prefill на запрос {prefill:,.0f} токенов, {prefill * PER_TOKEN:.0f} мс")
+    return rate
+
+
+if __name__ == "__main__":
+    print(f"один блок: {BLOCK * PER_TOKEN:.1f} мс prefill, правила компании: {COMPANY // BLOCK} блоков")
+    base = report("отдельные вопросы", questions())
+    clock = report("  время запроса первой строкой", questions(first="время"))
+    report("  имя сотрудника первой строкой", questions(first="имя"))
+    report("  инструменты в случайном порядке", questions(shuffle=True))
+    report("  соль на бизнес-единицу", questions(salt="единица"))
+    report("  соль на сотрудника", questions(salt="сотрудник"))
+    report("  четыре реплики, случайный выбор", questions(), replicas=4)
+    for count in (8, 16, 32, 64):
+        load = dialogues(count)
+        need = len({digest for r in load for digest in BlockCache.chain(r.prompt, "")})
+        print(f"диалогов {count}, нужно блоков {need:,} из {CAPACITY:,}")
+        small = report("  память L4", load)
+        large = report("  память в десять раз больше", load, 10 * CAPACITY)
+    report("8 диалогов, четыре реплики, случайный выбор", dialogues(8), replicas=4)
+    for title, limit, keep in (("без предела", 10**6, 1.0), ("предел 4,096, по одному вопросу", 4_096, 1.0),
+                               ("предел 4,096, сразу до половины", 4_096, 0.5)):
+        report(f"8 диалогов по 20 вопросов, {title}", dialogues(8, 20, limit, keep), 10 * CAPACITY)
+    assert clock == 0 and base &gt; 0.48 and small &lt; large / 3</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="extra = salt if start == 0">строка 30</span><p>Соль входит только в хеш первого блока. Через цепочку она меняет хеши всех следующих блоков.</p></div>
+        <div><span class="at" data-anchor="(len(prompt) - 1) // BLOCK">строка 40</span><p>Последний токен запроса вычисляется всегда, поэтому запрос ровно из 640 токенов берёт из кэша не больше девяти блоков.</p></div>
+        <div><span class="at" data-anchor="self.free.pop(i, None)">строка 49</span><p>Блок без ссылок остаётся в очереди свободных и сохраняет содержимое. При попадании он покидает очередь.</p></div>
+        <div><span class="at" data-anchor="for i in reversed(held)">строка 62</span><p>Блоки освобождаются с конца. Конец длинного префикса удаляется раньше начала, которое нужно большему числу запросов.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Оба кэша хранят одни и те же ключи и значения и отличаются тем, что они считают единицей поиска. Первый кэш сравнивает запросы целиком, а второй сравнивает их блоками от начала. Поэтому второй кэш находит общую часть у запросов с разными концами и хранит её один раз. За это он платит вычислением хешей и потерей неполного блока. Если запросы повторяются дословно, оба кэша избавляют сервер почти от всего prefill.</p>
+  </div>
+</div>
+
+<p>На 400 отдельных вопросах с тем же составом кэш на блоках даёт <data data-kind="computed" data-ref="block_hash_cache">48,5 %</data> попаданий. Общие начала составляют <data data-kind="computed" data-ref="naive_prefix">49,6 %</data> токенов, а разницу образуют неполные блоки и первое вычисление каждого начала. Средний prefill запроса сокращается со <data data-kind="computed" data-ref="naive_prefix">141 мс</data> до <data data-kind="computed" data-ref="block_hash_cache">73 мс</data>.</p>
+
+<p>Один блок может принадлежать нескольким последовательностям сразу. Сервер ведёт для него счётчик ссылок (reference count), который увеличивается при каждом попадании и уменьшается, когда последовательность закончена. Блок с нулевым счётчиком переходит в конец очереди свободных блоков, но его содержимое и хеш остаются на месте. Если новый запрос найдёт этот блок по хешу, сервер вернёт его из очереди и ничего не вычислит.<a class="src" data-source="vllm-block-pool" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/block_pool.py" target="_blank" rel="noreferrer">vLLM 0.36.0, block_pool.py</a></p>
+
+<p>Удаление блока из кэша (eviction) происходит, когда нужен свободный блок. Сервер берёт его из начала очереди, где стоят блоки, которые дольше всего не использовались. Такой порядок называется LRU (least recently used, давно не использованный удаляется первым). Блоки одной последовательности ставятся в очередь с конца, поэтому последний блок префикса удаляется раньше первого.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a> Удаление касается только блоков без ссылок. Когда таких блоков нет, сервер вытесняет последовательность, как описано в <a href="#s-6-6" data-secref="6.6">разделе 6.6</a>.</p>
+
+<p>Последний токен запроса сервер вычисляет даже при полном совпадении. Первый токен ответа выбирается по выходу модели для последнего токена запроса, а кэш этого выхода не содержит. Попадание поэтому ограничено длиной запроса минус один токен. Когда запрос целиком состоит из сохранённых блоков, vLLM вычисляет заново весь последний блок.<a class="src" data-source="vllm-kv-manager" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_manager.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_manager.py</a></p>
+
+<p>Кэш префиксов в vLLM 0.36.0 включён по умолчанию, ему соответствует параметр <code>--enable-prefix-caching</code>.<a class="src" data-source="vllm-cache-config" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/cache.py</a> Функцию хеширования задаёт <code>--prefix-caching-hash-algo</code>. По умолчанию это sha256. Вариант xxhash не является криптографическим. Документация предупреждает, что у него хеши разных блоков могут совпасть и на сервере с несколькими арендаторами это раскроет чужие данные.<a class="src" data-source="vllm-prefix-design" href="https://docs.vllm.ai/en/v0.36.0/design/prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Prefix Caching</a> На общем сервере оставляют sha256.</p>
+
+<p>Долю попаданий вычисляют по двум счётчикам. Прирост <code>vllm:prefix_cache_hits_total</code> за интервал делят на прирост <code>vllm:prefix_cache_queries_total</code>, причём оба счётчика измеряются в токенах. Чтобы увидеть попадание одного запроса, сервер запускают с параметром <code>--enable-prompt-tokens-details</code>. Тогда поле <code>usage.prompt_tokens_details.cached_tokens</code> в ответе содержит число токенов, взятых из кэша.<a class="src" data-source="vllm-prefix-guide" href="https://docs.vllm.ai/en/v0.36.0/features/automatic_prefix_caching/" target="_blank" rel="noreferrer">vLLM 0.36.0, Automatic Prefix Caching</a></p>
+
+<div class="warn"><b>Типичная ошибка</b>Судить о месте для префиксов по метрике <code>vllm:kv_cache_usage_perc</code>. Сохранённые блоки без ссылок она считает свободными, поэтому низкое значение не означает, что префиксы помещаются в память. О нехватке места говорит доля попаданий, которая падает с ростом числа одновременных диалогов.</div>
+
+<h3 id="s-7-3"><span class="num">7.3</span>Дерево префиксов</h3>
+
+<p>Сервер SGLang хранит те же префиксы в дереве. Метод называется RadixAttention, и его авторы описали дерево как кэш, в котором путь от корня до узла соответствует началу запроса.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> Запросы с общим началом проходят по одному пути и расходятся там, где появляется первый различный токен.</p>
+
+<dl class="def">
+<dt>Дерево префиксов <span class="en">(radix tree)</span></dt>
+<dd>Дерево, в котором каждому узлу соответствует фрагмент из одного или многих токенов. Общее начало нескольких запросов хранится в одном узле.</dd>
+</dl>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="radix_tree">
+<svg viewBox="0 0 880 372" role="img" aria-label="Четыре запроса в двух видах кэша: слева каждый запрос разрезан на блоки по 64 токена, и общие первые блоки взяты из кэша, справа те же запросы сложены в дерево, где правила компании и инструкции двух бизнес-единиц хранятся один раз" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Блоки по 64 токена</text>
+  <text x="455" y="24" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">Дерево, длина ребра в токенах</text>
+  <path d="M428 12V344" fill="none" stroke="var(--line)" stroke-width="1.3"/>
+  <text x="20" y="56" font-family="Inter,sans-serif" font-size="11" fill="currentColor">A: массовый рынок, 600, из кэша 0</text>
+  <rect x="20" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="36" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="52" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="68" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="84" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="100" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="116" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="132" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="64" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="124" font-family="Inter,sans-serif" font-size="11" fill="currentColor">B: массовый рынок, 600, из кэша 448</text>
+  <rect x="20" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="116" y="132" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="132" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="132" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="192" font-family="Inter,sans-serif" font-size="11" fill="currentColor">C: корпоративные клиенты, 1 500, из кэша 320</text>
+  <rect x="20" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="200" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="116" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="132" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="148" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="164" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="180" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="196" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="212" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="228" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="244" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="260" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="276" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="292" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="308" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="324" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="340" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="356" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="372" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="388" y="200" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="20" y="260" font-family="Inter,sans-serif" font-size="11" fill="currentColor">D: корпоративные клиенты, 1 500, из кэша 1 088</text>
+  <rect x="20" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="36" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="52" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="68" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="84" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="100" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="116" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="132" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="148" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="164" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="180" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="196" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="212" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="228" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="244" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="260" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="276" y="268" width="13" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="292" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="308" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="324" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="340" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="356" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="372" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <rect x="388" y="268" width="13" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <rect x="455" y="170" width="80" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="555" y="96" width="32.5" height="24" fill="var(--sD)" opacity=".85"/>
+  <rect x="555" y="236" width="195" height="24" fill="var(--sD)" opacity=".85"/>
+  <path d="M535 182H545V108H555" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <path d="M545 182V248H555" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <rect x="607.5" y="56" width="37.5" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M587.5 108H597.5V68H607.5" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="607.5" y="50" font-family="Inter,sans-serif" font-size="11" fill="currentColor">A, 150</text>
+  <rect x="607.5" y="136" width="37.5" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M587.5 108H597.5V148H607.5" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="607.5" y="130" font-family="Inter,sans-serif" font-size="11" fill="currentColor">B, 150</text>
+  <rect x="770" y="196" width="100" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M750 248H760V208H770" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="770" y="190" font-family="Inter,sans-serif" font-size="11" fill="currentColor">C, 400</text>
+  <rect x="770" y="276" width="100" height="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M750 248H760V288H770" fill="none" stroke="var(--line-strong)" stroke-width="1.4"/>
+  <text x="770" y="270" font-family="Inter,sans-serif" font-size="11" fill="currentColor">D, 400</text>
+  <text x="455" y="209" font-family="Inter,sans-serif" font-size="11" fill="currentColor">правила</text>
+  <text x="455" y="223" font-family="Inter,sans-serif" font-size="11" fill="currentColor">компании, 320</text>
+  <text x="591.5" y="89" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="currentColor">массовый рынок, 130</text>
+  <text x="555" y="229" font-family="Inter,sans-serif" font-size="11" fill="currentColor">корпоративные клиенты, 780</text>
+  <text x="20" y="330" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Из кэша взято 1 856 токенов из 4 200</text>
+  <text x="455" y="330" font-family="Inter,sans-serif" font-size="12" fill="currentColor">Из кэша взято 1 870 токенов из 4 200</text>
+  <rect x="20" y="350" width="13" height="13" fill="var(--sD)" opacity=".85"/>
+  <text x="40" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">взято из кэша или общее</text>
+  <rect x="220" y="350" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="240" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">вычислено для этого запроса</text>
+  <rect x="440" y="350" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="460" y="361" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">неполный блок, повторно не используется</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Четыре запроса приходят в порядке A, B, C, D. Слева каждая клетка обозначает блок из 64 токенов. Справа длина прямоугольника пропорциональна числу токенов, а закрашенные узлы принадлежат нескольким запросам. Запрос C использует только правила компании, запрос D использует ещё и инструкции своей бизнес-единицы.</figcaption>
+</figure>
+
+<p>Дерево находит немного больше токенов, чем таблица хешей, потому что граница совпадения может пройти между любыми двумя токенами. В примере оно даёт 1 870 токенов из 4 200, а блоки по 64 токена дают 1 856. Разница в 14 токенов невелика, поскольку общие начала длиннее блока. Чем короче общее начало, тем заметнее потеря на неполном блоке.</p>
+
+<p>Поиск идёт от корня. Сервер выбирает дочерний узел по первым токенам остатка и сравнивает фрагмент узла с запросом. Если совпадение закончилось внутри фрагмента, узел делится на два. Общее начало становится родителем, а остаток его потомком.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> Так запрос B отделил инструкции массового рынка от вопроса A, хотя до этого они хранились одним узлом.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">radix_tree.py</span></figcaption>
+  <pre><code>"""Дерево префиксов: ребро хранит несколько токенов, узлы делятся, удаляются только листья."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from itertools import count
+
+BLOCK = 64                            # для сравнения с кэшем на блоках
+type Tokens = list[str]
+
+
+@dataclass
+class Node:
+    tokens: Tokens                    # фрагмент между родителем и этим узлом
+    parent: Node | None = None
+    children: dict[str, Node] = field(default_factory=dict)    # ключ: первый токен фрагмента
+    refs: int = 0                     # сколько работающих последовательностей держат узел
+    used: int = 0                     # когда узел понадобился в последний раз
+
+
+def common(a: Tokens, b: Tokens) -&gt; int:
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+class RadixTree:
+    def __init__(self, capacity: int) -&gt; None:
+        self.root, self.capacity, self.size, self.clock = Node([]), capacity, 0, count(1)
+
+    def match(self, tokens: Tokens) -&gt; tuple[Node, int]:
+        """Самый глубокий узел общего префикса; совпадение внутри ребра делит узел."""
+        node, done, now = self.root, 0, next(self.clock)
+        while done &lt; len(tokens) and (child := node.children.get(tokens[done])):
+            length = common(child.tokens, tokens[done:])
+            if length &lt; len(child.tokens):
+                child = self.split(child, length)
+            child.used, node, done = now, child, done + length
+        return node, done
+
+    def split(self, node: Node, length: int) -&gt; Node:
+        """Общее начало становится новым родителем, остаток остаётся в старом узле."""
+        assert node.parent is not None
+        top = Node(node.tokens[:length], node.parent, refs=node.refs, used=node.used)
+        node.parent.children[top.tokens[0]] = top
+        node.tokens, node.parent = node.tokens[length:], top
+        top.children[node.tokens[0]] = node
+        return top
+
+    def insert(self, tokens: Tokens) -&gt; int:
+        """Добавляет недостающий остаток и возвращает число найденных токенов."""
+        node, done = self.match(tokens[:-1])                   # последний токен вычисляется всегда
+        self.hold(node, +1)
+        self.evict(len(tokens) - done)
+        self.hold(node, -1)
+        rest = tokens[done:]
+        if rest[0] in node.children:                           # найден весь запрос, кроме последнего токена
+            return done
+        node.children[rest[0]] = Node(rest, node, used=next(self.clock))
+        self.size += len(rest)
+        return done
+
+    def hold(self, node: Node | None, change: int) -&gt; None:
+        while node is not None:
+            node.refs, node = node.refs + change, node.parent
+
+    def nodes(self) -&gt; list[Node]:
+        found = [self.root]
+        for node in found:
+            found.extend(node.children.values())
+        return found[1:]
+
+    def evict(self, need: int) -&gt; None:
+        while self.size + need &gt; self.capacity:
+            leaves = [n for n in self.nodes() if not n.children and n.refs == 0]
+            victim = min(leaves, key=lambda n: n.used)
+            assert victim.parent is not None
+            del victim.parent.children[victim.tokens[0]]       # опустевший родитель сам станет листом
+            self.size -= len(victim.tokens)
+
+
+def piece(name: str, length: int) -&gt; Tokens:
+    return [f"{name}/{i}" for i in range(length)]
+
+
+def run(requests: list[Tokens], capacity: int, longest_first: bool = False) -&gt; float:
+    """Доля попаданий, если запросы стоят в очереди и выполняются по одному."""
+    tree, queue, cached = RadixTree(capacity), list(requests), 0
+    while queue:
+        if longest_first:                                      # сначала самый длинный готовый префикс
+            queue.sort(key=lambda r: -tree.match(r)[1])
+        cached += tree.insert(queue.pop(0))
+    return cached / sum(map(len, requests))
+
+
+if __name__ == "__main__":
+    company = piece("компания", 320)
+    consumer, enterprise = company + piece("массовый рынок", 130), company + piece("корпоративные", 780)
+    four = {"A": consumer + piece("A", 150), "B": consumer + piece("B", 150),
+            "C": enterprise + piece("C", 400), "D": enterprise + piece("D", 400)}
+    tree = RadixTree(100_000)
+    found = {name: tree.insert(tokens) for name, tokens in four.items()}
+    blocks = {name: n // BLOCK * BLOCK for name, n in found.items()}
+    print(f"всего токенов {sum(map(len, four.values())):,}")
+    print("дерево нашло", found, "всего", f"{sum(found.values()):,}")
+    print("блоки нашли", blocks, "всего", f"{sum(blocks.values()):,}")
+    print("узлы дерева", [len(n.tokens) for n in tree.nodes()], "токенов в памяти", f"{tree.size:,}")
+
+    # Допущение: 12 аварий, по 4 вопроса инженеров к журналу каждой, вопросы пришли вперемешку.
+    rules = piece("эксплуатация сети", 1_800)
+    incidents = [rules + piece(f"журнал {k}", 4_100) + piece(f"авария {k}, вопрос {q}", 100)
+                 for q in range(4) for k in range(12)]
+    working_set = 1_800 + 12 * 4_100 + 48 * 100
+    print(f"48 вопросов о 12 авариях, без повторов {working_set:,} токенов")
+    for capacity in (24_000, 85_824):
+        fcfs, lpm = run(incidents, capacity), run(incidents, capacity, longest_first=True)
+        print(f"память {capacity:,}: по поступлению {fcfs:.1%}, сначала длинный префикс {lpm:.1%}")
+
+    print("упражнение: вопрос 64 токена; промах обрабатывает префикс и вопрос, попадание только вопрос")
+    for prefix in (512, 1_024, 2_048, 4_096, 8_192):
+        print(f"  префикс {prefix:,}: промах {prefix + 64:,}, попадание 64, отношение {(prefix + 64) / 64:.0f}")
+    assert found == {"A": 0, "B": 450, "C": 320, "D": 1_100}</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="child = self.split(child, length)">строка 34</span><p>Совпадение закончилось внутри фрагмента, поэтому узел делится по этой границе.</p></div>
+    <div><span class="at" data-anchor="top = Node(node.tokens[:length]">строка 41</span><p>Новый родитель получает счётчик ссылок старого узла. Последовательность, которая держит остаток, держит и общее начало.</p></div>
+    <div><span class="at" data-anchor="leaves = [n for n in self.nodes()">строка 72</span><p>Кандидатами на удаление служат листья без ссылок. Узел с потомками удалить нельзя, иначе их префикс прервётся.</p></div>
+    <div><span class="at" data-anchor="queue.sort(key=lambda r">строка 88</span><p>Порядок пересматривается перед каждым запросом, потому что содержимое дерева изменилось.</p></div>
+  </div>
+</figure>
+
+<p>Из дерева удаляются только листья. Когда память заканчивается, сервер выбирает лист без ссылок, который дольше всего не использовался, а его родитель после потери последнего потомка сам становится листом.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> Общие начала поэтому сохраняются дольше, чем вопросы отдельных запросов. Обратный порядок освобождения блоков в vLLM приводит к тому же результату.</p>
+
+<p>Порядок очереди тоже влияет на долю попаданий. Допустим, инженеры задали 48 вопросов о 12 авариях, по четыре вопроса к журналу каждой, и вопросы пришли вперемешку. Под кэш свободно 24 000 токенов, а без повторов все запросы занимают 55 800. При обслуживании по поступлению журнал удаляется раньше, чем приходит следующий вопрос о нём, и доля попаданий равна <data data-kind="computed" data-ref="radix_tree">29,4 %</data>. Если первым выбирать запрос с самым длинным сохранённым префиксом, вопросы об одной аварии идут подряд, и доля растёт до <data data-kind="computed" data-ref="radix_tree">80,6 %</data>. Когда вся память L4 отдана под кэш, оба порядка дают одинаковый результат.</p>
+
+<p>В SGLang такой порядок называется lpm (longest prefix match) и включается параметром <code>--schedule-policy lpm</code>. По умолчанию действует fcfs (first come, first served, обслуживание в порядке поступления).<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a> Очередь длиннее 128 запросов сервер не сортирует целиком. Он упорядочивает группу из первых 64 запросов, а если оценка не обещает выигрыша, обслуживает очередь по поступлению.<a class="src" data-source="sglang-policy" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/schedule_policies/bounded_lpm.py" target="_blank" rel="noreferrer">SGLang 1.0.1, bounded_lpm.py</a> Авторы метода отмечают, что при порядке по длине префикса запрос без совпадений может ждать неограниченно долго.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> Политику lpm поэтому выбирают для пакетной обработки, а для диалога её сначала проверяют по худшему TTFT.</p>
+
+<p>Сервер llama.cpp сборки b13793 устроен иначе. Он сравнивает запрос с содержимым каждого свободного слота и выбирает слот, у которого общее начало покрывает наибольшую долю запроса. Эта доля должна превышать порог <code>--slot-prompt-similarity</code>, равный 0,10. Иначе запрос получает пустой слот, а если пустых слотов нет — свободный слот, который дольше всего не использовался.<a class="src" data-source="llama-slot-sched" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/server-slot-sched.cpp" target="_blank" rel="noreferrer">llama.cpp b13793, server-slot-sched.cpp</a> Если запрос вытеснил бы другой диалог или большую часть содержимого слота, сервер сначала сохраняет прежнее содержимое в памяти узла. Параметр <code>--cache-ram</code> по умолчанию ограничивает этот объём величиной 8 192 МиБ.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>В таблице сведены единица поиска и порядок удаления в трёх серверах.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Сервер</th><th>Единица</th><th>Удаляется первым</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM 0.36.0</th><td>блок, 64 токена</td><td>блок без ссылок, который дольше всего не использовался</td></tr>
+<tr><th scope="row">SGLang 1.0.1</th><td>страница, 1 токен</td><td>лист дерева без ссылок, который дольше всего не использовался</td></tr>
+<tr><th scope="row">llama.cpp b13793</th><td>токен внутри слота</td><td>самая старая запись в памяти узла</td></tr>
+</tbody></table></div>
+
+<p>На практике попадания дают системные промпты и история диалога. За месяц работы в Chatbot Arena авторы SGLang наблюдали <data data-kind="cited" data-ref="sglang-paper">52,4 %</data> попаданий для одной модели и <data data-kind="cited" data-ref="sglang-paper">74,1 %</data> для другой, у которой задержка первого токена уменьшилась в среднем в <data data-kind="cited" data-ref="sglang-paper">1,7 раза</data>.<a class="src" data-source="sglang-paper" href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noreferrer">Zheng et al., SGLang, NeurIPS 2024</a> Эти значения относятся к публичному чату, а для Orion долю попаданий измеряют на собственных запросах.</p>
+
+<h3 id="s-7-4"><span class="num">7.4</span>Что снижает долю попаданий</h3>
+
+<p>Доля попаданий зависит прежде всего от того, как приложение составляет запрос. После любого изменения в начале запроса перестаёт совпадать всё, что стоит за этим изменением. Мы повторили расчёт с 400 вопросами и каждый раз меняли одно условие. В таблице указаны доля попаданий и средний prefill одного запроса.</p>
+
+<div class="tw" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Условие</th><th>Попадания</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">одинаковое начало</th><td>48,5 %</td><td>73 мс</td></tr>
+<tr><th scope="row">время запроса в первой строке</th><td>0,0 %</td><td>142 мс</td></tr>
+<tr><th scope="row">имя сотрудника в первой строке</th><td>15,4 %</td><td>120 мс</td></tr>
+<tr><th scope="row">инструменты в случайном порядке</th><td>40,3 %</td><td>84 мс</td></tr>
+<tr><th scope="row">четыре реплики, случайный выбор</th><td>47,1 %</td><td>75 мс</td></tr>
+</tbody></table></div>
+
+<p>Точное время в первой строке полностью отключает повторное использование, потому что первый блок каждого запроса уникален. Дата без времени меняется раз в сутки и требует одного повторного вычисления начала в день. Имя сотрудника оставляет попадания только между запросами одного человека. В расчёте у каждой бизнес-единицы 20 сотрудников.</p>
+
+<p>Случайный порядок инструментов сохраняет попадания до первого переставленного описания. Такой порядок возникает, когда приложение собирает список из множества или из ответов нескольких служб. То же происходит, если меняется порядок ключей в JSON. Описания инструментов поэтому сортируют и записывают в строку одним и тем же способом.</p>
+
+<p>Шаблон диалога (chat template) определяет, где окажется каждая часть запроса. Шаблон Qwen3 8B ставит описания инструментов после текста системного сообщения, внутри того же блока. Поэтому время в системном сообщении мешает повторно использовать и кэш описаний инструментов. Тот же шаблон удаляет рассуждения модели из всех ответов, предшествующих последнему вопросу пользователя.<a class="src" data-source="qwen3-chat-template" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json" target="_blank" rel="noreferrer">Qwen3 8B, tokenizer_config.json</a> Кэш ответа с рассуждениями в следующем запросе совпадёт только до их начала, и ответ придётся обработать снова.</p>
+
+<p>Правило порядка следует из устройства кэша. Части запроса располагают от самых постоянных к самым изменчивым:</p>
+
+<ol>
+<li>правила компании, общие для всех;</li>
+<li>инструкции бизнес-единицы;</li>
+<li>описания инструментов в постоянном порядке;</li>
+<li>документы, к которым относится весь диалог;</li>
+<li>история диалога, которая только дополняется в конце;</li>
+<li>время, имя пользователя и новый вопрос.</li>
+</ol>
+
+<p>История диалога помогает кэшу, пока её начало не меняется. Каждый новый запрос содержит предыдущий запрос и ответ, поэтому заново вычисляется только последний вопрос. Когда история превышает отведённый предел, приложения часто отбрасывают самый старый вопрос с ответом. После этого на каждом шаге диалога сдвигается всё, что стоит за системным промптом. В журналах одной компании такое обрезание снизило долю попаданий примерно с <data data-kind="cited" data-ref="lmcache-paper">85 %</data> до <data data-kind="cited" data-ref="lmcache-paper">45 %</data>.<a class="src" data-source="lmcache-paper" href="https://arxiv.org/abs/2510.09665" target="_blank" rel="noreferrer">LMCache, 2025</a></p>
+
+<p>Обрезать историю лучше редко и сразу большими частями. В расчёте восемь диалогов по 20 вопросов корпоративных клиентов обрабатываются с пределом 4 096 токенов, а памяти достаточно для всех. Если удалять по одному вопросу, доля попаданий равна <data data-kind="computed" data-ref="block_hash_cache">39,1 %</data>, и запрос требует <data data-kind="computed" data-ref="block_hash_cache">121 мс</data> prefill. Если при превышении предела сокращать запрос сразу до половины, она равна <data data-kind="computed" data-ref="block_hash_cache">82,5 %</data>, а prefill занимает <data data-kind="computed" data-ref="block_hash_cache">27 мс</data>. Взамен модель видит в среднем более короткую историю. Без предела попаданий ещё больше, <data data-kind="computed" data-ref="block_hash_cache">94,3 %</data>, но запрос растёт с каждым вопросом.</p>
+
+<p>Кэш теряет пользу и тогда, когда рабочий набор не помещается в память. Рабочим набором (working set) называются все блоки, которые понадобятся снова. На L4 под кэш остаётся 1 341 блок (<a href="#s-6-5" data-secref="6.5">раздел 6.5</a>). В таблице диалоги корпоративных клиентов по десять вопросов обслуживаются по очереди. В столбцах указаны число одновременных диалогов, размер рабочего набора в блоках, доля попаданий и средний prefill запроса.</p>
+
+<div class="tw" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Диалоги</th><th>Блоки</th><th>Попадания</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">8</th><td>793</td><td>89,9 %</td><td>27 мс</td></tr>
+<tr><th scope="row">16</th><td>1 569</td><td>70,0 %</td><td>81 мс</td></tr>
+<tr><th scope="row">32</th><td>3 121</td><td>34,3 %</td><td>178 мс</td></tr>
+<tr><th scope="row">64</th><td>6 225</td><td>26,2 %</td><td>200 мс</td></tr>
+</tbody></table></div>
+
+<p>При 64 диалогах история удаляется раньше, чем пользователь задаст следующий вопрос, и в кэше остаётся почти только общее начало. Если памяти в десять раз больше, доля попаданий при том же числе диалогов равна <data data-kind="computed" data-ref="block_hash_cache">90,2 %</data>. Недостающую память можно получить за пределами карты, как показано в <a href="#s-7-5" data-secref="7.5">разделе 7.5</a>.</p>
+
+<p>Несколько реплик сервера хранят отдельные кэши. Для коротких вопросов это почти безразлично, потому что общие начала пяти бизнес-единиц быстро появляются на каждой реплике. Для диалогов случайный выбор реплики обходится дорого. Доля попаданий восьми диалогов падает с <data data-kind="computed" data-ref="block_hash_cache">89,9 %</data> до <data data-kind="computed" data-ref="block_hash_cache">60,5 %</data> на четырёх репликах, поскольку последний ответ диалога есть только на одной из них. Выбор реплики по содержимому её кэша рассмотрен в <a href="#s-11-2" data-secref="11.2">разделе 11.2</a>.</p>
+
+<h3 id="s-7-5"><span class="num">7.5</span>Выгрузка кэша за пределы ускорителя</h3>
+
+<p>Блок, который удаляется из памяти карты, можно сохранить в другом месте и загрузить при следующем попадании. Память узла, локальный накопитель и память других узлов вмещают больше, чем карта, но передают данные медленнее. Рабочий набор 64 диалогов из предыдущего раздела занимает <data data-kind="computed" data-ref="offload_tiers">58,7 ГБ</data>. На карту L4 он не помещается, а в памяти сервера для него обычно есть место.</p>
+
+<dl class="def">
+<dt>Выгрузка кэша <span class="en">(offloading)</span></dt>
+<dd>Перенос блоков KV-кэша из памяти карты на более медленный уровень хранения, откуда их можно загрузить обратно.</dd>
+</dl>
+
+<p>Загрузка выгодна, когда она быстрее повторного вычисления. Токен занимает в кэше 147 456 байт (<a href="#ch-2" data-secref="2">глава 2</a>), а 1 000 токенов prefill на L4 требуют <data data-kind="computed" data-ref="ch-6/naive_static_batching">61,3 мс</data>. Разделив размер кэша на время его вычисления, получаем порог в <data data-kind="computed" data-ref="offload_tiers">2,4 ГБ/с</data>, или <data data-kind="computed" data-ref="offload_tiers">19 Гбит/с</data>. Если канал быстрее порога, префикс загружают, а если медленнее, префикс вычисляют заново. Длина префикса в этот порог не входит, так как оба времени ей пропорциональны.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="offload_tiers">
+<svg viewBox="0 0 880 330" role="img" aria-label="Время загрузки префикса из 4 096 токенов с каждого уровня хранения в одном масштабе с временем повторного вычисления: на L4 вычисление дольше загрузки из памяти узла, по сети 100 Гбит/с и с накопителя, на H200 NVL оно дольше только загрузки из памяти узла" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="69" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">память карты</text>
+  <text x="20" y="84" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">кэш уже на месте</text>
+  <path d="M260 60V82" fill="none" stroke="var(--sD)" stroke-width="1.8"/>
+  <text x="304.4" y="75" font-family="Inter,sans-serif" font-size="12" fill="currentColor">загрузка не нужна</text>
+  <text x="20" y="113" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">память узла</text>
+  <text x="20" y="128" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">32 ГБ/с</text>
+  <rect x="260" y="104" width="18.9" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="304.4" y="119" font-family="Inter,sans-serif" font-size="12" fill="currentColor">18,9 мс</text>
+  <text x="20" y="157" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">сеть 100 Гбит/с</text>
+  <text x="20" y="172" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">12,5 ГБ/с</text>
+  <rect x="260" y="148" width="48.3" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="316.3" y="163" font-family="Inter,sans-serif" font-size="12" fill="currentColor">48,3 мс</text>
+  <text x="20" y="201" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">локальный накопитель</text>
+  <text x="20" y="216" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">6,8 ГБ/с</text>
+  <rect x="260" y="192" width="88.8" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="356.8" y="207" font-family="Inter,sans-serif" font-size="12" fill="currentColor">88,8 мс</text>
+  <text x="20" y="245" font-family="Inter,sans-serif" font-size="12.5" font-weight="600" fill="currentColor">сеть 10 Гбит/с</text>
+  <text x="20" y="260" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1,25 ГБ/с</text>
+  <rect x="260" y="236" width="483.2" height="22" fill="var(--sD)" opacity=".85"/>
+  <text x="751.2" y="251" font-family="Inter,sans-serif" font-size="12" fill="currentColor">483,2 мс</text>
+  <path d="M296.4 22V272" fill="none" stroke="var(--sE)" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <text x="302.4" y="32" font-family="Inter,sans-serif" font-size="12" fill="currentColor">H200 NVL: вычислить, 36,4 мс</text>
+  <path d="M511.1 22V272" fill="none" stroke="var(--sE)" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <text x="517.1" y="32" font-family="Inter,sans-serif" font-size="12" fill="currentColor">L4: вычислить, 251,1 мс</text>
+  <path d="M260 272H780" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <path d="M260 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="260" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <path d="M360 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="360" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <path d="M460 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="460" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <path d="M560 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="560" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">300</text>
+  <path d="M660 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="660" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">400</text>
+  <path d="M760 272V278" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/>
+  <text x="760" y="294" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">500</text>
+  <text x="260" y="316" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">время загрузки префикса из 4 096 токенов, мс</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Время загрузки префикса из 4 096 токенов, то есть <data data-kind="computed" data-ref="offload_tiers">604 МБ</data>. Штриховые линии показывают, сколько длится повторное вычисление на двух картах. Загрузка выгодна, если полоса заканчивается левее линии. Скорость памяти узла указана для L4. У H200 NVL шина вдвое быстрее, и загрузка занимает <data data-kind="computed" data-ref="offload_tiers">9,4 мс</data>.</figcaption>
+</figure>
+
+<p>Скорости каналов взяты из характеристик оборудования. Для шины L4 NVIDIA указывает <data data-kind="cited" data-ref="nvidia-l4-page">64 ГБ/с</data>.<a class="src" data-source="nvidia-l4-page" href="https://www.nvidia.com/en-us/data-center/l4/" target="_blank" rel="noreferrer">NVIDIA L4</a> Это сумма двух направлений, поэтому на загрузку приходится половина. Накопитель Samsung PM9A3 последовательно читает до <data data-kind="cited" data-ref="samsung-pm9a3">6,8 ГБ/с</data>.<a class="src" data-source="samsung-pm9a3" href="https://semiconductor.samsung.com/ssd/datacenter-ssd/pm9a3/" target="_blank" rel="noreferrer">Samsung PM9A3</a> Скорость сети пересчитана из гигабит в секунду. Это верхние границы, и реальная загрузка длится дольше.</p>
+
+<p>На L4 загрузка выигрывает у вычисления со всех уровней, кроме сети <data data-kind="computed" data-ref="offload_tiers">10 Гбит/с</data>. Из памяти узла префикс поступает за <data data-kind="computed" data-ref="offload_tiers">18,9 мс</data>, а вычисляется за <data data-kind="computed" data-ref="offload_tiers">251,1 мс</data>. Для более быстрой карты вывод меняется. H200 NVL выполняет в секунду почти в семь раз больше операций FP8, и её порог равен <data data-kind="computed" data-ref="offload_tiers">16,6 ГБ/с</data>. Для неё из рассмотренных уровней быстрее вычисления только память узла. Чем мощнее карта, тем более быстрый канал нужен для выгрузки.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">offload_tiers.py</span></figcaption>
+  <pre><code>"""Загрузить префикс или вычислить заново: сравнение по скорости канала."""
+from dataclasses import dataclass
+
+BYTES_PER_TOKEN = 147_456             # KV-кэш Qwen3 8B, 16 бит, глава 2
+L4_PREFILL = 0.0613                   # мс на токен, глава 6
+START_DELAY = 10.0                    # допущение: поиск, открытие файла, постановка в очередь, мс
+
+
+@dataclass(frozen=True)
+class Card:
+    name: str
+    prefill: float                    # мс на токен
+    host: float                       # ГБ/с от памяти узла к карте, одно направление
+
+
+@dataclass(frozen=True)
+class Tier:
+    name: str
+    bandwidth: float                  # ГБ/с = 10^9 байт в секунду
+
+
+# Prefill ограничен вычислениями, поэтому его время обратно скорости FP8 (242 и 1 670,5 трлн операций/с).
+CARDS = (Card("L4", L4_PREFILL, 64 / 2), Card("H200 NVL", L4_PREFILL * 242 / 1_670.5, 128 / 2))
+OTHERS = (Tier("сеть 100 Гбит/с", 100 / 8), Tier("накопитель", 6.8), Tier("сеть 10 Гбит/с", 10 / 8))
+
+
+def load_ms(tokens: int, tier: Tier) -&gt; float:
+    return tokens * BYTES_PER_TOKEN / (tier.bandwidth * 1e9) * 1e3
+
+
+def break_even(card: Card) -&gt; float:
+    """Скорость канала в ГБ/с, при которой загрузка и вычисление занимают одно время."""
+    return BYTES_PER_TOKEN / (card.prefill * 1e-3) / 1e9
+
+
+def shortest(card: Card, tier: Tier) -&gt; float:
+    """Префикс, с которого загрузка окупается, если у неё есть постоянная задержка."""
+    gain = card.prefill - load_ms(1, tier)
+    return START_DELAY / gain if gain &gt; 0 else float("inf")
+
+
+if __name__ == "__main__":
+    prefix = 4_096
+    print(f"префикс {prefix:,} токенов, {prefix * BYTES_PER_TOKEN / 1e6:.0f} МБ")
+    for card in CARDS:
+        tiers = (Tier("память узла", card.host), *OTHERS)
+        speed = break_even(card)
+        print(f"{card.name}: вычислить {prefix * card.prefill:.1f} мс, "
+              f"порог {speed:.1f} ГБ/с или {speed * 8:.0f} Гбит/с")
+        for tier in tiers:
+            loaded = load_ms(prefix, tier)
+            pays = shortest(card, tier)
+            print(f"  {tier.name}, {tier.bandwidth:.4g} ГБ/с: загрузить {loaded:.1f} мс, "
+                  + ("не окупается" if pays == float("inf") else f"окупается с {pays:,.0f} токенов"))
+            assert (loaded &lt; prefix * card.prefill) == (tier.bandwidth &gt; speed)
+
+    # 64 диалога из block_hash_cache: блоки рабочего набора, токены prefill на запрос.
+    needed, recomputed, unavoidable = 6_225, 3_264, 433
+    host = Tier("память узла", CARDS[0].host)
+    moved = load_ms(recomputed - unavoidable, host)
+    print(f"рабочий набор 64 диалогов {needed * 64 * BYTES_PER_TOKEN / 1e9:.1f} ГБ, "
+          f"в 1 ГБ помещается {1e9 / BYTES_PER_TOKEN:,.0f} токенов")
+    print(f"запрос без выгрузки {recomputed * L4_PREFILL:.0f} мс, с памятью узла "
+          f"{unavoidable * L4_PREFILL:.0f} + {moved:.0f} = {unavoidable * L4_PREFILL + moved:.0f} мс")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="L4_PREFILL * 242 / 1_670.5">строка 23</span><p>Скорость prefill H200 NVL получена пересчётом по скорости вычислений. Это допущение, замера на этой карте у нас нет.</p></div>
+    <div><span class="at" data-anchor="return BYTES_PER_TOKEN / (card.prefill">строка 33</span><p>Порог зависит от модели через размер кэша на токен и от карты через скорость prefill.</p></div>
+    <div><span class="at" data-anchor="return START_DELAY / gain">строка 39</span><p>Постоянная задержка окупается только на достаточно длинном префиксе. Если канал медленнее порога, она не окупается никогда.</p></div>
+  </div>
+</figure>
+
+<p>Короткие префиксы загружать невыгодно, потому что у каждой загрузки есть постоянная задержка на поиск и запуск передачи. Если предположить, что она равна <data data-kind="computed" data-ref="offload_tiers">10 мс</data>, на L4 загрузка с накопителя окупается с 252 токенов. SGLang применяет похожее правило и начинает загрузку из внешнего хранилища, когда там найдено больше 256 токенов.<a class="src" data-source="sglang-hicache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hicache_design.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, HiCache</a></p>
+
+<p>Для 64 диалогов Orion на одной L4 память узла возвращает почти весь выигрыш. Без выгрузки запрос требует <data data-kind="computed" data-ref="offload_tiers">200 мс</data> prefill. С выгрузкой вычисляются только новые токены за <data data-kind="computed" data-ref="offload_tiers">27 мс</data>, а остальная история загружается за <data data-kind="computed" data-ref="offload_tiers">13 мс</data>. Кроме того, ускоритель во время загрузки может обслуживать другие последовательности, и на их ответы она влияет слабее, чем prefill.</p>
+
+<p>В таблице перечислены средства выгрузки, которые есть в закреплённых версиях серверов. Для каждого указано, где оно хранит блоки и чем включается.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Средство</th><th>Где хранит</th><th>Чем включается</th></tr></thead>
+<tbody>
+<tr><th scope="row">vLLM, встроенная выгрузка</th><td>память узла, файлы, объектное хранилище</td><td><code>--kv-offloading-size</code>, файлы и хранилище через <code>--kv-transfer-config</code></td></tr>
+<tr><th scope="row">LMCache</th><td>отдельный сервер LMCache</td><td><code>--kv-offloading-backend lmcache</code></td></tr>
+<tr><th scope="row">Mooncake Store</th><td>общая память и диски узлов</td><td><code>MooncakeStoreConnector</code></td></tr>
+<tr><th scope="row">SGLang HiCache</th><td>память узла, внешнее хранилище</td><td><code>--enable-hierarchical-cache</code></td></tr>
+</tbody></table></div>
+
+<p>В vLLM 0.36.0 выгрузка по умолчанию выключена. Параметр <code>--kv-offloading-size</code> задаёт объём памяти узла в гибибайтах и включает встроенный механизм.<a class="src" data-source="vllm-config-offload" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a> Блоки копируются асинхронно. Файлы и объектное хранилище подключают через <code>--kv-transfer-config</code> как второй уровень за памятью узла, а с файлами карта NVIDIA может обмениваться и напрямую через GPUDirect Storage.<a class="src" data-source="vllm-kv-offloading" href="https://docs.vllm.ai/en/v0.36.0/features/kv_offloading_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, KV Offloading</a> Если выбран LMCache, тот же параметр лишь включает выгрузку. Кэшем владеет отдельный процесс, и объём задают в его настройках.<a class="src" data-source="vllm-config-offload" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/vllm.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/vllm.py</a></p>
+
+<p>Mooncake Store объединяет память и диски нескольких узлов в общий кэш, поэтому префикс, вычисленный на одной реплике, доступен другим. Ему нужна отдельная служба mooncake_master.<a class="src" data-source="vllm-mooncake-store" href="https://docs.vllm.ai/en/v0.36.0/features/mooncake_store_connector_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, MooncakeStoreConnector</a> Метод появился в системе, которая обслуживает чат Kimi.<a class="src" data-source="mooncake-paper" href="https://arxiv.org/abs/2407.00079" target="_blank" rel="noreferrer">Mooncake, 2024</a> Общий кэш подчиняется тому же порогу, и на L4 сеть должна быть быстрее <data data-kind="computed" data-ref="offload_tiers">19 Гбит/с</data>.</p>
+
+<p>HiCache в SGLang 1.0.1 состоит из трёх уровней. Первым служит память карты, вторым память узла, третьим внешнее хранилище, которое могут делить несколько реплик. Пока модель вычисляет один слой, сервер загружает кэш следующего, и время загрузки частично совмещается с вычислением.<a class="src" data-source="sglang-hicache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/hicache_design.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, HiCache</a> По умолчанию HiCache выключен. Размер второго уровня задают <code>--hicache-ratio</code> относительно объёма, отведённого под KV-кэш на карте, или <code>--hicache-size</code> в гигабайтах на процесс каждой карты, а хранилище выбирает <code>--hicache-storage-backend</code>.<a class="src" data-source="sglang-server-args" href="https://github.com/sgl-project/sglang/blob/v1.0.1/docs/docs/advanced_features/server_arguments.mdx" target="_blank" rel="noreferrer">SGLang 1.0.1, Server Arguments</a></p>
+
+<p>NIXL (NVIDIA Inference Xfer Library) сама кэш не хранит. Это библиотека, которая передаёт данные между памятью карт, памятью узлов и хранилищами.<a class="src" data-source="nixl-readme" href="https://github.com/ai-dynamo/nixl/blob/v1.5.2/README.md" target="_blank" rel="noreferrer">NIXL 1.5.2</a> Встроенная выгрузка vLLM обращается через неё к другим узлам и к объектному хранилищу.<a class="src" data-source="vllm-kv-offloading" href="https://docs.vllm.ai/en/v0.36.0/features/kv_offloading_usage/" target="_blank" rel="noreferrer">vLLM 0.36.0, KV Offloading</a> Передача кэша между репликами при разделении prefill и decode рассмотрена в <a href="#s-11-5" data-secref="11.5">разделе 11.5</a>.</p>
+
+<p>Собственный менеджер блоков Dynamo для этой цели больше не подходит. В версии 1.8.0 удалены его подключения к vLLM и TensorRT LLM.<a class="src" data-source="dynamo-180" href="https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0" target="_blank" rel="noreferrer">Dynamo 1.8.0, Release Notes</a> Документация этой версии предлагает включать выгрузку в самом сервере модели и называет LMCache, встроенный механизм vLLM, FlexKV и HiCache.<a class="src" data-source="dynamo-offloading" href="https://github.com/ai-dynamo/dynamo/blob/v1.8.0/docs/fern/pages/kubernetes/kv-cache-offloading/overview.mdx" target="_blank" rel="noreferrer">Dynamo 1.8.0, KV Cache Offloading</a> Руководства, написанные для более ранних версий, могут описывать удалённые параметры.</p>
+
+<p>Выгрузку начинают с памяти узла, поскольку она не требует дополнительных служб. Сначала сравнивают рабочий набор с памятью карты. Если доля попаданий близка к той, которую даёт состав запросов, выгрузка ничего не добавит. Если она падает с ростом числа диалогов, включают память узла и наблюдают метрики <code>vllm:external_prefix_cache_queries_total</code> и <code>vllm:external_prefix_cache_hits_total</code>.<a class="src" data-source="vllm-loggers" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py" target="_blank" rel="noreferrer">vLLM 0.36.0, metrics/loggers.py</a> Общее хранилище нужно, когда один и тот же префикс приходит на разные реплики и маршрутизация этого не исправляет.</p>
+
+<h3 id="s-7-6"><span class="num">7.6</span>Упражнение: попадание и промах</h3>
+
+<p>Опыт покажет, как TTFT зависит от длины префикса, когда префикс есть в кэше и когда его нет. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Для опыта достаточно ноутбука и модели Qwen3 8B с весами Q4_K_M. Запустите llama-server с одним слотом и параметром <code>--cache-ram 0</code>, который выключает хранение в памяти узла. Повторное использование префикса в слоте включено по умолчанию.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>Составьте каждый запрос из префикса и вопроса длиной 64 токена и ограничьте ответ одним токеном. Отправляйте запрос массивом токенов, чтобы его длина была точной. Для промаха начните префикс с другого токена, чем в предыдущем запросе. Для попадания отправьте один префикс дважды с разными вопросами и измерьте второй запрос. Чередуйте пять длин префикса и оба случая в случайном порядке и повторите каждое сочетание несколько раз. Поле <code>timings.cache_n</code> ответа сообщает, сколько токенов взято из кэша, а <code>timings.prompt_n</code>, сколько обработано.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a></p>
+
+<p>В таблице указано, сколько токенов сервер должен обработать в каждом случае, и отношение этих чисел.</p>
+
+<div class="tw" data-kind="computed" data-ref="radix_tree"><table>
+<thead><tr><th>Префикс</th><th>Промах</th><th>Попадание</th><th>Отношение</th></tr></thead>
+<tbody>
+<tr><th scope="row">512</th><td>576</td><td>64</td><td>9</td></tr>
+<tr><th scope="row">1 024</th><td>1 088</td><td>64</td><td>17</td></tr>
+<tr><th scope="row">2 048</th><td>2 112</td><td>64</td><td>33</td></tr>
+<tr><th scope="row">4 096</th><td>4 160</td><td>64</td><td>65</td></tr>
+<tr><th scope="row">8 192</th><td>8 256</td><td>64</td><td>129</td></tr>
+</tbody></table></div>
+
+<p>Расчёт предсказывает, что при промахе TTFT растёт линейно с длиной запроса, а при попадании почти не зависит от префикса. Отношение двух TTFT будет меньше указанного в таблице, потому что в каждом запросе есть постоянная часть. Модель хотя бы один раз читает все веса, а сервер разбирает запрос и отправляет ответ. Скорость prefill зависит от вашего оборудования, поэтому значений в миллисекундах мы не предсказываем.</p>
+
+<p>Результат читают в таком порядке. Сначала проверяют, что <code>timings.cache_n</code> при попадании равно длине префикса, а при промахе равно нулю. Затем через точки промахов проводят прямую. Её наклон даёт время prefill одного токена, а пересечение с осью даёт постоянную часть. Если при попадании TTFT заметно растёт с длиной префикса, причину ищут в чтении длинного кэша на шаге и в подготовке запроса. По наклону вычисляют порог скорости канала для своего оборудования, как в <a href="#s-7-5" data-secref="7.5">разделе 7.5</a>.</p>
+
+<h3 id="s-7-7" data-level="3"><span class="num">7.7</span>Вглубь: изоляция арендаторов и соль хеша</h3>
+
+<h4 data-level="3">Что раскрывает общий кэш</h4>
+<p data-level="3">Общий кэш префиксов сообщает о чужих запросах через время ответа. Запрос с сохранённым началом получает первый токен раньше, и клиент может измерить эту разницу. Отправляя догадки и сравнивая TTFT, он узнаёт, обрабатывал ли сервер запрос с таким началом. Это называется побочным каналом по времени (timing side channel).</p>
+<p data-level="3">Атака проверена на реальных серверах. В локальной сети с SGLang 0.3.0 исследователи распознавали попадание одного токена с долей верных срабатываний 0,99 при доле ложных 0,003, повторяя измерение десять раз. Части чужих системных промптов они восстанавливали токен за токеном и тратили в среднем 111 запросов на токен.<a class="src" data-source="early-bird" href="https://arxiv.org/abs/2409.20002" target="_blank" rel="noreferrer">Song et al., The Early Bird Catches the Leak, 2024</a> Другая работа показала распознавание блоков из 16 токенов в vLLM 0.6.2.<a class="src" data-source="inputsnatch" href="https://arxiv.org/abs/2411.18191" target="_blank" rel="noreferrer">Zheng et al., InputSnatch, 2024</a> Разработчики vLLM описали эту уязвимость в бюллетене безопасности 2025 года и оценили её опасность как низкую.<a class="src" data-source="vllm-cve-timing" href="https://github.com/vllm-project/vllm/security/advisories/GHSA-4qjh-9fv9-r85r" target="_blank" rel="noreferrer">vLLM, GHSA-4qjh-9fv9-r85r</a></p>
+<p data-level="3">Размер блока меняет трудность атаки. Когда совпадение ищется по токенам, догадку можно продолжать по одному токену. При блоках по 64 токена разница появляется, только если угадан весь блок. На L4 один блок сокращает prefill на <data data-kind="computed" data-ref="block_hash_cache">3,9 мс</data>. Большой блок не защищает текст, составленный по известному шаблону, в котором неизвестны только имя или номер договора.</p>
+
+<h4 data-level="3">Соль хеша</h4>
+<p data-level="3">Соль (cache salt) разделяет кэш, не разделяя сервер. В vLLM 0.36.0 запрос может содержать поле <code>cache_salt</code>, строку длиной от 1 до 1 024 символов.<a class="src" data-source="vllm-chat-protocol" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/openai/chat_completion/protocol.py" target="_blank" rel="noreferrer">vLLM 0.36.0, chat_completion/protocol.py</a> Сервер добавляет её к дополнительным ключам первого блока.<a class="src" data-source="vllm-kv-utils" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" target="_blank" rel="noreferrer">vLLM 0.36.0, kv_cache_utils.py</a> Хеши следующих блоков зависят от первого, поэтому запросы с разной солью не находят блоков друг друга.</p>
+<p data-level="3">Соль должна оставаться секретом. Тот, кто знает соль другого арендатора, снова может проверять догадки, поэтому вместо имени или номера берут случайную строку, например 43 символа base64, то есть 256 бит. Документация vLLM советует поставить перед сервером шлюз, который проверяет подлинность клиентов и привязывает присланную ими соль к арендатору. Она предупреждает, что процесс с общими очередью и кэшем не изолирует арендаторов полностью.<a class="src" data-source="vllm-cache-salting" href="https://docs.vllm.ai/en/v0.36.0/usage/security/" target="_blank" rel="noreferrer">vLLM 0.36.0, Security</a> Мы рекомендуем назначать соль на самом шлюзе, чтобы клиент не мог выбрать чужую. Границы доверия сервера рассмотрены в <a href="#s-16-2" data-secref="16.2">разделе 16.2</a>.</p>
+<p data-level="3">SGLang 1.0.1 принимает поле с тем же именем.<a class="src" data-source="sglang-protocol" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/entrypoints/openai/protocol.py" target="_blank" rel="noreferrer">SGLang 1.0.1, openai/protocol.py</a> Соль входит в ключ узла, и запросы с разной солью попадают в разные ветви дерева.<a class="src" data-source="sglang-radix-cache" href="https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/mem_cache/radix_cache.py" target="_blank" rel="noreferrer">SGLang 1.0.1, radix_cache.py</a> В описании сервера llama.cpp b13793 такого поля нет.<a class="src" data-source="llama-server-readme" href="https://github.com/ggml-org/llama.cpp/blob/b13793/tools/server/README.md" target="_blank" rel="noreferrer">llama.cpp b13793, server README</a> Арендаторам, которым нельзя делить кэш, на нём запускают отдельные процессы.</p>
+
+<h4 data-level="3">Цена разделения кэша</h4>
+<p data-level="3">Цена разделения зависит от того, между кем проведена граница. В таблице расчёт из <a href="#s-7-4" data-secref="7.4">раздела 7.4</a> повторён с солью на бизнес-единицу и на сотрудника.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="block_hash_cache"><table>
+<thead><tr><th>Соль</th><th>Попадания</th><th>Prefill</th></tr></thead>
+<tbody>
+<tr><th scope="row">нет</th><td>48,5 %</td><td>73 мс</td></tr>
+<tr><th scope="row">на бизнес-единицу</th><td>48,4 %</td><td>73 мс</td></tr>
+<tr><th scope="row">на сотрудника</th><td>15,5 %</td><td>119 мс</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Соль на бизнес-единицу почти ничего не стоит. Между единицами общими были только правила компании, пять блоков, и теперь они хранятся пять раз. Соль на сотрудника отнимает две трети попаданий, поскольку инструкции единицы вычисляются для каждого человека отдельно. Потери уменьшаются, если сотрудник ведёт длинные диалоги, в которых повторяется его собственная история.</p>
+<p data-level="3">Измеренная цена зависит от модели и нагрузки. Авторы SafeKV разделили кэш по пользователям, и TTFT модели Llama 2 70B вырос на <data data-kind="cited" data-ref="safekv">8,3 %</data>–<data data-kind="cited" data-ref="safekv">38,9 %</data>.<a class="src" data-source="safekv" href="https://arxiv.org/abs/2508.08438" target="_blank" rel="noreferrer">SafeKV, 2025</a> Для Orion разумно начать с соли на бизнес-единицу. Соль на сотрудника нужна там, где в запросах есть данные, которых не должны видеть коллеги. Справедливого распределения мощности соль не обеспечивает. Квоты и очереди для этого описаны в <a href="#ch-15" data-secref="15">главе 15</a>.</p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>Приложение добавило в начало системного промпта имя пользователя. Доля попаданий упала с 48 до 15 %, хотя имя занимает несколько токенов. Почему и как это исправить?</summary>
+<div class="ans"><p>Имя попало в первый блок и изменило его хеш. Хеш каждого следующего блока включает хеш предыдущего, поэтому перестали совпадать и инструкции, и описания инструментов, хотя их текст прежний. Имя переносят в конец запроса, после инструкций, инструментов и истории.</p></div>
+</details>
+<details>
+<summary>Сервер на L4 обслуживает восемь диалогов с высокой долей попаданий, а при 64 она падает более чем втрое. Метрика заполнения кэша при этом невысока. Что проверить и что сделать?</summary>
+<div class="ans"><p>Нужно сравнить рабочий набор с памятью под кэш. Метрика заполнения считает сохранённые блоки без ссылок свободными и нехватки места не показывает. Если история диалогов удаляется до следующего вопроса, включают выгрузку в память узла. На L4 она быстрее повторного вычисления, потому что шина превышает порог в <data data-kind="computed" data-ref="offload_tiers">2,4 ГБ/с</data>.</p></div>
+</details>
+<details>
+<summary>Команда переносит сервер с L4 на H200 NVL и сохраняет выгрузку кэша на локальный накопитель. Что изменится?</summary>
+<div class="ans"><p>Повторное вычисление ускорится почти в семь раз, а накопитель останется прежним. Порог поднимется до <data data-kind="computed" data-ref="offload_tiers">16,6 ГБ/с</data>, и чтение со скоростью <data data-kind="computed" data-ref="offload_tiers">6,8 ГБ/с</data> станет медленнее вычисления. Выгрузку переводят в память узла или отключают для накопителя.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Повторно используется только начало запроса. При допущенных размерах запросов Orion оно составляет около половины токенов prefill.</li>
+<li>vLLM находит префикс по цепочке хешей полных блоков, SGLang по дереву с точностью до токена. Оба сервера удаляют сначала то, что не занято и давно не использовалось.</li>
+<li>Запрос составляют от постоянного к изменчивому. Точное время в первой строке сводит долю попаданий к нулю, а обрезание истории по одному вопросу снижает её более чем вдвое.</li>
+<li>Выгрузка выгодна, если канал быстрее отношения размера кэша на токен ко времени его prefill. Для Qwen3 8B на L4 порог равен <data data-kind="computed" data-ref="offload_tiers">2,4 ГБ/с</data>, на H200 NVL <data data-kind="computed" data-ref="offload_tiers">16,6 ГБ/с</data>.</li>
+<li>Когда доля попаданий падает с ростом числа диалогов, сравнивают рабочий набор с памятью карты и сначала добавляют память узла.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-2" data-secref="2">Глава 2: память под KV-кэш</a>
+<a href="#ch-6" data-secref="6">Глава 6: блоки кэша и вытеснение</a>
+<a href="#ch-11" data-secref="11">Глава 11: маршрутизация с учётом кэша</a>
+<a href="#ch-15" data-secref="15">Глава 15: мультиарендность</a>
+</p>
+</div>
+
+</section>

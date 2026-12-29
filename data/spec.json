@@ -1,0 +1,1294 @@
+{
+ "_comment": "The source of truth for identifiers, sections, listings and diagram counts. tools/check_isomorphism.py compares both locales with it.",
+ "title": {
+  "ru": "Развёртывание и эксплуатация языковых моделей",
+  "en": "Serving Large Language Models"
+ },
+ "layers": {
+  "A": {
+   "ru": "нагрузка и целевые уровни",
+   "en": "workload and service levels"
+  },
+  "B": {
+   "ru": "модель",
+   "en": "model"
+  },
+  "C": {
+   "ru": "сервер модели и планировщик",
+   "en": "model server and scheduler"
+  },
+  "D": {
+   "ru": "KV-кэш и память",
+   "en": "KV cache and memory"
+  },
+  "E": {
+   "ru": "ускорители и сеть",
+   "en": "accelerators and network"
+  },
+  "F": {
+   "ru": "платформа и эксплуатация",
+   "en": "platform and operations"
+  },
+  "G": {
+   "ru": "безопасность, арендаторы, стоимость",
+   "en": "security, tenants, cost"
+  }
+ },
+ "parts": [
+  {
+   "id": "part-1",
+   "file": "09-part-1",
+   "eyebrow": {
+    "ru": "Часть I",
+    "en": "Part I"
+   },
+   "title": {
+    "ru": "Запрос, память ускорителя и измерение",
+    "en": "The request, accelerator memory and measurement"
+   }
+  },
+  {
+   "id": "part-2",
+   "file": "19-part-2",
+   "eyebrow": {
+    "ru": "Часть II",
+    "en": "Part II"
+   },
+   "title": {
+    "ru": "Один сервер модели",
+    "en": "A single model server"
+   }
+  },
+  {
+   "id": "part-3",
+   "file": "29-part-3",
+   "eyebrow": {
+    "ru": "Часть III",
+    "en": "Part III"
+   },
+   "title": {
+    "ru": "Несколько ускорителей и узлов",
+    "en": "Several accelerators and nodes"
+   }
+  },
+  {
+   "id": "part-4",
+   "file": "39-part-4",
+   "eyebrow": {
+    "ru": "Часть IV",
+    "en": "Part IV"
+   },
+   "title": {
+    "ru": "Платформа и эксплуатация",
+    "en": "Platform and operations"
+   }
+  },
+  {
+   "id": "part-5",
+   "file": "49-part-5",
+   "eyebrow": {
+    "ru": "Часть V",
+    "en": "Part V"
+   },
+   "title": {
+    "ru": "Экономика",
+    "en": "Economics"
+   }
+  },
+  {
+   "id": "part-app",
+   "file": "89-part-app",
+   "eyebrow": {
+    "ru": "Приложения",
+    "en": "Appendices"
+   },
+   "title": {
+    "ru": "Справочные материалы",
+    "en": "Reference material"
+   }
+  }
+ ],
+ "chapters": [
+  {
+   "num": 0,
+   "id": "ch-0",
+   "file": "01-ch-00",
+   "layers": [],
+   "case": null,
+   "diagrams": 1,
+   "listings": [],
+   "title": {
+    "ru": "Введение",
+    "en": "Introduction"
+   },
+   "sections": [
+    {
+     "id": "s-0-1",
+     "ru": "Для кого написана книга",
+     "en": "Who the book is for"
+    },
+    {
+     "id": "s-0-2",
+     "ru": "Семь слоёв сервиса",
+     "en": "The seven layers of the service"
+    },
+    {
+     "id": "s-0-3",
+     "ru": "Три уровня подробности",
+     "en": "Three levels of detail"
+    },
+    {
+     "id": "s-0-4",
+     "ru": "Откуда взялись числа",
+     "en": "Where the numbers come from"
+    },
+    {
+     "id": "s-0-5",
+     "ru": "Листинги и их проверка",
+     "en": "The listings and how they are checked"
+    },
+    {
+     "id": "s-0-6",
+     "ru": "Порядок чтения",
+     "en": "How to read the book"
+    }
+   ]
+  },
+  {
+   "num": 1,
+   "id": "ch-1",
+   "file": "10-ch-01",
+   "layers": [
+    "B",
+    "C",
+    "E"
+   ],
+   "case": "CF6",
+   "diagrams": 2,
+   "listings": [
+    "naive_latency",
+    "request_timeline",
+    "decode_bound",
+    "stream_client"
+   ],
+   "title": {
+    "ru": "Путь запроса через сервер модели",
+    "en": "The path of a request through a model server"
+   },
+   "sections": [
+    {
+     "id": "s-1-1",
+     "ru": "Задача: ответ на терминале завода Helix",
+     "en": "The task: an answer on a Helix plant terminal"
+    },
+    {
+     "id": "s-1-2",
+     "ru": "Фаза prefill и фаза decode",
+     "en": "The prefill phase and the decode phase"
+    },
+    {
+     "id": "s-1-3",
+     "ru": "Шкала времени одного запроса",
+     "en": "The timeline of one request"
+    },
+    {
+     "id": "s-1-4",
+     "ru": "Предел скорости порождения",
+     "en": "The bound on generation speed"
+    },
+    {
+     "id": "s-1-5",
+     "ru": "Упражнение: скорость порождения на ноутбуке и её предел",
+     "en": "Exercise: generation speed on a laptop against its bound"
+    },
+    {
+     "id": "s-1-6",
+     "ru": "Потоковый ответ и задержка на клиенте",
+     "en": "Streaming and the latency the client sees"
+    },
+    {
+     "id": "s-1-7",
+     "ru": "Вглубь: модель roofline и цена одного слоя",
+     "en": "In depth: the roofline model and the cost of one layer"
+    }
+   ]
+  },
+  {
+   "num": 2,
+   "id": "ch-2",
+   "file": "11-ch-02",
+   "layers": [
+    "B",
+    "D"
+   ],
+   "case": "CF6",
+   "diagrams": 2,
+   "listings": [
+    "naive_memory",
+    "kv_memory",
+    "attention_variants",
+    "capacity",
+    "vllm_memory.sh"
+   ],
+   "title": {
+    "ru": "Память модели: веса, KV-кэш, архитектура внимания",
+    "en": "Model memory: weights, the KV cache and attention architecture"
+   },
+   "sections": [
+    {
+     "id": "s-2-1",
+     "ru": "Задача: узел изолированного завода Helix",
+     "en": "The task: the node of an isolated Helix plant"
+    },
+    {
+     "id": "s-2-2",
+     "ru": "Из чего складывается занятая память",
+     "en": "What occupies the memory"
+    },
+    {
+     "id": "s-2-3",
+     "ru": "Расчёт KV-кэша",
+     "en": "Calculating the KV cache"
+    },
+    {
+     "id": "s-2-4",
+     "ru": "Архитектуры внимания: что хранит каждый слой",
+     "en": "Attention architectures: what each layer stores"
+    },
+    {
+     "id": "s-2-5",
+     "ru": "Сколько последовательностей помещается",
+     "en": "How many sequences fit"
+    },
+    {
+     "id": "s-2-6",
+     "ru": "Проверка расчёта на работающем сервере",
+     "en": "Checking the calculation against a running server"
+    },
+    {
+     "id": "s-2-7",
+     "ru": "Параметры памяти vLLM",
+     "en": "The memory options of vLLM"
+    },
+    {
+     "id": "s-2-8",
+     "ru": "Вглубь: блоки, окна и индекс разреженного внимания",
+     "en": "In depth: blocks, windows and the sparse-attention index"
+    }
+   ]
+  },
+  {
+   "num": 3,
+   "id": "ch-3",
+   "file": "12-ch-03",
+   "layers": [
+    "A",
+    "F"
+   ],
+   "case": "CF2",
+   "diagrams": 2,
+   "listings": [
+    "naive_benchmark",
+    "arrival_process",
+    "open_loop",
+    "goodput",
+    "load_test.sh"
+   ],
+   "title": {
+    "ru": "Показатели и нагрузочные испытания",
+    "en": "Metrics and load testing"
+   },
+   "sections": [
+    {
+     "id": "s-3-1",
+     "ru": "Задача: горячая линия медсестёр Meridian",
+     "en": "The task: the Meridian nurse helpline"
+    },
+    {
+     "id": "s-3-2",
+     "ru": "Показатели задержки: TTFT, ITL, TPOT",
+     "en": "Latency metrics: TTFT, ITL, TPOT"
+    },
+    {
+     "id": "s-3-3",
+     "ru": "Открытый и закрытый циклы нагрузки",
+     "en": "Open-loop and closed-loop load"
+    },
+    {
+     "id": "s-3-4",
+     "ru": "Поток поступления запросов",
+     "en": "The arrival process"
+    },
+    {
+     "id": "s-3-5",
+     "ru": "Кривая насыщения и goodput",
+     "en": "The saturation curve and goodput"
+    },
+    {
+     "id": "s-3-6",
+     "ru": "Упражнение: нагрузка на пяти частотах запросов",
+     "en": "Exercise: load at five request rates"
+    },
+    {
+     "id": "s-3-7",
+     "ru": "Протокол испытания и его инструменты",
+     "en": "The test protocol and its tools"
+    },
+    {
+     "id": "s-3-8",
+     "ru": "Вглубь: сколько запросов нужно для устойчивого p99",
+     "en": "In depth: how many requests a stable p99 needs"
+    }
+   ]
+  },
+  {
+   "num": 4,
+   "id": "ch-4",
+   "file": "20-ch-04",
+   "layers": [
+    "E",
+    "G"
+   ],
+   "case": "CF6",
+   "diagrams": 2,
+   "listings": [
+    "naive_gpu_choice",
+    "accelerator_table",
+    "workload_fit",
+    "power_budget"
+   ],
+   "title": {
+    "ru": "Ускорители и их подбор под нагрузку",
+    "en": "Accelerators and matching them to the load"
+   },
+   "sections": [
+    {
+     "id": "s-4-1",
+     "ru": "Задача: шкаф на 1,5 кВт",
+     "en": "The task: a 1.5 kW cabinet"
+    },
+    {
+     "id": "s-4-2",
+     "ru": "Устройство ускорителя: вычисления, память, каналы",
+     "en": "Inside an accelerator: compute, memory, links"
+    },
+    {
+     "id": "s-4-3",
+     "ru": "Характеристики текущих ускорителей",
+     "en": "The specifications of current accelerators"
+    },
+    {
+     "id": "s-4-4",
+     "ru": "Подбор по профилю нагрузки",
+     "en": "Matching to the load profile"
+    },
+    {
+     "id": "s-4-5",
+     "ru": "Питание и охлаждение",
+     "en": "Power and cooling"
+    },
+    {
+     "id": "s-4-6",
+     "ru": "Поддержка ускорителей в серверах моделей",
+     "en": "Support for accelerators in the model servers"
+    },
+    {
+     "id": "s-4-7",
+     "ru": "Вглубь: числовые форматы и заявленная производительность",
+     "en": "In depth: number formats and quoted performance"
+    }
+   ]
+  },
+  {
+   "num": 5,
+   "id": "ch-5",
+   "file": "21-ch-05",
+   "layers": [
+    "C",
+    "F"
+   ],
+   "case": "CF2",
+   "diagrams": 2,
+   "listings": [
+    "naive_launch.sh",
+    "vllm_serve.sh",
+    "sglang_launch.sh",
+    "llama_server.sh",
+    "server_matrix",
+    "smoke_test"
+   ],
+   "title": {
+    "ru": "Серверы языковых моделей: критерии выбора и первый запуск",
+    "en": "Model servers: selection criteria and the first launch"
+   },
+   "sections": [
+    {
+     "id": "s-5-1",
+     "ru": "Задача: первый сервер Meridian",
+     "en": "The task: the first server at Meridian"
+    },
+    {
+     "id": "s-5-2",
+     "ru": "Устройство сервера модели",
+     "en": "The structure of a model server"
+    },
+    {
+     "id": "s-5-3",
+     "ru": "vLLM",
+     "en": "vLLM"
+    },
+    {
+     "id": "s-5-4",
+     "ru": "SGLang",
+     "en": "SGLang"
+    },
+    {
+     "id": "s-5-5",
+     "ru": "TensorRT LLM и llama.cpp",
+     "en": "TensorRT LLM and llama.cpp"
+    },
+    {
+     "id": "s-5-6",
+     "ru": "Матрица выбора сервера модели",
+     "en": "The server selection matrix"
+    },
+    {
+     "id": "s-5-7",
+     "ru": "Проверка запуска",
+     "en": "Verifying the launch"
+    },
+    {
+     "id": "s-5-8",
+     "ru": "Вглубь: компиляция, графы CUDA и время старта",
+     "en": "In depth: compilation, CUDA graphs and start-up time"
+    }
+   ]
+  },
+  {
+   "num": 6,
+   "id": "ch-6",
+   "file": "22-ch-06",
+   "layers": [
+    "C",
+    "D"
+   ],
+   "case": "CF4",
+   "diagrams": 3,
+   "listings": [
+    "naive_static_batching",
+    "continuous_batching",
+    "chunked_prefill",
+    "paged_kv",
+    "preemption"
+   ],
+   "title": {
+    "ru": "Планирование запросов внутри сервера",
+    "en": "Scheduling requests inside the server"
+   },
+   "sections": [
+    {
+     "id": "s-6-1",
+     "ru": "Задача: общий сервер Orion",
+     "en": "The task: a shared server at Orion"
+    },
+    {
+     "id": "s-6-2",
+     "ru": "Статический батч и его потери",
+     "en": "The static batch and its waste"
+    },
+    {
+     "id": "s-6-3",
+     "ru": "Непрерывный батчинг",
+     "en": "Continuous batching"
+    },
+    {
+     "id": "s-6-4",
+     "ru": "Prefill по частям",
+     "en": "Chunked prefill"
+    },
+    {
+     "id": "s-6-5",
+     "ru": "Страничный KV-кэш",
+     "en": "The paged KV cache"
+    },
+    {
+     "id": "s-6-6",
+     "ru": "Вытеснение последовательностей",
+     "en": "Preempting sequences"
+    },
+    {
+     "id": "s-6-7",
+     "ru": "Упражнение: непрерывный батчинг включён и выключен",
+     "en": "Exercise: continuous batching on and off"
+    },
+    {
+     "id": "s-6-8",
+     "ru": "Вглубь: порядок очереди и голодание",
+     "en": "In depth: queue order and starvation"
+    }
+   ]
+  },
+  {
+   "num": 7,
+   "id": "ch-7",
+   "file": "23-ch-07",
+   "layers": [
+    "C",
+    "D"
+   ],
+   "case": "CF4",
+   "diagrams": 2,
+   "listings": [
+    "naive_prefix",
+    "block_hash_cache",
+    "radix_tree",
+    "offload_tiers"
+   ],
+   "title": {
+    "ru": "Повторное использование KV-кэша",
+    "en": "Reusing the KV cache"
+   },
+   "sections": [
+    {
+     "id": "s-7-1",
+     "ru": "Задача: общий системный промпт Orion",
+     "en": "The task: a shared system prompt at Orion"
+    },
+    {
+     "id": "s-7-2",
+     "ru": "Кэш префиксов на блоках",
+     "en": "A block-based prefix cache"
+    },
+    {
+     "id": "s-7-3",
+     "ru": "Дерево префиксов",
+     "en": "The prefix tree"
+    },
+    {
+     "id": "s-7-4",
+     "ru": "Что снижает долю попаданий",
+     "en": "What lowers the hit rate"
+    },
+    {
+     "id": "s-7-5",
+     "ru": "Выгрузка кэша за пределы ускорителя",
+     "en": "Offloading the cache beyond the accelerator"
+    },
+    {
+     "id": "s-7-6",
+     "ru": "Упражнение: попадание и промах",
+     "en": "Exercise: hit and miss"
+    },
+    {
+     "id": "s-7-7",
+     "ru": "Вглубь: изоляция арендаторов и соль хеша",
+     "en": "In depth: tenant isolation and the hash salt"
+    }
+   ]
+  },
+  {
+   "num": 8,
+   "id": "ch-8",
+   "file": "24-ch-08",
+   "layers": [
+    "B",
+    "C"
+   ],
+   "case": "CF2",
+   "diagrams": 2,
+   "listings": [
+    "naive_speculation",
+    "accept_reject",
+    "expected_speedup",
+    "adaptive_depth"
+   ],
+   "title": {
+    "ru": "Спекулятивное декодирование",
+    "en": "Speculative decoding"
+   },
+   "sections": [
+    {
+     "id": "s-8-1",
+     "ru": "Задача: голосовой приём за 800 мс",
+     "en": "The task: voice intake within 800 ms"
+    },
+    {
+     "id": "s-8-2",
+     "ru": "Черновые токены и их проверка",
+     "en": "Draft tokens and their verification"
+    },
+    {
+     "id": "s-8-3",
+     "ru": "Ожидаемый выигрыш",
+     "en": "The expected gain"
+    },
+    {
+     "id": "s-8-4",
+     "ru": "Черновая модель, MTP, EAGLE, n-граммы",
+     "en": "Draft model, MTP, EAGLE, n-grams"
+    },
+    {
+     "id": "s-8-5",
+     "ru": "Влияние загрузки сервера",
+     "en": "The effect of server load"
+    },
+    {
+     "id": "s-8-6",
+     "ru": "Упражнение с черновой моделью",
+     "en": "Exercise: a draft model"
+    },
+    {
+     "id": "s-8-7",
+     "ru": "Вглубь: почему распределение ответа сохраняется",
+     "en": "In depth: why the output distribution is preserved"
+    }
+   ]
+  },
+  {
+   "num": 9,
+   "id": "ch-9",
+   "file": "25-ch-09",
+   "layers": [
+    "B",
+    "D"
+   ],
+   "case": "CF6",
+   "diagrams": 2,
+   "listings": [
+    "naive_quantisation",
+    "quantise_weights",
+    "format_memory",
+    "recipe.yaml",
+    "quality_gate"
+   ],
+   "title": {
+    "ru": "Квантизация и проверка качества",
+    "en": "Quantisation and quality checks"
+   },
+   "sections": [
+    {
+     "id": "s-9-1",
+     "ru": "Задача: модель для карты на 24 ГиБ",
+     "en": "The task: a model for a 24 GiB card"
+    },
+    {
+     "id": "s-9-2",
+     "ru": "Как квантизуются веса",
+     "en": "How weights are quantised"
+    },
+    {
+     "id": "s-9-3",
+     "ru": "Форматы весов и кэша",
+     "en": "Formats of the weights and the cache"
+    },
+    {
+     "id": "s-9-4",
+     "ru": "Рецепт квантизации",
+     "en": "The quantisation recipe"
+    },
+    {
+     "id": "s-9-5",
+     "ru": "Ворота качества",
+     "en": "The quality gate"
+    },
+    {
+     "id": "s-9-6",
+     "ru": "Упражнение: Q4_K_M и Q8_0",
+     "en": "Exercise: Q4_K_M and Q8_0"
+    },
+    {
+     "id": "s-9-7",
+     "ru": "Вглубь: выбросы, группы и калибровка",
+     "en": "In depth: outliers, groups and calibration"
+    }
+   ]
+  },
+  {
+   "num": 10,
+   "id": "ch-10",
+   "file": "30-ch-10",
+   "layers": [
+    "B",
+    "E"
+   ],
+   "case": "CF4",
+   "diagrams": 3,
+   "listings": [
+    "naive_split",
+    "parallel_memory",
+    "collective_cost",
+    "expert_balance",
+    "distributed_serve.sh"
+   ],
+   "title": {
+    "ru": "Параллелизм, модели MoE и сеть",
+    "en": "Parallelism, MoE models and the network"
+   },
+   "sections": [
+    {
+     "id": "s-10-1",
+     "ru": "Задача: модель, которая не помещается в узел Orion",
+     "en": "The task: a model that does not fit an Orion node"
+    },
+    {
+     "id": "s-10-2",
+     "ru": "Тензорный параллелизм",
+     "en": "Tensor parallelism"
+    },
+    {
+     "id": "s-10-3",
+     "ru": "Конвейерный параллелизм",
+     "en": "Pipeline parallelism"
+    },
+    {
+     "id": "s-10-4",
+     "ru": "Модели MoE и размещение экспертов",
+     "en": "MoE models and expert placement"
+    },
+    {
+     "id": "s-10-5",
+     "ru": "Сеть внутри узла и между узлами",
+     "en": "The network within a node and between nodes"
+    },
+    {
+     "id": "s-10-6",
+     "ru": "Стоимость коллективных обменов",
+     "en": "The cost of collective operations"
+    },
+    {
+     "id": "s-10-7",
+     "ru": "Запуск на нескольких узлах",
+     "en": "Launching across nodes"
+    },
+    {
+     "id": "s-10-8",
+     "ru": "Вглубь: перекос нагрузки на экспертов",
+     "en": "In depth: expert load imbalance"
+    }
+   ]
+  },
+  {
+   "num": 11,
+   "id": "ch-11",
+   "file": "31-ch-11",
+   "layers": [
+    "A",
+    "C",
+    "D"
+   ],
+   "case": "CF4",
+   "diagrams": 3,
+   "listings": [
+    "naive_round_robin",
+    "cache_aware_router",
+    "disaggregation",
+    "kv_transfer",
+    "inference_pool.yaml"
+   ],
+   "title": {
+    "ru": "Маршрутизация между репликами и разделение prefill и decode",
+    "en": "Routing between replicas and separating prefill from decode"
+   },
+   "sections": [
+    {
+     "id": "s-11-1",
+     "ru": "Задача: восемь реплик Orion",
+     "en": "The task: eight replicas at Orion"
+    },
+    {
+     "id": "s-11-2",
+     "ru": "Маршрутизация с учётом кэша",
+     "en": "Cache-aware routing"
+    },
+    {
+     "id": "s-11-3",
+     "ru": "InferencePool и выбор реплики в llm-d",
+     "en": "InferencePool and endpoint picking in llm-d"
+    },
+    {
+     "id": "s-11-4",
+     "ru": "Разделение prefill и decode",
+     "en": "Separating prefill from decode"
+    },
+    {
+     "id": "s-11-5",
+     "ru": "Передача KV-кэша",
+     "en": "Transferring the KV cache"
+    },
+    {
+     "id": "s-11-6",
+     "ru": "Когда разделение выгодно",
+     "en": "When the separation pays off"
+    },
+    {
+     "id": "s-11-7",
+     "ru": "Вглубь: что источники называют пропускной способностью",
+     "en": "In depth: what the sources mean by throughput"
+    }
+   ]
+  },
+  {
+   "num": 12,
+   "id": "ch-12",
+   "file": "40-ch-12",
+   "layers": [
+    "E",
+    "F"
+   ],
+   "case": "CF4",
+   "diagrams": 2,
+   "listings": [
+    "naive_deployment.yaml",
+    "deployment.yaml",
+    "resource_claim.yaml",
+    "leader_worker_set.yaml",
+    "gang_scheduling"
+   ],
+   "title": {
+    "ru": "Kubernetes: размещение моделей на ускорителях",
+    "en": "Kubernetes: placing models on accelerators"
+   },
+   "sections": [
+    {
+     "id": "s-12-1",
+     "ru": "Задача: кластер Orion",
+     "en": "The task: the Orion cluster"
+    },
+    {
+     "id": "s-12-2",
+     "ru": "Как под получает ускоритель",
+     "en": "How a pod obtains an accelerator"
+    },
+    {
+     "id": "s-12-3",
+     "ru": "Манифест одной реплики",
+     "en": "The manifest of one replica"
+    },
+    {
+     "id": "s-12-4",
+     "ru": "Динамическое выделение ресурсов",
+     "en": "Dynamic resource allocation"
+    },
+    {
+     "id": "s-12-5",
+     "ru": "Группа узлов как одно целое",
+     "en": "A group of nodes as one unit"
+    },
+    {
+     "id": "s-12-6",
+     "ru": "Групповое планирование",
+     "en": "Gang scheduling"
+    },
+    {
+     "id": "s-12-7",
+     "ru": "Вглубь: топология и разделение ускорителя",
+     "en": "In depth: topology and accelerator partitioning"
+    }
+   ]
+  },
+  {
+   "num": 13,
+   "id": "ch-13",
+   "file": "41-ch-13",
+   "layers": [
+    "E",
+    "F"
+   ],
+   "case": "CF3",
+   "diagrams": 2,
+   "listings": [
+    "naive_autoscaler",
+    "scaling_signal",
+    "cold_start",
+    "weight_delivery",
+    "scaled_object.yaml"
+   ],
+   "title": {
+    "ru": "Масштабирование, холодный старт и доставка весов",
+    "en": "Scaling, cold starts and weight delivery"
+   },
+   "sections": [
+    {
+     "id": "s-13-1",
+     "ru": "Задача: ночной пик Transkontinent",
+     "en": "The task: the night peak at Transkontinent"
+    },
+    {
+     "id": "s-13-2",
+     "ru": "Почему загрузка GPU не годится как сигнал",
+     "en": "Why GPU utilisation is a poor signal"
+    },
+    {
+     "id": "s-13-3",
+     "ru": "Сигналы очереди и кэша",
+     "en": "Queue and cache signals"
+    },
+    {
+     "id": "s-13-4",
+     "ru": "Состав холодного старта",
+     "en": "The anatomy of a cold start"
+    },
+    {
+     "id": "s-13-5",
+     "ru": "Доставка весов",
+     "en": "Delivering the weights"
+    },
+    {
+     "id": "s-13-6",
+     "ru": "Настройка KEDA",
+     "en": "Configuring KEDA"
+    },
+    {
+     "id": "s-13-7",
+     "ru": "Вглубь: запас реплик и масштабирование до нуля",
+     "en": "In depth: spare replicas and scaling to zero"
+    }
+   ]
+  },
+  {
+   "num": 14,
+   "id": "ch-14",
+   "file": "42-ch-14",
+   "layers": [
+    "A",
+    "F"
+   ],
+   "case": "CF2",
+   "diagrams": 3,
+   "listings": [
+    "naive_alerts",
+    "burn_rate",
+    "canary_compare",
+    "failure_triage",
+    "alert_rules.yaml"
+   ],
+   "title": {
+    "ru": "Наблюдаемость, выпуски и отказы оборудования",
+    "en": "Observability, rollouts and hardware failures"
+   },
+   "sections": [
+    {
+     "id": "s-14-1",
+     "ru": "Задача: дежурство в Meridian",
+     "en": "The task: on-call at Meridian"
+    },
+    {
+     "id": "s-14-2",
+     "ru": "Карта метрик",
+     "en": "The map of metrics"
+    },
+    {
+     "id": "s-14-3",
+     "ru": "Оповещения по бюджету ошибок",
+     "en": "Alerts on the error budget"
+    },
+    {
+     "id": "s-14-4",
+     "ru": "Пробный выпуск и откат",
+     "en": "Canary rollout and rollback"
+    },
+    {
+     "id": "s-14-5",
+     "ru": "Отказы ускорителей",
+     "en": "Accelerator failures"
+    },
+    {
+     "id": "s-14-6",
+     "ru": "Вывод узла из обслуживания",
+     "en": "Draining a node"
+    },
+    {
+     "id": "s-14-7",
+     "ru": "Вглубь: недетерминированность и сравнение версий",
+     "en": "In depth: non-determinism and comparing versions"
+    }
+   ]
+  },
+  {
+   "num": 15,
+   "id": "ch-15",
+   "file": "43-ch-15",
+   "layers": [
+    "A",
+    "C",
+    "G"
+   ],
+   "case": "CF4",
+   "diagrams": 2,
+   "listings": [
+    "naive_fifo",
+    "fair_scheduler",
+    "token_quota",
+    "lora_slots",
+    "chargeback"
+   ],
+   "title": {
+    "ru": "Мультиарендность",
+    "en": "Multi-tenancy"
+   },
+   "sections": [
+    {
+     "id": "s-15-1",
+     "ru": "Задача: пять подразделений Orion",
+     "en": "The task: five business units at Orion"
+    },
+    {
+     "id": "s-15-2",
+     "ru": "Общая очередь и шумный арендатор",
+     "en": "A shared queue and a noisy tenant"
+    },
+    {
+     "id": "s-15-3",
+     "ru": "Справедливое распределение",
+     "en": "Fair sharing"
+    },
+    {
+     "id": "s-15-4",
+     "ru": "Квоты в токенах и контроль допуска",
+     "en": "Token quotas and admission control"
+    },
+    {
+     "id": "s-15-5",
+     "ru": "LoRA-адаптеры на одном сервере",
+     "en": "LoRA adapters on one server"
+    },
+    {
+     "id": "s-15-6",
+     "ru": "Внутренний перерасчёт затрат",
+     "en": "Internal chargeback"
+    },
+    {
+     "id": "s-15-7",
+     "ru": "Вглубь: границы изоляции",
+     "en": "In depth: the limits of isolation"
+    }
+   ]
+  },
+  {
+   "num": 16,
+   "id": "ch-16",
+   "file": "44-ch-16",
+   "layers": [
+    "F",
+    "G"
+   ],
+   "case": "CF6",
+   "diagrams": 2,
+   "listings": [
+    "naive_weights_load",
+    "manifest_verify",
+    "licence_register",
+    "bundle_import",
+    "network_policy.yaml"
+   ],
+   "title": {
+    "ru": "Безопасность, поставка весов, лицензии, изолированные площадки",
+    "en": "Security, the weight supply chain, licences and air-gapped sites"
+   },
+   "sections": [
+    {
+     "id": "s-16-1",
+     "ru": "Задача: три завода без сети",
+     "en": "The task: three plants without a network"
+    },
+    {
+     "id": "s-16-2",
+     "ru": "Границы доверия сервера модели",
+     "en": "The trust boundaries of a model server"
+    },
+    {
+     "id": "s-16-3",
+     "ru": "Происхождение и подпись весов",
+     "en": "The provenance and signature of weights"
+    },
+    {
+     "id": "s-16-4",
+     "ru": "Лицензии моделей",
+     "en": "Model licences"
+    },
+    {
+     "id": "s-16-5",
+     "ru": "Перенос пакета на изолированную площадку",
+     "en": "Moving a bundle to an air-gapped site"
+    },
+    {
+     "id": "s-16-6",
+     "ru": "Сетевые ограничения",
+     "en": "Network restrictions"
+    },
+    {
+     "id": "s-16-7",
+     "ru": "Вглубь: форматы файлов и исполнение чужого кода",
+     "en": "In depth: file formats and the execution of foreign code"
+    }
+   ]
+  },
+  {
+   "num": 17,
+   "id": "ch-17",
+   "file": "50-ch-17",
+   "layers": [
+    "A",
+    "G"
+   ],
+   "case": "CF3",
+   "diagrams": 2,
+   "listings": [
+    "naive_token_price",
+    "token_cost",
+    "utilisation",
+    "break_even",
+    "sizing_report"
+   ],
+   "title": {
+    "ru": "Стоимость токена и решение о собственном сервере",
+    "en": "The cost of a token and the case for your own server"
+   },
+   "sections": [
+    {
+     "id": "s-17-1",
+     "ru": "Задача: потолок в два цента",
+     "en": "The task: a two-cent ceiling"
+    },
+    {
+     "id": "s-17-2",
+     "ru": "Состав стоимости токена",
+     "en": "What makes up the cost of a token"
+    },
+    {
+     "id": "s-17-3",
+     "ru": "Загрузка карт как главный множитель стоимости",
+     "en": "Card utilisation as the main multiplier of cost"
+    },
+    {
+     "id": "s-17-4",
+     "ru": "Сравнение с управляемым сервисом",
+     "en": "Comparison with a managed service"
+    },
+    {
+     "id": "s-17-5",
+     "ru": "Точка безубыточности",
+     "en": "The break-even point"
+    },
+    {
+     "id": "s-17-6",
+     "ru": "Отчёт о числе карт и стоимости",
+     "en": "The sizing report"
+    },
+    {
+     "id": "s-17-7",
+     "ru": "Вглубь: чувствительность к допущениям",
+     "en": "In depth: sensitivity to the assumptions"
+    }
+   ]
+  }
+ ],
+ "appendices": [
+  {
+   "letter": "A",
+   "id": "app-a",
+   "file": "90-app-a",
+   "title": {
+    "ru": "Справочник параметров и метрик серверов",
+    "en": "Reference of server options and metrics"
+   }
+  },
+  {
+   "letter": "B",
+   "id": "app-b",
+   "file": "91-app-b",
+   "title": {
+    "ru": "Калькулятор памяти ускорителя",
+    "en": "The accelerator memory calculator"
+   }
+  },
+  {
+   "letter": "C",
+   "id": "app-c",
+   "file": "92-app-c",
+   "title": {
+    "ru": "Глоссарий",
+    "en": "Glossary"
+   }
+  },
+  {
+   "letter": "D",
+   "id": "app-d",
+   "file": "93-app-d",
+   "title": {
+    "ru": "Указатель типичных ошибок",
+    "en": "Index of typical mistakes"
+   }
+  },
+  {
+   "letter": "E",
+   "id": "app-e",
+   "file": "94-app-e",
+   "title": {
+    "ru": "Источники",
+    "en": "Sources"
+   }
+  },
+  {
+   "letter": "F",
+   "id": "app-f",
+   "file": "95-app-f",
+   "title": {
+    "ru": "Реестр замеров",
+    "en": "Register of measurements"
+   }
+  },
+  {
+   "letter": "G",
+   "id": "app-g",
+   "file": "96-app-g",
+   "title": {
+    "ru": "Досье заказчиков",
+    "en": "Customer files"
+   }
+  }
+ ],
+ "cases": {
+  "CF2": {
+   "name": "Meridian Health Network",
+   "section": "s-g-1",
+   "facts": [
+    "800 мс",
+    "800 ms"
+   ]
+  },
+  "CF3": {
+   "name": "Transkontinent Logistics",
+   "section": "s-g-2",
+   "facts": [
+    "8 секунд",
+    "восьми секунд",
+    "8 seconds",
+    "eight seconds",
+    "40 000 отправлений в сутки",
+    "40,000 shipments a day"
+   ]
+  },
+  "CF4": {
+   "name": "Orion Telecom",
+   "section": "s-g-3",
+   "facts": []
+  },
+  "CF6": {
+   "name": "Helix Manufacturing",
+   "section": "s-g-4",
+   "facts": [
+    "2 с",
+    "двух секунд",
+    "2 s",
+    "two seconds",
+    "48 000 обращений в сутки",
+    "48,000 requests a day",
+    "24 ГиБ",
+    "24 GiB",
+    "1,5 кВт",
+    "1.5 kW"
+   ]
+  }
+ }
+}

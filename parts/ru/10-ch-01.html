@@ -1,0 +1,510 @@
+<!-- ────────────────────────── ГЛАВА 1 ────────────────────────── -->
+<section class="chapter" id="ch-1">
+<div class="chead">
+  <div class="row">
+    <p class="eyebrow">Глава первая</p>
+    <span class="strata" role="img" aria-label="Слои B, C и E: модель, сервер модели и планировщик, ускорители и сеть">
+      <i></i><i data-s="B"></i><i data-s="C"></i><i></i><i data-s="E"></i><i></i><i></i>
+    </span>
+  </div>
+  <h2 id="s-1"><span class="num">1</span>Путь запроса через сервер модели</h2>
+</div>
+
+<div class="goals">
+<p class="eyebrow">По прочтении главы читатель сможет</p>
+<ul>
+<li>проследить путь запроса через сервер модели и назвать составляющие его задержки;</li>
+<li>объяснить, почему первый токен ограничен вычислениями, а следующие токены ограничены пропускной способностью памяти;</li>
+<li>рассчитать оба предела скорости для заданной модели и карты;</li>
+<li>оценить, как меняется скорость, когда сервер обрабатывает много последовательностей сразу;</li>
+<li>измерить в клиенте время до первого токена и промежутки между токенами.</li>
+</ul>
+</div>
+
+<h3 id="s-1-1"><span class="num">1.1</span>Задача: ответ на терминале завода Helix</h3>
+
+<div class="rec">
+  <span class="name"><a href="#s-g-4" data-secref="G.4">Досье CF6 · Helix Manufacturing</a></span>
+  <span class="tag">3 200 токенов на входе, 300 в ответе</span>
+  <span class="tag">Qwen3 8B</span>
+  <span class="tag">первый токен быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data></span>
+  <span>производитель гидравлических узлов</span>
+</div>
+
+<p>На заводе Helix система контроля бракует деталь, и языковая модель объясняет оператору причину. Запрос в среднем состоит из 3 200 токенов, а ответ содержит 300 токенов. Токен соответствует слову или части слова. Ответ должен начать появляться на терминале быстрее чем через <data data-kind="required" data-ref="CF6">2 с</data>.</p>
+
+<p>На трёх заводах без внешней сети модель работает на собственном узле завода, в котором установлены две карты. До покупки карт нужно ответить на два вопроса: когда на терминале появится первое слово и с какой скоростью появится остальной текст. Время до первого слова и скорость появления остального текста ограничены разными характеристиками карты, поэтому мы рассчитываем их отдельно.</p>
+
+<p>В требованиях Helix задан только объём памяти карты. Для расчёта мы берём NVIDIA L4, серверную карту с <data data-kind="cited" data-ref="nvidia-l4">24 ГБ</data> памяти и предельной мощностью <data data-kind="cited" data-ref="nvidia-l4">72 Вт</data>.<a class="src" data-source="nvidia-l4" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA Ada GPU Architecture, приложение D</a> Две такие карты потребляют меньше десятой части от <data data-kind="required" data-ref="CF6">1,5 кВт</data>, на которые рассчитан шкаф завода. Другие карты сравнивает <a href="#ch-4" data-secref="4">глава 4</a>.</p>
+
+<h3 id="s-1-2"><span class="num">1.2</span>Фаза prefill и фаза decode</h3>
+
+<dl class="def">
+<dt>Сервер модели <span class="en">(model server)</span></dt>
+<dd>Программа, которая загружает модель, принимает запросы по HTTP и возвращает порождённый текст. Такой сервер есть в составе vLLM, SGLang и llama.cpp.</dd>
+<dt>Токен <span class="en">(token)</span></dt>
+<dd>Единица словаря модели: слово, часть слова или знак препинания. Модель получает и возвращает только номера токенов. Таблица эмбеддингов Qwen3 8B содержит 151 936 строк, и 151 669 из них соответствуют токенам словаря.<a class="src" data-source="qwen3-8b-config" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noreferrer">Qwen3 8B, config.json</a><a class="src" data-source="qwen3-8b-tokenizer" href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json" target="_blank" rel="noreferrer">Qwen3 8B, tokenizer_config.json</a></dd>
+<dt>Ускоритель <span class="en">(accelerator)</span></dt>
+<dd>Процессор, который умножает матрицы параллельно на тысячах ядер и имеет собственную память. В большинстве серверов это графический процессор (GPU) на отдельной карте.</dd>
+<dt>Шаг <span class="en">(step)</span></dt>
+<dd>Один проход через все слои модели. За один шаг сервер может обработать много запросов.</dd>
+<dt>Prefill</dt>
+<dd>Фаза, в которой модель читает запрос. Все его токены проходят через слои вместе, и фаза заканчивается первым токеном ответа.</dd>
+<dt>Decode</dt>
+<dd>Фаза, в которой модель порождает остальной ответ. Каждый шаг принимает последний токен и выдаёт следующий.</dd>
+<dt>Пропускная способность памяти <span class="en">(memory bandwidth)</span></dt>
+<dd>Число байт, которое ускоритель может прочитать из своей памяти или записать в неё за одну секунду.</dd>
+</dl>
+
+<p>Модель не может породить весь ответ за один шаг, потому что каждый токен зависит от предыдущих. Чтобы не читать запрос заново на каждом шаге, сервер хранит промежуточные результаты в KV-кэше (key-value cache). В фазе prefill слои внимания вычисляют для каждого токена ключ и значение и сохраняют их. В фазе decode они читают сохранённые ключи и значения из памяти. Объём этого кэша рассчитан в <a href="#ch-2" data-secref="2">главе 2</a>.</p>
+
+<p>Обе фазы используют одни и те же веса, то есть числа, полученные при обучении, но на каждый прочитанный байт выполняют разное количество вычислений. Prefill запроса Helix читает веса один раз и применяет их к 3 200 токенам. Шаг decode для одной последовательности читает те же веса и применяет их к одному токену. Последовательностью мы называем запрос вместе с уже порождённой частью ответа.</p>
+
+<div class="tw"><table>
+<thead><tr><th>Свойство</th><th>Prefill</th><th>Decode</th></tr></thead>
+<tbody>
+<tr><th scope="row">Назначение</th><td>чтение запроса</td><td>порождение ответа</td></tr>
+<tr><th scope="row">Токенов одной последовательности за шаг</th><td>все токены запроса</td><td>один</td></tr>
+<tr><th scope="row">Основная работа карты</th><td>умножение матриц</td><td>чтение весов и KV-кэша из памяти</td></tr>
+<tr><th scope="row">Чем ограничена скорость</th><td>скоростью вычислений</td><td>пропускной способностью памяти</td></tr>
+<tr><th scope="row">Что замечает пользователь</th><td>ожидание первого слова</td><td>скорость появления текста</td></tr>
+</tbody></table></div>
+
+<p>Поэтому фаза prefill ограничена скоростью вычислений, а фаза decode ограничена пропускной способностью памяти. К такому же выводу пришли по результатам измерений авторы системы Splitwise: первую фазу они описывают как требовательную к вычислениям, а вторую фазу как требовательную к памяти.<a class="src" data-source="splitwise" href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noreferrer">Patel et al., Splitwise, 2023</a> Таблица верна для запросов в тысячи токенов. Запрос в несколько сотен токенов требует так мало вычислений, что его prefill тоже ограничен памятью.</p>
+
+<h3 id="s-1-3"><span class="num">1.3</span>Шкала времени одного запроса</h3>
+
+<p>Запрос проходит через три части сервера. Первая принимает вызов по HTTP и разбивает текст на токены. Вторая часть, планировщик (scheduler), ведёт очередь и решает, какие последовательности войдут в следующий шаг. Третья часть выполняет шаг на ускорителе. Каждый новый токен возвращается обратно, превращается в текст и отправляется клиенту. В vLLM 0.36.0 эти части работают как отдельные процессы: сервер API, ядро движка (engine core) и по одному рабочему процессу на карту.<a class="src" data-source="vllm-architecture" href="https://docs.vllm.ai/en/v0.36.0/design/arch_overview/" target="_blank" rel="noreferrer">vLLM 0.36.0, Architecture Overview</a></p>
+
+<p>Задержку, которую видит пользователь, описывают два показателя. Время до первого токена (time to first token, TTFT) отсчитывается от поступления запроса и включает очередь и prefill. Время между токенами (inter-token latency, ITL) отделяет соседние токены друг от друга и в простейшем случае равно длительности одного шага decode. Ответ из <i>n</i> токенов занимает TTFT и ещё <i>n</i> − 1 шагов.</p>
+
+<figure class="dia" data-steps>
+<div class="svg-wrap" data-kind="computed" data-ref="request_timeline">
+<svg viewBox="0 0 880 270" role="img" aria-label="Шкала времени одного запроса: ожидание в очереди, фаза prefill, первый токен ответа, шаги decode по одному токену и последний токен" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>
+  <g data-step="1" data-caption="Запрос поступает на сервер и ждёт в очереди, пока планировщик не включит его в шаг. В расчёте ожидание задано условно и равно 150 мс."><text x="40" y="84" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">запрос поступил</text><line x1="40" y1="90" x2="40" y2="116" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar1a)"/><rect x="40" y="120" width="150" height="44" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="115" y="139" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">очередь</text><text x="115" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">150 мс</text></g>
+  <g data-step="2" data-caption="Фаза prefill пропускает через модель все 3 200 токенов запроса сразу. При предельной скорости карты она занимает 196 мс."><rect x="190" y="120" width="196" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="288" y="139" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" fill="currentColor">prefill</text><text x="288" y="155" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3 200 токенов</text></g>
+  <g data-step="3" data-caption="Фаза prefill заканчивается первым токеном ответа. Время до первого токена (TTFT) складывается из очереди и prefill и равно 346 мс."><rect x="383" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><text x="386" y="98" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">токен 1</text><path d="M40,62 V54 H386 V62" fill="none" stroke="currentColor" stroke-width="1.3"/><text x="213" y="44" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">время до первого токена (TTFT), 346 мс</text><line x1="386" y1="164" x2="386" y2="171" stroke="currentColor" stroke-width="1.3"/><text x="386" y="185" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">346 мс</text></g>
+  <g data-step="4" data-caption="Каждый шаг decode добавляет один токен. Расстояние между соседними токенами (ITL) равно длительности шага, 29 мс."><rect x="386" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="412" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="415" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="441" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="444" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="470" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="473" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="499" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="502" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="528" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="531" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="557" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="560" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="586" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="589" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="615" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="618" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="644" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="647" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="673" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><path d="M444,62 V54 H473 V62" fill="none" stroke="currentColor" stroke-width="1.3"/><text x="483" y="62" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">время между токенами (ITL), 29 мс</text><text x="422" y="185" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">decode, шагов: 299</text></g>
+  <g data-step="5" data-caption="После 299 шагов decode готов последний токен. Весь запрос занимает 9,02 с, и 96 % этого времени приходится на decode."><rect x="730" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="756" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="759" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="785" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><rect x="788" y="120" width="29" height="44" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.5"/><rect x="814" y="106" width="6" height="10" rx="2" fill="currentColor" opacity=".85"/><line x1="684" y1="142" x2="722" y2="142" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="3 5"/><text x="817" y="98" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">токен 300</text><line x1="817" y1="164" x2="817" y2="171" stroke="currentColor" stroke-width="1.3"/><text x="817" y="185" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">9,02 с</text><path d="M40,202 V210 H690 M716,210 H817 V202" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="690" y1="204" x2="690" y2="216" stroke="currentColor" stroke-width="1.3"/><line x1="716" y1="204" x2="716" y2="216" stroke="currentColor" stroke-width="1.3"/><text x="428.5" y="230" text-anchor="middle" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">весь запрос, 9,02 с</text></g>
+  <rect x="40" y="248" width="14" height="10" rx="2" fill="none" stroke="var(--sC)" stroke-width="1.8"/><text x="62" y="257" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">планировщик сервера</text>
+  <rect x="230" y="248" width="14" height="10" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="252" y="257" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">ускоритель</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Очередь и prefill определяют, когда ответ начнётся, а шаги decode определяют, когда он закончится. Ширина отрезков соблюдает масштаб, пунктир заменяет пропущенные шаги.</figcaption>
+</figure>
+
+<p>Шкала на диаграмме рассчитана при трёх допущениях. Запрос занимает карту один, карта достигает предельных скоростей из <a href="#s-1-4" data-secref="1.4">раздела 1.4</a>, а ожидание в очереди принято равным <data data-kind="computed" data-ref="request_timeline">150 мс</data>. Время разбиения текста на токены и время передачи по сети не учтены. Реальный сервер работает медленнее.</p>
+
+<p>Первый токен появляется через <data data-kind="computed" data-ref="request_timeline">346 мс</data>, намного раньше требуемых <data data-kind="required" data-ref="CF6">2 с</data>. Остальные 299 токенов занимают <data data-kind="computed" data-ref="request_timeline">8,67 с</data>, или <data data-kind="computed" data-ref="request_timeline">96 %</data> всего времени. Значит, требование Helix касается только очереди и prefill, а момент, когда оператор получит ответ целиком, почти полностью зависит от decode.</p>
+
+<div class="tabs" data-tabs>
+  <div role="tablist" aria-label="Способы рассчитать задержку">
+    <button role="tab" aria-selected="false" data-level="2">Наивно</button>
+    <button role="tab" aria-selected="true">Продуманно</button>
+    <button role="tab" aria-selected="false" data-level="2">В чём разница</button>
+  </div>
+
+  <div role="tabpanel" data-title="Наивно" data-level="2">
+    <figure class="code" data-fold="12">
+      <figcaption><span class="file">naive_latency.py</span></figcaption>
+      <pre><code>"""Наивный расчёт применяет одну среднюю скорость ко всем токенам запроса."""
+TOKENS, SECONDS = 3_500, 8.9          # запрос Helix без очереди: 3 200 токенов входа, 300 ответа
+
+
+def latency(prompt: int, answer: int) -&gt; tuple[float, float]:
+    """Время до первого токена и время всего запроса."""
+    speed = TOKENS / SECONDS
+    return prompt / speed, (prompt + answer) / speed
+
+
+if __name__ == "__main__":
+    print(f"средняя скорость {TOKENS / SECONDS:.0f} токенов/с")
+    for prompt, answer in ((3_200, 300), (300, 3_200)):
+        first, whole = latency(prompt, answer)
+        print(f"вход {prompt}, ответ {answer}: первый токен {first:.1f} с, весь запрос {whole:.1f} с")
+    assert latency(3_200, 300)[0] &gt; 2     # ошибочный вывод: карта слишком медленна для Helix</code></pre>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="Продуманно">
+    <figure class="code" data-fold="22">
+      <figcaption><span class="file">request_timeline.py</span></figcaption>
+      <pre><code>"""Шкала времени одного запроса Helix на карте, которая достигает предельных скоростей."""
+from dataclasses import dataclass
+
+PREFILL_SPEED = 16_300                # токенов входа в секунду, предел из раздела 1.4
+STEP = 0.029                          # секунд на шаг decode для одной последовательности, там же
+
+
+@dataclass(frozen=True)
+class Timeline:
+    """Все моменты отсчитаны в секундах от поступления запроса."""
+    queue: float
+    prefill: float
+    answer: int                       # число токенов ответа
+
+    def token(self, number: int) -&gt; float:
+        """Когда готов токен ответа с номером 1, 2, …"""
+        return self.queue + self.prefill + (number - 1) * STEP
+
+
+def timeline(prompt: int, answer: int, queue: float = 0.0) -&gt; Timeline:
+    return Timeline(queue, prompt / PREFILL_SPEED, answer)
+
+
+if __name__ == "__main__":
+    helix = timeline(prompt=3_200, answer=300, queue=0.150)     # ожидание в очереди задано условно
+    first, last = helix.token(1), helix.token(300)
+    print(f"очередь {helix.queue * 1000:.0f} мс, prefill {helix.prefill * 1000:.0f} мс, шаг {STEP * 1000:.0f} мс")
+    print(f"токен 1 через {first * 1000:.0f} мс, токен 2 через {helix.token(2) * 1000:.0f} мс, токен 300 через {last:.2f} с")
+    print(f"decode: шагов {helix.answer - 1}, {last - first:.2f} с, {(last - first) / last:.0%} времени запроса")
+    for prompt, answer in ((3_200, 300), (300, 3_200)):
+        alone = timeline(prompt, answer)
+        print(f"вход {prompt}, ответ {answer}, без очереди: первый токен {alone.token(1) * 1000:.0f} мс, "
+              f"весь запрос {alone.token(answer):.1f} с")
+    assert first &lt; 2                                             # требование Helix
+    assert timeline(300, 3_200).token(3_200) &gt; 10 * timeline(3_200, 300).token(300)</code></pre>
+      <div class="gloss" data-level="2">
+        <div><span class="at" data-anchor="PREFILL_SPEED = 16_300">строка 4</span><p>Вместо одной средней скорости заданы две. Обе получены округлением результатов листинга из раздела 1.4.</p></div>
+        <div><span class="at" data-anchor="(number - 1) * STEP">строка 17</span><p>Первый токен выдаёт уже prefill, поэтому до токена с номером <i>n</i> проходит <i>n</i> − 1 шагов decode.</p></div>
+        <div><span class="at" data-anchor="timeline(300, 3_200).token(3_200)">строка 35</span><p>Проверка сравнивает два запроса с одинаковой суммой в 3 500 токенов. Запрос с длинным ответом выполняется более чем в десять раз дольше.</p></div>
+      </div>
+    </figure>
+  </div>
+
+  <div role="tabpanel" data-title="В чём разница" data-level="2">
+    <p>Наивный расчёт делит 3 500 токенов запроса на его полное время и получает среднюю скорость <data data-kind="computed" data-ref="naive_latency">393 токенов/с</data>. Затем он применяет эту скорость к токенам запроса и предсказывает первый токен через <data data-kind="computed" data-ref="naive_latency">8,1 с</data>. По этому числу Helix решил бы, что карта не выполняет требование. Без очереди prefill занимает <data data-kind="computed" data-ref="request_timeline">196 мс</data>.</p>
+    <p>Средняя скорость даёт ошибку и для запроса другой формы. При 300 токенах на входе и 3 200 в ответе наивный расчёт показывает те же <data data-kind="computed" data-ref="naive_latency">8,9 с</data>, потому что сумма токенов не изменилась. Расчёт с двумя скоростями показывает <data data-kind="computed" data-ref="request_timeline">92,8 с</data>, потому что теперь почти все токены порождены шагами decode.</p>
+  </div>
+</div>
+
+<p>На работающем сервере те же интервалы доступны в виде метрик. vLLM записывает ожидание в <code>vllm:request_queue_time_seconds</code>, prefill в <code>vllm:request_prefill_time_seconds</code>, а TTFT в <code>vllm:time_to_first_token_seconds</code>.<a class="src" data-source="vllm-metrics-design" href="https://docs.vllm.ai/en/v0.36.0/design/metrics/" target="_blank" rel="noreferrer">vLLM 0.36.0, устройство метрик</a> Когда TTFT растёт, первые две метрики показывают, вызван ли рост очередью или фазой prefill.</p>
+
+<h3 id="s-1-4"><span class="num">1.4</span>Предел скорости порождения</h3>
+
+<p>Шаг не может быть короче времени, за которое карта выполнит его вычисления на пиковой скорости, и не может быть короче времени, за которое его данные пройдут через память при пиковой пропускной способности. Большее из этих двух времён даёт нижнюю границу длительности шага. Обе пиковые величины указаны в описании карты. Для L4 NVIDIA приводит <data data-kind="cited" data-ref="nvidia-l4">242 трлн</data> операций в секунду в формате FP8 (восьмибитный формат с плавающей точкой) и пропускную способность памяти <data data-kind="cited" data-ref="nvidia-l4">300 ГБ/с</data>.<a class="src" data-source="nvidia-l4" href="https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf" target="_blank" rel="noreferrer">NVIDIA Ada GPU Architecture, приложение D</a></p>
+
+<p><b>Prefill.</b> На каждый параметр и токен приходится около двух операций, одно умножение и одно сложение. Внимание добавляет к ним около 7 % при запросе в 3 200 токенов. Всего получается 47,5 трлн операций, которые L4 выполняет за <data data-kind="computed" data-ref="decode_bound">196 мс</data>. Чтение весов и запись кэша занимают только <data data-kind="computed" data-ref="decode_bound">29 мс</data>. Поэтому предел задают вычисления, и он равен <data data-kind="computed" data-ref="decode_bound">16 312 токенов/с</data>.</p>
+
+<p><b>Decode.</b> Шаг читает веса и KV-кэш последовательности. Мы берём веса FP8, выбранные для Helix в <a href="#s-2-5" data-secref="2.5">разделе 2.5</a>, их объём равен <data data-kind="computed" data-ref="ch-2/capacity">8,79 ГиБ</data>. Из них 1,16 ГиБ занимает таблица векторов токенов (embedding table), в которой шаг читает по одной строке на токен. Остаётся <data data-kind="computed" data-ref="decode_bound">7,63 ГиБ</data>, или <data data-kind="computed" data-ref="decode_bound">8,19 ГБ</data> в десятичных единицах, принятых в описании карты. К середине ответа кэш содержит 3 350 токенов по 144 КиБ, и всего шаг читает <data data-kind="computed" data-ref="decode_bound">8,68 ГБ</data>.</p>
+
+<p>При <data data-kind="cited" data-ref="nvidia-l4">300 ГБ/с</data> чтение занимает <data data-kind="computed" data-ref="decode_bound">28,9 мс</data>, и предел для одной последовательности равен <data data-kind="computed" data-ref="decode_bound">34,5 токенов/с</data>. Вычисления этого шага занимают <data data-kind="computed" data-ref="decode_bound">0,07 мс</data>, поэтому почти весь шаг вычислительные блоки ждут данных. Карта с вдвое большей скоростью вычислений не ускорила бы порождение ответа, а вдвое большая пропускная способность памяти удвоила бы предел.</p>
+
+<figure class="dia">
+<div class="svg-wrap" data-kind="computed" data-ref="decode_bound">
+<svg viewBox="0 0 880 290" role="img" aria-label="Время вычислений и время обмена с памятью в одном шаге: в prefill дольше длятся вычисления, 196 мс против 29 мс, а в decode дольше длится чтение памяти, 28,9 мс для одной последовательности и 66,8 мс для двадцати четырёх" xmlns="http://www.w3.org/2000/svg">
+  <line x1="250" y1="22" x2="250" y2="250" stroke="var(--line)" stroke-width="1"/><text x="250" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">0</text>
+  <line x1="450" y1="22" x2="450" y2="250" stroke="var(--line)" stroke-width="1"/><text x="450" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">100</text>
+  <line x1="650" y1="244" x2="650" y2="250" stroke="var(--line)" stroke-width="1"/><text x="650" y="266" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">200</text>
+  <text x="450" y="284" text-anchor="middle" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">миллисекунды в одном шаге</text>
+  <text x="14" y="44" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">prefill</text><text x="14" y="64" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">3 200 токенов</text><text x="242" y="43" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">вычисления</text><rect x="250" y="30" width="392.36" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="650.36" y="43" font-family="Inter,sans-serif" font-size="11" fill="currentColor">196 мс</text><text x="242" y="69" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">память</text><rect x="250" y="56" width="57.76" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="315.76" y="69" font-family="Inter,sans-serif" font-size="11" fill="currentColor">29 мс</text><text x="866" y="69" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">до 16 312 токенов/с</text>
+  <text x="14" y="120" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">decode</text><text x="14" y="140" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">1 последовательность</text><text x="242" y="119" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">вычисления</text><rect x="250" y="106" width="0.1412" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="258.141" y="119" font-family="Inter,sans-serif" font-size="11" fill="currentColor">0,07 мс</text><text x="242" y="145" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">память</text><rect x="250" y="132" width="57.9" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="315.9" y="145" font-family="Inter,sans-serif" font-size="11" fill="currentColor">28,9 мс</text><text x="866" y="145" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">до 34,5 токенов/с</text>
+  <text x="14" y="196" font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="currentColor">decode</text><text x="14" y="216" font-family="JetBrains Mono,monospace" font-size="10.5" fill="var(--muted)">24 последовательности</text><text x="242" y="195" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">вычисления</text><rect x="250" y="182" width="3.39" height="18" rx="2" fill="none" stroke="var(--sE)" stroke-width="1.8"/><text x="261.39" y="195" font-family="Inter,sans-serif" font-size="11" fill="currentColor">1,70 мс</text><text x="242" y="221" text-anchor="end" font-family="Inter,sans-serif" font-size="11" fill="var(--muted)">память</text><rect x="250" y="208" width="133.64" height="18" rx="2" fill="none" stroke="var(--sD)" stroke-width="1.8"/><text x="391.64" y="221" font-family="Inter,sans-serif" font-size="11" fill="currentColor">66,8 мс</text><text x="866" y="221" text-anchor="end" font-family="Inter,sans-serif" font-size="12" font-weight="600" fill="currentColor">до 359 токенов/с вместе</text>
+</svg>
+</div>
+<figcaption><b>Диаграмма {{DIA}}.</b> Предел задаёт более длинная полоса каждой пары. В фазе prefill это вычисления, а в фазе decode это память, как при одной последовательности, так и при 24.</figcaption>
+</figure>
+
+<p>Число прочитанных байт объясняет и влияние формата весов. С весами в BF16 (шестнадцатибитный формат bfloat16) шаг читает в 1,8 раза больше и занимает <data data-kind="computed" data-ref="decode_bound">52,1 мс</data>, а предел снижается до <data data-kind="computed" data-ref="decode_bound">19,2 токенов/с</data>. Поэтому переход с BF16 на FP8 экономит память и вместе с тем ускоряет decode.</p>
+
+<p>Объединение последовательностей в один шаг, или батчинг (batching), повышает общую скорость, потому что веса читаются один раз для всех. Каждая последовательность добавляет к прочитанному только собственный кэш. В таблице приведены пределы L4 для последовательностей с 3 350 токенами в кэше.</p>
+
+<div class="tw" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Размер батча</th><th>Прочитано</th><th>Шаг</th><th>Скорость каждой</th><th>Общая скорость</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>8,68 ГБ</td><td>28,9 мс</td><td>34,5 токенов/с</td><td>35 токенов/с</td></tr>
+<tr><th scope="row">8</th><td>12,14 ГБ</td><td>40,5 мс</td><td>24,7 токенов/с</td><td>198 токенов/с</td></tr>
+<tr><th scope="row">24</th><td>20,05 ГБ</td><td>66,8 мс</td><td>15,0 токенов/с</td><td>359 токенов/с</td></tr>
+</tbody></table></div>
+
+<p>При 24 последовательностях карта порождает в десять раз больше токенов в секунду, чем при одной, но каждый оператор получает текст более чем вдвое медленнее. Ответ из 300 токенов тогда занимает не меньше <data data-kind="computed" data-ref="decode_bound">20 с</data>. Выигрыш к тому же ограничен. Кэш нужно читать для каждой последовательности, поэтому общая скорость не превысит <data data-kind="computed" data-ref="decode_bound">607 токенов/с</data> при любом их числе.</p>
+
+<p>На вопрос Helix о первом токене расчёт даёт ответ. В <data data-kind="required" data-ref="CF6">2 с</data> помещаются десять фаз prefill, выполненных одна за другой. Если одновременно поступят одиннадцать запросов и сервер прочитает их по очереди, последний из них получит первый токен в лучшем случае через <data data-kind="computed" data-ref="decode_bound">2,2 с</data>. Эти значения предельные. Реальному серверу нужен запас производительности, и величину запаса определяют испытанием под нагрузкой (<a href="#ch-3" data-secref="3">глава 3</a>).</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">decode_bound.py</span></figcaption>
+  <pre><code>"""Пределы скорости prefill и decode по двум характеристикам карты."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Card:
+    operations: float                 # пиковая скорость вычислений, операций в секунду
+    bandwidth: float                  # пиковая пропускная способность памяти, байт в секунду
+
+
+@dataclass(frozen=True)
+class Work:
+    """Что ускоритель выполняет за один шаг."""
+    operations: float
+    bytes: float
+
+    def times(self, card: Card) -&gt; tuple[float, float]:
+        """Сколько миллисекунд занимают операции и сколько занимает обмен с памятью."""
+        return 1000 * self.operations / card.operations, 1000 * self.bytes / card.bandwidth
+
+
+# Qwen3 8B: параметры 36 слоёв хранятся в FP8, выходная матрица хранится в BF16.
+LAYERS = 6_945_767_424                # параметры, по одному байту
+OUTPUT = 4_096 * 151_936              # параметры, по два байта
+WEIGHTS = LAYERS + 2 * OUTPUT         # байт, читаемых на каждом шаге
+CACHE = 147_456                       # байт KV-кэша на токен
+ATTENTION = 4 * 36 * 32 * 128         # операций на токен в кэше: 36 слоёв, 32 головы размером 128
+
+
+def prefill(prompt: int) -&gt; Work:
+    attention = ATTENTION * prompt * (prompt + 1) / 2
+    return Work(2 * LAYERS * prompt + 2 * OUTPUT + attention, WEIGHTS + CACHE * prompt)
+
+
+def decode(sequences: int, cached: int, weights: int = WEIGHTS) -&gt; Work:
+    one = 2 * (LAYERS + OUTPUT) + ATTENTION * cached
+    return Work(one * sequences, weights + CACHE * cached * sequences)
+
+
+L4 = Card(operations=242e12, bandwidth=300e9)     # NVIDIA L4, FP8 без разреженности
+M3_MAX_BANDWIDTH = 400e9                          # Apple M3 Max с 40 ядрами GPU
+LAPTOP_WEIGHTS = {"Q4_K_M": 4_671_766_528, "Q8_0": 8_042_336_256}   # файл без таблицы векторов токенов
+
+if __name__ == "__main__":
+    print(f"за шаг читается весов: {WEIGHTS / 2**30:.2f} ГиБ, {WEIGHTS / 1e9:.2f} ГБ")
+    compute, memory = prefill(3_200).times(L4)
+    print(f"prefill 3 200 токенов: {prefill(3_200).operations / 1e12:.1f} трлн операций, "
+          f"вычисления {compute:.0f} мс, память {memory:.0f} мс, предел {3_200 / compute * 1000:.0f} токенов/с")
+    print(f"за 2 с: {2000 // compute:.0f} фаз prefill, следующая закончится через {(2000 // compute + 1) * compute / 1000:.1f} с")
+    for sequences in (1, 8, 24):
+        work = decode(sequences, cached=3_350)
+        compute, memory = work.times(L4)
+        print(f"decode, последовательностей: {sequences}, {work.bytes / 1e9:.2f} ГБ, вычисления {compute:.2f} мс, память {memory:.1f} мс, "
+              f"{1000 / memory:.1f} токенов/с каждой, {1000 * sequences / memory:.0f} токенов/с вместе")
+        assert memory &gt; 15 * compute
+    print(f"ответ из 300 токенов рядом с 23 другими: {299 * memory / 1000:.0f} с")
+    most = decode(1, 3_350).operations / (CACHE * 3_350)      # только кэш, без чтения весов
+    print(f"предел для многих последовательностей: {L4.bandwidth / (CACHE * 3_350):.0f} токенов/с, {most:.0f} операций на байт")
+    _, memory = decode(1, 3_350, weights=2 * (LAYERS + OUTPUT)).times(L4)
+    print(f"веса BF16, 1 последовательность: {memory:.1f} мс, {1000 / memory:.1f} токенов/с")
+    for name, weights in LAPTOP_WEIGHTS.items():
+        row = [M3_MAX_BANDWIDTH / (weights + CACHE * cached) for cached in (1_024, 8_192, 32_000)]
+        print(f"M3 Max, {name}: " + ", ".join(f"{speed:.1f}" for speed in row) + " токенов/с")
+    print(f"карта: {L4.operations / L4.bandwidth:.0f} операций на байт")
+    steps = {"prefill": prefill(3_200)} | {f"decode, последовательностей: {n}": decode(n, 3_350) for n in (1, 24)}
+    for label, work in steps.items():
+        intensity = work.operations / work.bytes
+        rate = min(L4.operations, L4.bandwidth * intensity)
+        print(f"{label}: {intensity:.1f} операций на байт, достижимо {rate / 1e12:.2f} трлн/с, "
+              f"{rate / L4.operations:.1%} пиковой скорости")
+    even = next(n for n in range(1, 3_200) if prefill(n).times(L4)[0] &gt;= prefill(n).times(L4)[1])
+    print(f"prefill ограничен вычислениями начиная с {even} токенов")
+    layer = LAYERS / 36
+    print(f"один слой: {layer / 1e6:.0f} МБ, {2 * layer / 1e6:.0f} млн операций на токен, "
+          f"чтение {1e3 * layer / L4.bandwidth:.2f} мс, вычисления {1e6 * 2 * layer / L4.operations:.1f} мкс")</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="WEIGHTS = LAYERS">строка 25</span><p>В файле FP8 выходная матрица оставлена в BF16, поэтому её параметры занимают по два байта. Таблица векторов токенов имеет такой же размер и в сумму не входит, потому что шаг читает в ней одну строку на токен.</p></div>
+    <div><span class="at" data-anchor="ATTENTION = 4">строка 27</span><p>Каждая из 32 голов умножает запрос на ключ из 128 чисел, а затем складывает значения из 128 чисел. Получается четыре операции на каждое число и каждый токен в кэше.</p></div>
+    <div><span class="at" data-anchor="attention = ATTENTION * prompt">строка 31</span><p>В фазе prefill токен обращается к себе и к предшествующим токенам, поэтому число пар равно примерно половине квадрата длины.</p></div>
+    <div><span class="at" data-anchor="return Work(one * sequences">строка 37</span><p>Число последовательностей умножает операции и кэш. Веса входят в сумму один раз.</p></div>
+  </div>
+</figure>
+
+<div class="warn"><b>Типичная ошибка</b>Выбирать карту для диалогового помощника по пиковой скорости вычислений. Decode одной последовательности использует 0,2 % скорости вычислений L4, а при 24 последовательностях 2,5 %. При длинных ответах карты сравнивают по пропускной способности памяти, а при длинных запросах с короткими ответами по скорости вычислений.</div>
+
+<h3 id="s-1-5"><span class="num">1.5</span>Упражнение: скорость порождения на ноутбуке и её предел</h3>
+
+<p>Предел полезен, только если реальный сервер к нему приближается и замедляется так, как предсказывает формула. Опыт отвечает на два вопроса: какой доли предела достигает сервер и сохраняется ли эта доля при росте кэша. Мы этот опыт не выполняли, поэтому ниже приведён только расчёт. Серверная карта для этого не нужна, потому что формула применима к любому процессору с известной пропускной способностью памяти.</p>
+
+<p>Конфигурация взята из <a href="#s-2-6" data-secref="2.6">раздела 2.6</a>: модель Qwen3 8B в форматах Q4_K_M и Q8_0, llama.cpp сборки b13793 и ноутбук с Apple M3 Max.<a class="src" data-source="llama-cpp" href="https://github.com/ggml-org/llama.cpp/releases/tag/b13793" target="_blank" rel="noreferrer">llama.cpp, сборка b13793</a> Вариант этого чипа с 40 ядрами GPU имеет пропускную способность памяти <data data-kind="cited" data-ref="apple-m3-max">400 ГБ/с</data>.<a class="src" data-source="apple-m3-max" href="https://support.apple.com/en-us/117737" target="_blank" rel="noreferrer">Apple, характеристики MacBook Pro, 2023</a> Для другого ноутбука подставьте в формулу пропускную способность его памяти.</p>
+
+<p>Измерьте скорость программой llama-bench. Она заполняет кэш заданным числом токенов и затем порождает новые. Возьмите три длины кэша из таблицы ниже, на каждой порождайте по 64 токена и повторите каждую точку три раза.</p>
+
+<p>Предел рассчитывается так же, как для L4. Веса без таблицы векторов токенов занимают 4,67 ГБ в формате Q4_K_M и 8,04 ГБ в формате Q8_0, а кэш добавляет по 144 КиБ на токен. Предсказания приведены в таблице.</p>
+
+<div class="tw" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Веса</th><th>1 024 токена в кэше</th><th>8 192 токена</th><th>32 000 токенов</th></tr></thead>
+<tbody>
+<tr><th scope="row">Q4_K_M</th><td>82,9 токенов/с</td><td>68,0 токенов/с</td><td>42,6 токенов/с</td></tr>
+<tr><th scope="row">Q8_0</th><td>48,8 токенов/с</td><td>43,2 токенов/с</td><td>31,3 токенов/с</td></tr>
+</tbody></table></div>
+
+<p>По формуле скорость с весами Q4_K_M между первым и последним столбцом снижается почти вдвое. Объём весов Q8_0 больше, поэтому такой же кэш увеличивает время шага в меньшей степени, и скорость снижается примерно на треть.</p>
+
+<p>Результат читают как отношение измеренной скорости к пределу. Постоянное отношение означает, что формула верно описывает замедление, и тогда по одной измеренной точке можно оценить остальные. Если отношение падает с ростом кэша, внимание обходится дороже, чем чтение кэша. Отношение больше единицы указывает на ошибку в подсчёте байт или в пропускной способности.</p>
+
+<p>Ноутбук может замедлиться от нагрева или из-за другой программы, которая занимает GPU, и такое замедление похоже на влияние растущего кэша. Поэтому перед серией закройте программы, которые работают с моделями, а в конце серии измерьте первую точку ещё раз. Если два значения расходятся больше чем на 5 %, отбросьте серию. Само отношение характеризует только ваш ноутбук и этот сервер. Для L4 с vLLM его нужно измерять отдельно.</p>
+
+<h3 id="s-1-6"><span class="num">1.6</span>Потоковый ответ и задержка на клиенте</h3>
+
+<p>Оператор увидит первое слово рано, только если сервер отправляет каждый токен сразу после его порождения. В интерфейсе, совместимом с OpenAI, клиент запрашивает это полем <code>"stream": true</code>. Сервер не закрывает соединение и передаёт по нему события (server-sent events). В этом текстовом формате событие состоит из строк вида <code>data: …</code> и заканчивается пустой строкой.<a class="src" data-source="sse-standard" href="https://html.spec.whatwg.org/multipage/server-sent-events.html" target="_blank" rel="noreferrer">WHATWG HTML, Server-sent events</a> В vLLM 0.36.0 каждое событие содержит часть ответа в формате JSON, а поток завершает строка <code>data: [DONE]</code>.<a class="src" data-source="vllm-chat-stream" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/entrypoints/openai/chat_completion/serving.py" target="_blank" rel="noreferrer">vLLM 0.36.0, chat_completion/serving.py</a></p>
+
+<p>Для клиента, который измеряет задержку, важны три свойства потока.</p>
+
+<ul>
+<li>Сеть доставляет байты порциями любого размера. Порция может содержать два события или закончиться посреди одного из них, поэтому клиент накапливает байты, пока строка не будет полной.</li>
+<li>Первое событие vLLM содержит только роль автора и пустой текст. TTFT отсчитывают до первого события, в котором есть текст.</li>
+<li>Событие не всегда равно одному токену. С параметром vLLM <code>--stream-interval</code> сервер отправляет несколько токенов вместе.<a class="src" data-source="vllm-stream-interval" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/scheduler.py" target="_blank" rel="noreferrer">vLLM 0.36.0, config/scheduler.py</a> Число токенов берут из поля <code>usage</code>, которое сервер отправляет последним, если в <code>stream_options</code> запроса задано <code>include_usage</code>.</li>
+</ul>
+
+<p>Клиент в листинге принимает последовательность порций и часы. И то и другое даёт имитация соединения, которая воспроизводит шкалу времени из раздела 1.3, поэтому сеть не используется.</p>
+
+<figure class="code" data-fold="24">
+  <figcaption><span class="file">stream_client.py</span></figcaption>
+  <pre><code>"""Клиент OpenAI-совместимого сервера, который отмечает моменты прихода текста ответа."""
+import json
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from itertools import pairwise
+from statistics import median
+
+
+def events(pieces: Iterable[bytes]) -&gt; Iterator[str]:
+    """Данные каждого события. Порция байтов может закончиться посреди строки."""
+    buffer = b""
+    for piece in pieces:
+        buffer += piece
+        while b"\n" in buffer:
+            line, _, buffer = buffer.partition(b"\n")
+            if line.startswith(b"data:"):
+                yield line.removeprefix(b"data:").strip().decode()
+
+
+@dataclass
+class Record:
+    sent: float                       # когда отправлен запрос
+    arrivals: list[float] = field(default_factory=list)
+    tokens: int = 0                   # число токенов по счёту сервера
+
+    @property
+    def ttft(self) -&gt; float:
+        return self.arrivals[0] - self.sent
+
+    @property
+    def gaps(self) -&gt; list[float]:
+        return [later - earlier for earlier, later in pairwise(self.arrivals)]
+
+
+def read_answer(pieces: Iterable[bytes], clock: Callable[[], float]) -&gt; Record:
+    record = Record(sent=clock())
+    for data in events(pieces):
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("usage"):
+            record.tokens = chunk["usage"]["completion_tokens"]
+        if any(choice["delta"].get("content") for choice in chunk["choices"]):
+            record.arrivals.append(clock())
+    return record
+
+
+class FakeConnection:
+    """Байты с расписанием вместо сети и часы, которые за ним следуют."""
+    def __init__(self, schedule: list[tuple[float, bytes]]) -&gt; None:
+        self.schedule, self.now = schedule, 0.0
+
+    def clock(self) -&gt; float:
+        return self.now
+
+    def pieces(self) -&gt; Iterator[bytes]:
+        for moment, piece in self.schedule:
+            self.now = moment
+            yield piece
+
+
+def event(delta: dict[str, str] | None, usage: dict[str, int] | None = None) -&gt; bytes:
+    choices = [] if delta is None else [{"index": 0, "delta": delta}]
+    return f"data: {json.dumps({'choices': choices, 'usage': usage})}\n\n".encode()
+
+
+def answer(tokens: int) -&gt; list[tuple[float, bytes]]:
+    """Ответ из раздела 1.3; токены 100 и 101 сеть доставляет вместе."""
+    ready = [0.346 + 0.029 * k for k in range(tokens)]
+    ready[99] = ready[100]
+    text = [(moment, event({"content": "слово "})) for moment in ready]
+    text[9:10] = [(ready[9], text[9][1][:20]), (ready[9], text[9][1][20:])]     # событие, разрезанное на две порции
+    end = event(None, {"completion_tokens": tokens}) + b"data: [DONE]\n\n"
+    return [(0.150, event({"role": "assistant", "content": ""})), *text, (ready[-1], end)]
+
+
+if __name__ == "__main__":
+    direct = answer(300)
+    buffered = [(direct[-1][0], piece) for _, piece in direct]     # прокси удерживает ответ до конца
+    for name, schedule in (("напрямую", direct), ("с буфером", buffered)):
+        connection = FakeConnection(schedule)
+        record = read_answer(connection.pieces(), connection.clock)
+        print(f"{name}: первый байт {schedule[0][0] * 1000:.0f} мс, TTFT {record.ttft * 1000:.0f} мс, "
+              f"промежутки: медиана {median(record.gaps) * 1000:.0f} мс, наибольший {max(record.gaps) * 1000:.0f} мс, "
+              f"токенов {record.tokens} за {connection.now:.2f} с")
+        assert record.tokens == 300 and len(record.arrivals) == 300</code></pre>
+  <div class="gloss" data-level="2">
+    <div><span class="at" data-anchor="for piece in pieces:">строка 12</span><p>При работе с настоящим сервером порции возвращает метод <code>read1()</code> объекта ответа из <code>http.client</code>. Он отдаёт уже полученные байты и не ждёт заполнения буфера.</p></div>
+    <div><span class="at" data-anchor="while b&quot;\n&quot; in buffer:">строка 14</span><p>Одна порция может завершить несколько строк. Неполная строка остаётся в буфере до следующей порции.</p></div>
+    <div><span class="at" data-anchor="if any(choice[&quot;delta&quot;]">строка 43</span><p>Условие пропускает событие с ролью и последнее событие с числом токенов, в котором список choices пуст.</p></div>
+    <div><span class="at" data-anchor="ready[99] = ready[100]">строка 70</span><p>Задержка одного токена даёт промежуток в два шага, а за ним нулевой. Медиана этого не показывает, а наибольший промежуток показывает.</p></div>
+  </div>
+</figure>
+
+<p>В имитации первый байт приходит через <data data-kind="computed" data-ref="stream_client">150 мс</data>, а первый текст через <data data-kind="computed" data-ref="stream_client">346 мс</data>. Клиент, который останавливает отсчёт на первом байте, сообщил бы меньше половины действительного TTFT. Медиана промежутков равна <data data-kind="computed" data-ref="stream_client">29 мс</data>, то есть длительности шага, а наибольший промежуток равен <data data-kind="computed" data-ref="stream_client">58 мс</data>, потому что два токена пришли вместе.</p>
+
+<p>Прокси-сервер между сервером модели и терминалом может задержать весь поток. По умолчанию nginx накапливает ответ сервера в буфере и передаёт его сразу только при <code>proxy_buffering off</code> или при заголовке ответа <code>X-Accel-Buffering: no</code>.<a class="src" data-source="nginx-proxy" href="https://nginx.org/en/docs/http/ngx_http_proxy_module.html" target="_blank" rel="noreferrer">nginx, ngx_http_proxy_module</a> Если прокси удерживает ответ до конца, клиент в нашем примере видит первый текст через <data data-kind="computed" data-ref="stream_client">9,02 с</data>. Сервер выполняет требование Helix, а на терминале оно нарушено.</p>
+
+<p>Полезный текст задерживают и рассуждения модели. Qwen3 записывает их перед ответом, если в запросе параметр <code>enable_thinking</code> не равен false. Когда в vLLM настроен разбор рассуждений, сервер передаёт их в отдельном поле <code>reasoning</code>.<a class="src" data-source="vllm-reasoning" href="https://docs.vllm.ai/en/v0.36.0/features/reasoning_outputs/" target="_blank" rel="noreferrer">vLLM 0.36.0, Reasoning Outputs</a> Если терминал это поле не показывает, оператор ждёт и prefill, и все токены рассуждений. Для Helix мы отключаем рассуждения и отсчитываем TTFT до первого текста ответа.</p>
+
+<div class="warn"><b>Типичная ошибка</b>Измерять TTFT на сервере и сообщать его как задержку пользователя. Сервер не видит сеть, буфер прокси и скрытые рассуждения. Задержку измеряют на терминале, от отправки запроса до первого видимого текста, а по метрикам сервера находят её причину.</div>
+
+<h3 id="s-1-7" data-level="3"><span class="num">1.7</span>Вглубь: модель roofline и цена одного слоя</h3>
+
+<h4 data-level="3">Модель roofline</h4>
+<p data-level="3">Рассуждение раздела 1.4 представляет собой частный случай модели roofline.<a class="src" data-source="roofline" href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.pdf" target="_blank" rel="noreferrer">Williams et al., Roofline, 2008</a> Она описывает вычисление одним числом, количеством операций на байт обмена с памятью. Достижимая скорость вычислений равна меньшей из двух величин: пиковой скорости вычислений и произведения этого числа на пиковую пропускную способность памяти. Число операций на байт обычно называют арифметической интенсивностью (arithmetic intensity). Авторы модели используют термин operational intensity, потому что учитывают обмен между памятью и кэшем на чипе, а обмен внутри чипа не учитывают. Мы считаем так же.</p>
+<p data-level="3">Два ограничения совпадают при интенсивности, равной отношению пиковой скорости вычислений к пиковой пропускной способности памяти. Для L4 это 807 операций на байт. При меньшей интенсивности вычисление ограничено памятью, при большей ограничено скоростью вычислений.</p>
+
+<div class="tw" data-level="3" data-kind="computed" data-ref="decode_bound"><table>
+<thead><tr><th>Шаг</th><th>Операций на байт</th><th>Достижимая скорость, трлн операций в секунду</th><th>Доля пиковой скорости</th></tr></thead>
+<tbody>
+<tr><th scope="row">Prefill, 3 200 токенов</th><td>5 480,7</td><td>242,00</td><td>100,0 %</td></tr>
+<tr><th scope="row">Decode, 1 последовательность</th><td>2,0</td><td>0,59</td><td>0,2 %</td></tr>
+<tr><th scope="row">Decode, 24 последовательности</th><td>20,5</td><td>6,15</td><td>2,5 %</td></tr>
+</tbody></table></div>
+
+<p data-level="3">Интенсивность prefill намного выше этого отношения, а интенсивность decode намного ниже. Увеличение числа последовательностей в шаге повышает интенсивность decode, но до определённого предела. Когда последовательностей очень много, вклад весов исчезает, и остаётся отношение операций на один токен к байтам его кэша. При 3 350 токенах в кэше оно равно 35 операциям на байт. Поэтому decode таких последовательностей на L4 ограничен памятью при любом размере батча.</p>
+
+<h4 data-level="3">Цена одного слоя</h4>
+<p data-level="3">Слой Qwen3 8B содержит 193 млн параметров, из них 42 млн в матрицах внимания и 151 млн в полносвязном блоке (feed-forward block). В FP8 это <data data-kind="computed" data-ref="decode_bound">193 МБ</data>. Один токен требует 386 млн операций без учёта обращения к предыдущим токенам. L4 выполняет их за <data data-kind="computed" data-ref="decode_bound">1,6 мкс</data>, а веса слоя читает за <data data-kind="computed" data-ref="decode_bound">0,64 мс</data>, то есть в четыреста раз дольше.</p>
+<p data-level="3">Кэш на чипе L4 здесь не помогает. Он вмещает <data data-kind="cited" data-ref="nvidia-l4">48 МиБ</data>, около четверти одного слоя, поэтому к следующему шагу веса всех 36 слоёв приходится читать из памяти заново. Чем больше батч, тем больше токенов используют каждое чтение.</p>
+<p data-level="3">Prefill короткого запроса ведёт себя как decode. Объём вычислений растёт с каждым токеном, а веса при любой длине читаются один раз. На L4 два времени сравниваются при 475 токенах. При меньшей длине prefill ограничен памятью и занимает примерно столько же, сколько один шаг decode, поэтому дальнейшее сокращение такого запроса не ускоряет появление первого токена.</p>
+
+<h4 data-level="3">Что не входит в расчёт</h4>
+<p data-level="3">Расчёт учитывает веса, кэш и операции с матрицами. В него не входят промежуточные результаты, которые слой записывает в память, запуск каждой операции на карте и работа планировщика между шагами. Всё это удлиняет шаг, поэтому рассчитанные пределы остаются верными как пределы.</p>
+<p data-level="3">Пиковую скорость вычислений нужно брать внимательно, потому что в описаниях карт часто указаны два значения. Для FP8 у L4 приведены 242 и <data data-kind="cited" data-ref="nvidia-l4">485 трлн</data> операций в секунду, и сноска поясняет, что второе значение получено с использованием разреженности (sparsity). Для неё нужны веса, в которых из каждых четырёх соседних значений два равны нулю.<a class="src" data-source="nvidia-sparsity" href="https://developer.nvidia.com/blog/accelerating-inference-with-sparsity-using-ampere-and-tensorrt/" target="_blank" rel="noreferrer">NVIDIA, Accelerating Inference with Sparsity, 2021</a> В config.json модели Qwen3 8B FP8 указан только формат FP8, а о такой подготовке не сказано, поэтому мы используем первое значение.<a class="src" data-source="qwen3-8b-fp8" href="https://huggingface.co/Qwen/Qwen3-8B-FP8" target="_blank" rel="noreferrer">Qwen3-8B-FP8</a></p>
+
+<div class="quiz" data-level="2">
+<p class="eyebrow">Вопросы для самопроверки</p>
+<details>
+<summary>У новой карты втрое выше скорость вычислений и такая же пропускная способность памяти. Что заметят операторы Helix?</summary>
+<div class="ans"><p>Prefill станет короче, самое большее втрое, поэтому ответ начнёт появляться раньше, особенно когда несколько запросов поступают одновременно. Остальной текст будет появляться с прежней скоростью, потому что decode ограничен пропускной способностью памяти.</p></div>
+</details>
+<details>
+<summary>Почему при 24 последовательностях вместо одной общая скорость растёт в десять раз, а не в 24?</summary>
+<div class="ans"><p>Веса читаются один раз за шаг для всех последовательностей, но KV-кэш у каждой последовательности свой. Для 24 последовательностей к 8,19 ГБ весов добавляется 11,86 ГБ кэша. Шаг становится длиннее в 2,3 раза, а 24, делённое на 2,3, равно примерно десяти.</p></div>
+</details>
+<details>
+<summary>На сервере TTFT равен <data data-kind="computed" data-ref="request_timeline">346 мс</data>, а клиент сообщает <data data-kind="computed" data-ref="stream_client">9,02 с</data>. Где искать причину?</summary>
+<div class="ans"><p>Время на клиенте совпадает со временем всего ответа, значит, поток задерживается между сервером и клиентом. Сначала проверяют, что в запросе поле <code>stream</code> равно true, затем буфер прокси. Если бы время было больше серверного TTFT, но меньше времени всего ответа, причиной могли бы быть и скрытые рассуждения.</p></div>
+</details>
+</div>
+
+<div class="recap">
+<p class="eyebrow">Итог главы</p>
+<ul>
+<li>Запрос ждёт в очереди, проходит prefill и затем получает по одному токену за шаг decode. TTFT включает первые две части.</li>
+<li>Prefill за одно чтение применяет веса к тысячам токенов и ограничен скоростью вычислений. Шаг decode читает те же веса ради одного токена каждой последовательности и ограничен пропускной способностью памяти.</li>
+<li>Предел decode для одной последовательности равен пропускной способности памяти, делённой на объём весов и KV-кэша. Для Qwen3 8B в FP8 на L4 он составляет <data data-kind="computed" data-ref="decode_bound">34,5 токенов/с</data>.</li>
+<li>Батчинг повышает общую скорость и снижает скорость каждой последовательности. Выигрыш ограничен чтением кэша.</li>
+<li>Задержку измеряют на клиенте, от отправки запроса до первого видимого текста.</li>
+</ul>
+<p class="seealso"><b>См. также</b>
+<a href="#ch-2" data-secref="2">Глава 2: объём весов и KV-кэша</a>
+<a href="#ch-3" data-secref="3">Глава 3: показатели задержки и нагрузочные испытания</a>
+<a href="#ch-4" data-secref="4">Глава 4: характеристики ускорителей</a>
+<a href="#ch-6" data-secref="6">Глава 6: как планировщик совмещает prefill и decode</a>
+</p>
+</div>
+</section>
